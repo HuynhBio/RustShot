@@ -1,0 +1,59 @@
+# RustShot — Agent Constraints
+
+Mandatory rules for every task in this repository. Before designing or implementing any phase, read [rustshot.md](rustshot.md) for the full technical spec, build profiles, linker flags, core traits, and Phase 1–5 gates (if a `PLAN.md` exists, check its KPI gates as well).
+
+## 1. Zero-Bloat Dependency Policy
+
+- **Allowed external dependencies only:**
+  - **Windows:** `windows-sys` with only the exact minimal features needed.
+  - **Linux:** zero binding crates; declare minimal `extern "C"` items and load system libraries dynamically via `dlopen` (`libwayland-client.so.0`, `libX11.so.6`, `libXext.so.6`, `libpng16.so`, `libfreetype.so.6`).
+- **Forbidden crates (never add):**
+  - GUI / windowing / rendering: `egui`, `iced`, `slint`, `gpui`, `gtk-rs`, `tauri`, `winit`, `wgpu`, `pixels`, `softbuffer`, or any GUI framework.
+  - Async / networking: `tokio`, `async-std`, `reqwest`, `ureq`, `hyper`, `rustls`.
+  - Parsing / CLI / images / fonts: `serde`, `toml`, `clap`, `structopt`, `regex`, `image`, `png`, `jpeg-decoder`, `ab_glyph`, `fontdue`.
+
+## 2. `shot-core` Isolation
+
+- `crates/shot-core` must remain strictly `#![no_std]` + `extern crate alloc`, with `#![forbid(unsafe_code)]` and zero OS dependencies.
+- Keep all platform-independent logic here: state, `Rect`, `RawImage`, flat `Vec<Annotation>` undo/redo, `DirtyRect`, 2D rasterizer, integer-only filters, vector toolbar, and `.ini` parser.
+
+## 3. No `fmt` Machinery in Release Paths
+
+- Avoid `core::fmt` / `std::fmt` macros (`format!`, `println!`, `eprintln!`) in release code paths to prevent tens of KB of binary bloat.
+- Use small custom ASCII/integer formatting helpers and write directly to `stdout`/`stderr` via OS APIs or syscalls.
+
+## 4. Hardware & Runtime Architecture
+
+- **100% Event-Driven (`0.0%` idle CPU):** Sleep in `GetMessageW` (Windows) or `poll()` (Linux) when idle. Never introduce a 60/144Hz render or polling loop.
+- **Single-Buffer + Dirty-Rect (`< 14 MB` at 1080p):** Keep exactly one captured screen buffer (`RawImage`, BGRA8888 `Box<[u32]>`). Never clone the full framebuffer; composite dimming and vector overlays on-the-fly over `DirtyRect` (Windows/X11 bounded ~512 KB scratch buffer; Wayland `wl_shm` + `wp_viewporter` 1×1 dimmed surfaces).
+- **On-Demand Execution (`0 MB` idle RAM):** No resident background daemon. Exit immediately after capture/save/copy (on Linux clipboard copy, encode PNG, drop `RawImage`, and `fork()` a `< 1 MB` clipboard-holder child).
+
+## 5. Dual-Platform Discipline
+
+- Isolate 100% of OS-specific and `unsafe` code inside `crates/shot-platform` behind clean `#[cfg(windows)]` (`win32/`) and `#[cfg(target_os = "linux")]` (`linux/`) modules exposing the `PlatformBackend` trait.
+- Never break compilation on the other OS: keep shared traits/types OS-agnostic and guard every platform import and call behind `#[cfg(...)]`.
+
+## 6. Workspace Layout
+
+```text
+rustshot/
+├── .cargo/config.toml        # Windows/Linux size-optimized linker flags
+├── Cargo.toml                # Workspace root + release / release-min profiles
+└── crates/
+    ├── shot-core/            # #![no_std] + alloc, #![forbid(unsafe_code)], pure Rust
+    ├── shot-platform/        # OS traits + #[cfg(windows)] win32/ & #[cfg(target_os = "linux")] linux/
+    └── shot-app/             # Entry point, manual CLI parser, pin window
+```
+
+## 7. Phase Verification & KPI Gate
+
+Every phase is incomplete until all of the following pass:
+
+1. Build and tests pass cleanly (including verifying no cross-OS `cfg` breakage).
+2. `release-min` binary size is measured and meets the current phase gate in `rustshot.md` / `PLAN.md`:
+   - **Phase 1:** `< 150 KB`
+   - **Phase 2:** `< 220 KB`
+   - **Phase 3:** `< 340 KB`
+   - **Phase 4:** `< 450 KB`
+   - **Final KPIs:** binary `< 450 KB` (stretch `150–250 KB`), idle RAM `0 MB`, 1080p RAM `< 14 MB`, idle CPU `0.0%`, cold start `< 15 ms`.
+

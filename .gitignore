@@ -1,0 +1,14 @@
+# Build outputs
+/target/
+/target-min/
+
+# IDE & editor
+.vs/
+.vscode/
+.idea/
+
+# Local test captures & secrets
+*.png
+*.pdb
+.env
+.env.local
