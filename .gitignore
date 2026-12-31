@@ -9,6 +9,8 @@
 
 # Local test captures & secrets
 *.png
+!assets/icons/*.png
 *.pdb
 .env
 .env.local
+
