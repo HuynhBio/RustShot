@@ -17,6 +17,8 @@ pub struct CliOptions {
     pub delay_ms: u32,
     pub clipboard: bool,
     pub raw_stdout: bool,
+    pub accept_on_select: bool,
+    pub last_region: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -40,16 +42,18 @@ pub const USAGE_BYTES: &[u8] = b"\
 Usage: shot-app [gui | full | screen [index]] [OPTIONS]
 
 Commands:
-  gui               Interactive capture overlay (Phase 2)
+  gui               Interactive capture overlay
   full              Capture entire virtual desktop (all monitors)
   screen [index]    Capture a single monitor by 0-based index (default: 0)
 
 Options:
-  -p, --path <file> Save PNG to file path
-  -d, --delay <ms>  Delay before capture in milliseconds
-  -c, --clipboard   Copy PNG to clipboard (Phase 4)
-  -r, --raw         Write raw PNG bytes to stdout
-  -h, --help        Show this help message
+  -p, --path <file>     Save PNG to file path
+  -d, --delay <ms>      Delay before capture in milliseconds
+  -c, --clipboard       Copy PNG to clipboard (Phase 4)
+  -r, --raw             Write raw PNG bytes to stdout
+  --accept-on-select    Accept selection immediately on mouse release
+  --last-region         Restore the previous selection rectangle
+  -h, --help            Show this help message
 ";
 
 /// Parses CLI arguments (excluding `argv[0]`).
@@ -59,6 +63,8 @@ pub fn parse_args<S: AsRef<str>>(args: &[S]) -> Result<CliOptions, CliError> {
     let mut delay_ms: u32 = 0;
     let mut clipboard = false;
     let mut raw_stdout = false;
+    let mut accept_on_select = false;
+    let mut last_region = false;
 
     let mut i = 0usize;
     while i < args.len() {
@@ -71,6 +77,8 @@ pub fn parse_args<S: AsRef<str>>(args: &[S]) -> Result<CliOptions, CliError> {
                     delay_ms: 0,
                     clipboard: false,
                     raw_stdout: false,
+                    accept_on_select: false,
+                    last_region: false,
                 });
             }
             "gui" if command.is_none() => {
@@ -112,6 +120,12 @@ pub fn parse_args<S: AsRef<str>>(args: &[S]) -> Result<CliOptions, CliError> {
             "-r" | "--raw" => {
                 raw_stdout = true;
             }
+            "--accept-on-select" => {
+                accept_on_select = true;
+            }
+            "--last-region" => {
+                last_region = true;
+            }
             _ => return Err(CliError::UnknownArg),
         }
         i += 1;
@@ -123,6 +137,8 @@ pub fn parse_args<S: AsRef<str>>(args: &[S]) -> Result<CliOptions, CliError> {
         delay_ms,
         clipboard,
         raw_stdout,
+        accept_on_select,
+        last_region,
     })
 }
 
@@ -161,6 +177,15 @@ mod tests {
         assert_eq!(parse_args(&["full", "-d", "abc"]), Err(CliError::InvalidNumber));
         assert_eq!(parse_args(&["full", "-p"]), Err(CliError::MissingValue));
         assert_eq!(parse_args(&["--bogus"]), Err(CliError::UnknownArg));
+    }
+
+    #[test]
+    fn parses_gui_phase2_flags() {
+        let opts = parse_args(&["gui", "--accept-on-select", "--last-region", "-p", "sel.png"]).unwrap();
+        assert_eq!(opts.command, Command::Gui);
+        assert!(opts.accept_on_select);
+        assert!(opts.last_region);
+        assert_eq!(opts.path.as_deref(), Some("sel.png"));
     }
 }
 
