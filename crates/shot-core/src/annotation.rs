@@ -229,9 +229,9 @@ impl AnnotationStore {
             ToolKind::Text => {
                 let (w, h) = self
                     .text_entry(ann.extra_id)
-                    .map(|t| (t.width.max(16), t.height.max(t.font_size as u32 + 6)))
-                    .unwrap_or((16, 24));
-                Rect::new(ann.p1.0 as i32 - 2, ann.p1.1 as i32 - 2, w + 8, h + 8)
+                    .map(|t| (t.width.max(28), t.height.max(t.font_size as u32 + 6)))
+                    .unwrap_or((28, 26));
+                Rect::new(ann.p1.0 as i32 - 8, ann.p1.1 as i32 - 8, w + 24, h + 18)
             }
             _ => {
                 let x1 = (ann.p1.0 as i32).min(ann.p2.0 as i32) - pad;

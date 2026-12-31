@@ -298,6 +298,12 @@ impl AppState {
         }
     }
 
+    fn finish_text_edit(&mut self) {
+        if let Some(old_id) = self.editing_text_id.take() {
+            self.mark_text_dirty(old_id);
+        }
+    }
+
     /// Handles left mouse button press.
     pub fn handle_mouse_down(
         &mut self,
@@ -330,7 +336,7 @@ impl AppState {
                     y,
                     self.config.hidden_buttons_mask,
                 ) {
-                    self.editing_text_id = None;
+                    self.finish_text_edit();
                     if let Some(tool) = btn.as_tool() {
                         // Clicking the already-active drawing tool toggles back to Select/Resize mode.
                         self.active_tool = if self.active_tool == tool {
@@ -371,7 +377,7 @@ impl AppState {
                 x.clamp(i16::MIN as i32, i16::MAX as i32) as i16,
                 y.clamp(i16::MIN as i32, i16::MAX as i32) as i16,
             );
-            self.editing_text_id = None;
+            self.finish_text_edit();
 
             match self.active_tool {
                 ToolKind::Pencil => {
@@ -688,7 +694,7 @@ impl AppState {
         if self.editing_text_id.is_some() {
             match key {
                 KeyCode::Escape | KeyCode::Enter => {
-                    self.editing_text_id = None;
+                    self.finish_text_edit();
                     return None;
                 }
                 KeyCode::Backspace => {

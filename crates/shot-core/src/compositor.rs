@@ -142,6 +142,11 @@ pub fn composite_band(bg: &RawImage, state: &AppState, band: Rect, scratch: &mut
         render_annotations_band(scratch, band, &state.store);
     }
 
+    // 2b. Render active text-input caret & subtle edit box while typing (never baked into PNG).
+    if let Some(tid) = state.editing_text_id {
+        draw_text_edit_caret(scratch, band, state, tid);
+    }
+
     // 3. Selection hairline + 4 orange L-brackets + 4 white edge circles + badge + toolbar.
     if let Some(s) = sel {
         if !s.is_empty() {
@@ -286,6 +291,51 @@ fn draw_edge_handles(scratch: &mut [u32], band: Rect, s: Rect) {
     }
 }
 
+/// Draws a clear high-contrast text-editing frame and I-beam caret for active `Text` input.
+fn draw_text_edit_caret(scratch: &mut [u32], band: Rect, state: &AppState, tid: u16) {
+    let Some(ann) = state
+        .store
+        .active()
+        .iter()
+        .rev()
+        .find(|a| a.kind == crate::ToolKind::Text && a.extra_id == tid)
+    else {
+        return;
+    };
+    let (tw, th) = state
+        .store
+        .text_entry(tid)
+        .map(|e| (e.width, e.height.max(e.font_size as u32 + 4)))
+        .unwrap_or((0, 22));
+
+    let x0 = ann.p1.0 as i32;
+    let y0 = ann.p1.1 as i32;
+    let box_w = tw.max(24) + 12;
+    let box_h = th + 8;
+    let edit_box = Rect::new(x0 - 4, y0 - 4, box_w, box_h);
+
+    if edit_box.intersect(band).is_some() {
+        // Subtle dark translucent backing + Rust Orange border so input position stands out clearly.
+        fill_rounded_rect_clipped(scratch, band, edit_box, 4, 0x8818_1A1F);
+        stroke_rounded_rect_clipped(scratch, band, edit_box, 4, 0xCCEA_580C);
+    }
+
+    // High-contrast 2px vertical I-beam caret with 6px top/bottom serifs.
+    let caret_x = x0 + (tw as i32) + if tw > 0 { 2 } else { 1 };
+    let caret_y0 = y0;
+    let caret_y1 = y0 + (th as i32) - 1;
+
+    for y in caret_y0..=caret_y1 {
+        put_blend(scratch, band, caret_x, y, theme::ACCENT_ORANGE);
+        put_blend(scratch, band, caret_x + 1, y, theme::WHITE);
+    }
+    // Top & bottom I-beam serifs.
+    for dx in -2..=3 {
+        put_blend(scratch, band, caret_x + dx, caret_y0, theme::ACCENT_ORANGE);
+        put_blend(scratch, band, caret_x + dx, caret_y1, theme::ACCENT_ORANGE);
+    }
+}
+
 /// Draws the real-time Dimension Pill Badge (`w × h`) at top-left of `selection`.
 fn draw_dimension_badge(
     scratch: &mut [u32],
@@ -339,5 +389,13 @@ mod tests {
         // Dimension badge auto-flips inside when selection is at top edge.
         let top_badge = dimension_badge_rect(Rect::new(100, 4, 200, 100), 800, 500);
         assert!(top_badge.y >= 12);
+
+        // Active text tool with empty string draws visible Rust Orange caret & edit frame.
+        state.active_tool = crate::ToolKind::Text;
+        state.handle_mouse_down(250, 200, 800, 500);
+        assert!(state.is_editing_text());
+        composite_band(&bg, &state, band, &mut scratch);
+        assert_eq!(scratch[200 * 800 + 251], theme::ACCENT_ORANGE);
+        assert_eq!(scratch[200 * 800 + 252], theme::ACCENT_ORANGE);
     }
 }
