@@ -38,6 +38,11 @@ struct Tm {
 extern "C" {
     fn getenv(name: *const c_char) -> *const c_char;
     fn fork() -> c_int;
+    fn waitpid(pid: c_int, status: *mut c_int, options: c_int) -> c_int;
+    fn pipe(fds: *mut c_int) -> c_int;
+    fn dup2(oldfd: c_int, newfd: c_int) -> c_int;
+    fn read(fd: c_int, buf: *mut core::ffi::c_void, count: usize) -> isize;
+    fn close(fd: c_int) -> c_int;
     fn _exit(status: c_int) -> !;
     fn execlp(file: *const c_char, arg0: *const c_char, ...) -> c_int;
     fn time(tloc: *mut c_long) -> c_long;
@@ -130,6 +135,100 @@ impl PlatformBackend for LinuxBackend {
             }
         }
         Ok(())
+    }
+
+    fn pick_save_as_path(
+        &self,
+        default_name: &str,
+        default_dir: &str,
+    ) -> Result<Option<String>, i32> {
+        let mut full = Vec::with_capacity(default_dir.len() + default_name.len() + 2);
+        if !default_dir.is_empty() {
+            full.extend_from_slice(default_dir.as_bytes());
+            if !default_dir.ends_with('/') {
+                full.push(b'/');
+            }
+        }
+        full.extend_from_slice(default_name.as_bytes());
+        full.push(0);
+
+        let mut arg_fn = Vec::with_capacity(12 + full.len());
+        arg_fn.extend_from_slice(b"--filename=");
+        arg_fn.extend_from_slice(&full);
+
+        // Try `zenity` first (GTK/GNOME/wlroots); returns Ok(None) on cancel, Err if unavailable.
+        // SAFETY: Standard POSIX pipe + fork + execlp + read + waitpid.
+        unsafe {
+            let mut fds = [0 as c_int; 2];
+            if pipe(fds.as_mut_ptr()) != 0 {
+                return Err(err::ERR_IO_FAILED);
+            }
+            let pid = fork();
+            if pid < 0 {
+                let _ = close(fds[0]);
+                let _ = close(fds[1]);
+                return Err(err::ERR_IO_FAILED);
+            }
+            if pid == 0 {
+                let _ = close(fds[0]);
+                let _ = dup2(fds[1], 1);
+                let _ = close(fds[1]);
+                let cmd = b"zenity\0".as_ptr().cast::<c_char>();
+                execlp(
+                    cmd,
+                    cmd,
+                    b"--file-selection\0".as_ptr().cast::<c_char>(),
+                    b"--save\0".as_ptr().cast::<c_char>(),
+                    b"--confirm-overwrite\0".as_ptr().cast::<c_char>(),
+                    arg_fn.as_ptr().cast::<c_char>(),
+                    b"--file-filter=PNG | *.png\0".as_ptr().cast::<c_char>(),
+                    ptr::null::<c_char>(),
+                );
+                // Fallback to `kdialog` (KDE) if `zenity` is not installed.
+                let kcmd = b"kdialog\0".as_ptr().cast::<c_char>();
+                execlp(
+                    kcmd,
+                    kcmd,
+                    b"--getsavefilename\0".as_ptr().cast::<c_char>(),
+                    full.as_ptr().cast::<c_char>(),
+                    b"*.png\0".as_ptr().cast::<c_char>(),
+                    ptr::null::<c_char>(),
+                );
+                _exit(127);
+            }
+
+            let _ = close(fds[1]);
+            let mut out = Vec::new();
+            let mut chunk = [0u8; 512];
+            loop {
+                let n = read(fds[0], chunk.as_mut_ptr().cast::<core::ffi::c_void>(), chunk.len());
+                if n <= 0 {
+                    break;
+                }
+                out.extend_from_slice(&chunk[..n as usize]);
+                if out.len() > 4096 {
+                    break;
+                }
+            }
+            let _ = close(fds[0]);
+            let mut status: c_int = 0;
+            let _ = waitpid(pid, &mut status, 0);
+            let exit_code = (status >> 8) & 0xFF;
+            if exit_code == 127 {
+                return Err(err::ERR_UNSUPPORTED);
+            }
+            if exit_code != 0 {
+                return Ok(None);
+            }
+            while matches!(out.last(), Some(b'\n' | b'\r')) {
+                out.pop();
+            }
+            if out.is_empty() {
+                Ok(None)
+            } else {
+                String::from_utf8(out).map(Some).map_err(|_| err::ERR_IO_FAILED)
+            }
+        }
     }
 
     fn local_timestamp(&self) -> (u16, u8, u8, u8, u8, u8) {

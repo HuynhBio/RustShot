@@ -44,6 +44,9 @@ pub trait PlatformBackend {
     /// Opens a saved image file in the OS default external application.
     fn open_external(&self, path: &str) -> Result<(), i32>;
 
+    /// Opens the OS-native Save As file dialog; returns `Ok(None)` if user cancelled.
+    fn pick_save_as_path(&self, default_name: &str, default_dir: &str) -> Result<Option<String>, i32>;
+
     /// Returns local wall-clock `(year, month, day, hour, minute, second)` for auto-naming.
     fn local_timestamp(&self) -> (u16, u8, u8, u8, u8, u8);
 }

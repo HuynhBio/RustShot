@@ -3,6 +3,7 @@
 pub mod capture;
 pub mod clipboard;
 mod com;
+pub mod dialog;
 pub mod http;
 pub mod pin;
 pub mod text;
@@ -119,6 +120,14 @@ impl PlatformBackend for Win32Backend {
                 Err(err::ERR_IO_FAILED)
             }
         }
+    }
+
+    fn pick_save_as_path(
+        &self,
+        default_name: &str,
+        default_dir: &str,
+    ) -> Result<Option<String>, i32> {
+        dialog::pick_save_as_path(default_name, default_dir)
     }
 
     fn local_timestamp(&self) -> (u16, u8, u8, u8, u8, u8) {
