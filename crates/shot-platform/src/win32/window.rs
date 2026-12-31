@@ -1,12 +1,13 @@
-//! Windows borderless event-driven overlay window (Phase 2).
+//! Windows borderless event-driven overlay window (Phase 2 + Phase 3 IME & drawing).
 //!
 //! Architecture:
 //! - 100% Event-Driven (`GetMessageW`, 0.0% idle CPU, zero polling/render loop).
 //! - Single-Buffer + Banded Dirty-Rect compositing into one fixed 512 KB scratch strip
 //!   blitted via `SetDIBitsToDevice`.
-//! - Covers negative/positive multi-monitor virtual desktop coordinates.
+//! - Vietnamese IME support via `WM_IME_COMPOSITION` (`imm32.dll` dynamically loaded) + `WM_CHAR`.
 
 use alloc::boxed::Box;
+use alloc::string::String;
 use alloc::vec;
 use core::ffi::c_void;
 use core::ptr;
@@ -16,24 +17,28 @@ use shot_core::{
     err, AppState, DirtyRegion, KeyCode, Modifiers, OverlayAction, RawImage, Rect,
     SCRATCH_BUF_PIXELS,
 };
-use windows_sys::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows_sys::Win32::Foundation::{FreeLibrary, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
     BeginPaint, EndPaint, InvalidateRect, SetDIBitsToDevice, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
     DIB_RGB_COLORS, PAINTSTRUCT,
 };
-use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryA};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, ReleaseCapture, SetCapture, SetFocus, VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_LEFT,
-    VK_RETURN, VK_RIGHT, VK_SHIFT, VK_UP,
+    GetKeyState, ReleaseCapture, SetCapture, SetFocus, VK_BACK, VK_CONTROL, VK_DOWN, VK_ESCAPE,
+    VK_LEFT, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_UP,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
     GetWindowLongPtrW, LoadCursorW, PostQuitMessage, RegisterClassW, SetForegroundWindow,
     SetWindowLongPtrW, ShowWindow, TranslateMessage, UnregisterClassW, CREATESTRUCTW,
-    GWLP_USERDATA, IDC_CROSS, MSG, SW_SHOW, WM_CLOSE, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCCREATE, WM_PAINT, WM_RBUTTONDOWN, WNDCLASSW, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
+    GWLP_USERDATA, IDC_CROSS, MSG, SW_SHOW, WM_CHAR, WM_CLOSE, WM_ERASEBKGND, WM_IME_COMPOSITION,
+    WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCREATE, WM_PAINT,
+    WM_RBUTTONDOWN, WNDCLASSW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
 };
+
+use super::text::rasterize_text_entry;
+
+const GCS_RESULTSTR: u32 = 0x0800;
 
 const CLASS_NAME_W: &[u16] = &[
     b'R' as u16,
@@ -50,11 +55,17 @@ const CLASS_NAME_W: &[u16] = &[
     0,
 ];
 
+type ImmGetContextFn = unsafe extern "system" fn(HWND) -> *mut c_void;
+type ImmGetCompositionStringWFn =
+    unsafe extern "system" fn(*mut c_void, u32, *mut c_void, u32) -> i32;
+type ImmReleaseContextFn = unsafe extern "system" fn(HWND, *mut c_void) -> i32;
+
 struct OverlayCtx<'a> {
     bg: &'a RawImage,
     state: &'a mut AppState,
     scratch: Box<[u32]>,
     result: Option<OverlayAction>,
+    pending_high_surrogate: Option<u16>,
 }
 
 struct WindowClassGuard {
@@ -87,10 +98,10 @@ pub fn run_overlay(bg: &RawImage, state: &mut AppState) -> Result<OverlayAction,
         state,
         scratch: vec![0u32; SCRATCH_BUF_PIXELS].into_boxed_slice(),
         result: None,
+        pending_high_surrogate: None,
     };
 
     // SAFETY: Standard Win32 window registration, creation, and synchronous `GetMessageW` loop.
-    // `ctx` lives on the stack for the entire duration of the window before `guard` destroys it.
     unsafe {
         let hinstance = GetModuleHandleW(ptr::null());
         let wc = WNDCLASSW {
@@ -146,7 +157,14 @@ pub fn run_overlay(bg: &RawImage, state: &mut AppState) -> Result<OverlayAction,
     Ok(ctx.result.unwrap_or(OverlayAction::Cancel))
 }
 
-unsafe fn invalidate_dirty(hwnd: HWND, ctx: &mut OverlayCtx<'_>) {
+unsafe fn sync_text_and_invalidate(hwnd: HWND, ctx: &mut OverlayCtx<'_>) {
+    if let Some(tid) = ctx.state.text_needs_raster.take() {
+        ctx.state.mark_text_dirty(tid);
+        if let Some(entry) = ctx.state.store.text_entry_mut(tid) {
+            rasterize_text_entry(entry);
+        }
+        ctx.state.mark_text_dirty(tid);
+    }
     if let Some(r) = ctx.state.dirty.take_clamped(ctx.bg.width, ctx.bg.height) {
         let rc = RECT {
             left: r.x,
@@ -158,18 +176,70 @@ unsafe fn invalidate_dirty(hwnd: HWND, ctx: &mut OverlayCtx<'_>) {
     }
 }
 
+unsafe fn read_ime_result_string(hwnd: HWND) -> Option<String> {
+    let imm = LoadLibraryA(b"imm32.dll\0".as_ptr());
+    if imm.is_null() {
+        return None;
+    }
+    let res = (|| -> Option<String> {
+        let get_ctx: ImmGetContextFn =
+            core::mem::transmute(GetProcAddress(imm, b"ImmGetContext\0".as_ptr())?);
+        let get_str: ImmGetCompositionStringWFn =
+            core::mem::transmute(GetProcAddress(imm, b"ImmGetCompositionStringW\0".as_ptr())?);
+        let rel_ctx: ImmReleaseContextFn =
+            core::mem::transmute(GetProcAddress(imm, b"ImmReleaseContext\0".as_ptr())?);
+
+        let himc = get_ctx(hwnd);
+        if himc.is_null() {
+            return None;
+        }
+        let byte_len = get_str(himc, GCS_RESULTSTR, ptr::null_mut(), 0);
+        let out = if byte_len > 0 {
+            let u16_len = (byte_len as usize) / 2;
+            let mut buf = vec![0u16; u16_len];
+            let copied = get_str(
+                himc,
+                GCS_RESULTSTR,
+                buf.as_mut_ptr().cast::<c_void>(),
+                byte_len as u32,
+            );
+            if copied > 0 {
+                String::from_utf16(&buf[..(copied as usize) / 2]).ok()
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let _ = rel_ctx(hwnd, himc);
+        out
+    })();
+    FreeLibrary(imm);
+    res
+}
+
 fn map_vk(vk: u16) -> Option<KeyCode> {
     match vk {
         x if x == VK_ESCAPE => Some(KeyCode::Escape),
         x if x == VK_RETURN => Some(KeyCode::Enter),
+        x if x == VK_BACK => Some(KeyCode::Backspace),
         x if x == VK_LEFT => Some(KeyCode::Left),
         x if x == VK_RIGHT => Some(KeyCode::Right),
         x if x == VK_UP => Some(KeyCode::Up),
         x if x == VK_DOWN => Some(KeyCode::Down),
         0x43 => Some(KeyCode::KeyC), // 'C'
-        0x53 => Some(KeyCode::KeyS), // 'S'
+        0x47 => Some(KeyCode::KeyG), // 'G'
         0x50 => Some(KeyCode::KeyP), // 'P'
+        0x53 => Some(KeyCode::KeyS), // 'S'
+        0x5A => Some(KeyCode::KeyZ), // 'Z'
         _ => None,
+    }
+}
+
+unsafe fn current_modifiers() -> Modifiers {
+    Modifiers {
+        shift: GetKeyState(VK_SHIFT as i32) < 0,
+        ctrl: GetKeyState(VK_CONTROL as i32) < 0,
     }
 }
 
@@ -248,9 +318,13 @@ unsafe extern "system" fn overlay_wnd_proc(
             0
         }
         WM_LBUTTONDOWN => {
-            SetCapture(hwnd);
             let x = (lparam & 0xFFFF) as i16 as i32;
             let y = ((lparam >> 16) & 0xFFFF) as i16 as i32;
+            if ctx.state.pick_color_at(ctx.bg, x, y) {
+                sync_text_and_invalidate(hwnd, ctx);
+                return 0;
+            }
+            SetCapture(hwnd);
             if let Some(action) = ctx
                 .state
                 .handle_mouse_down(x, y, ctx.bg.width, ctx.bg.height)
@@ -260,15 +334,16 @@ unsafe extern "system" fn overlay_wnd_proc(
                 PostQuitMessage(0);
                 return 0;
             }
-            invalidate_dirty(hwnd, ctx);
+            sync_text_and_invalidate(hwnd, ctx);
             0
         }
         WM_MOUSEMOVE => {
             let x = (lparam & 0xFFFF) as i16 as i32;
             let y = ((lparam >> 16) & 0xFFFF) as i16 as i32;
+            let mods = current_modifiers();
             ctx.state
-                .handle_mouse_move(x, y, ctx.bg.width, ctx.bg.height);
-            invalidate_dirty(hwnd, ctx);
+                .handle_mouse_move_with_mods(x, y, mods, ctx.bg.width, ctx.bg.height);
+            sync_text_and_invalidate(hwnd, ctx);
             0
         }
         WM_LBUTTONUP => {
@@ -283,19 +358,72 @@ unsafe extern "system" fn overlay_wnd_proc(
                 PostQuitMessage(0);
                 return 0;
             }
-            invalidate_dirty(hwnd, ctx);
+            sync_text_and_invalidate(hwnd, ctx);
             0
         }
         WM_RBUTTONDOWN => {
-            ctx.result = Some(OverlayAction::Cancel);
-            PostQuitMessage(0);
+            let x = (lparam & 0xFFFF) as i16 as i32;
+            let y = ((lparam >> 16) & 0xFFFF) as i16 as i32;
+            if let Some(action) =
+                ctx.state
+                    .handle_right_click(x, y, ctx.bg.width, ctx.bg.height)
+            {
+                ctx.result = Some(action);
+                PostQuitMessage(0);
+                return 0;
+            }
+            sync_text_and_invalidate(hwnd, ctx);
+            0
+        }
+        WM_MOUSEWHEEL => {
+            let delta = ((wparam >> 16) & 0xFFFF) as i16 as i32;
+            ctx.state.handle_mouse_wheel(delta);
+            0
+        }
+        WM_IME_COMPOSITION => {
+            if ctx.state.is_editing_text() && ((lparam as u32) & GCS_RESULTSTR) != 0 {
+                if let Some(s) = read_ime_result_string(hwnd) {
+                    ctx.state.handle_text_input(&s);
+                    sync_text_and_invalidate(hwnd, ctx);
+                    return 0;
+                }
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        WM_CHAR => {
+            if ctx.state.is_editing_text() {
+                let code = wparam as u16;
+                if (0xD800..=0xDBFF).contains(&code) {
+                    ctx.pending_high_surrogate = Some(code);
+                    return 0;
+                }
+                let ch_opt = if (0xDC00..=0xDFFF).contains(&code) {
+                    ctx.pending_high_surrogate
+                        .take()
+                        .and_then(|hi| {
+                            let cp = 0x10000
+                                + (((hi as u32 - 0xD800) << 10) | (code as u32 - 0xDC00));
+                            char::from_u32(cp)
+                        })
+                } else {
+                    ctx.pending_high_surrogate = None;
+                    if code >= 0x20 {
+                        char::from_u32(code as u32)
+                    } else {
+                        None
+                    }
+                };
+                if let Some(ch) = ch_opt {
+                    let mut utf8 = [0u8; 4];
+                    let s = ch.encode_utf8(&mut utf8);
+                    ctx.state.handle_text_input(s);
+                    sync_text_and_invalidate(hwnd, ctx);
+                }
+            }
             0
         }
         WM_KEYDOWN => {
-            let mods = Modifiers {
-                shift: GetKeyState(VK_SHIFT as i32) < 0,
-                ctrl: GetKeyState(VK_CONTROL as i32) < 0,
-            };
+            let mods = current_modifiers();
             if let Some(key) = map_vk(wparam as u16) {
                 if let Some(action) =
                     ctx.state
@@ -305,7 +433,7 @@ unsafe extern "system" fn overlay_wnd_proc(
                     PostQuitMessage(0);
                     return 0;
                 }
-                invalidate_dirty(hwnd, ctx);
+                sync_text_and_invalidate(hwnd, ctx);
             }
             0
         }
@@ -317,4 +445,3 @@ unsafe extern "system" fn overlay_wnd_proc(
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
     }
 }
-

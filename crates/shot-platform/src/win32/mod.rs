@@ -2,6 +2,7 @@
 
 pub mod capture;
 mod com;
+pub mod text;
 pub mod wic;
 pub mod window;
 

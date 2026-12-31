@@ -17,6 +17,7 @@ use shot_core::{
 };
 
 use super::dl::DynLib;
+use super::freetype::rasterize_text_entry;
 
 const POLLIN: c_short = 0x0001;
 const ZPIXMAP: c_int = 2;
@@ -38,6 +39,7 @@ const EV_EXPOSE: c_int = 12;
 const SHIFT_MASK: c_uint = 1 << 0;
 const CONTROL_MASK: c_uint = 1 << 2;
 
+const XK_BACKSPACE: c_ulong = 0xff08;
 const XK_ESCAPE: c_ulong = 0xff1b;
 const XK_RETURN: c_ulong = 0xff0d;
 const XK_LEFT: c_ulong = 0xff51;
@@ -249,18 +251,23 @@ type XPendingFn = unsafe extern "C" fn(*mut c_void) -> c_int;
 type XNextEventFn = unsafe extern "C" fn(*mut c_void, *mut XEvent) -> c_int;
 type XFlushFn = unsafe extern "C" fn(*mut c_void) -> c_int;
 type XLookupKeysymFn = unsafe extern "C" fn(*mut XKeyEvent, c_int) -> c_ulong;
+type XLookupStringFn =
+    unsafe extern "C" fn(*mut XKeyEvent, *mut c_char, c_int, *mut c_ulong, *mut c_void) -> c_int;
 
 fn map_keysym(sym: c_ulong) -> Option<KeyCode> {
     match sym {
         XK_ESCAPE => Some(KeyCode::Escape),
         XK_RETURN => Some(KeyCode::Enter),
+        XK_BACKSPACE => Some(KeyCode::Backspace),
         XK_LEFT => Some(KeyCode::Left),
         XK_RIGHT => Some(KeyCode::Right),
         XK_UP => Some(KeyCode::Up),
         XK_DOWN => Some(KeyCode::Down),
         0x63 | 0x43 => Some(KeyCode::KeyC),
-        0x73 | 0x53 => Some(KeyCode::KeyS),
+        0x67 | 0x47 => Some(KeyCode::KeyG),
         0x70 | 0x50 => Some(KeyCode::KeyP),
+        0x73 | 0x53 => Some(KeyCode::KeyS),
+        0x7a | 0x5a => Some(KeyCode::KeyZ),
         _ => None,
     }
 }
@@ -295,6 +302,7 @@ pub fn run_overlay(bg: &RawImage, state: &mut AppState) -> Result<OverlayAction,
         let x_next_ev: XNextEventFn = x11.symbol(b"XNextEvent\0")?;
         let x_flush: XFlushFn = x11.symbol(b"XFlush\0")?;
         let x_lookup_keysym: XLookupKeysymFn = x11.symbol(b"XLookupKeysym\0")?;
+        let x_lookup_string: Option<XLookupStringFn> = x11.symbol(b"XLookupString\0").ok();
 
         let dpy = x_open(ptr::null());
         if dpy.is_null() {
@@ -337,6 +345,13 @@ pub fn run_overlay(bg: &RawImage, state: &mut AppState) -> Result<OverlayAction,
 
         let mut scratch: Box<[u32]> = vec![0u32; SCRATCH_BUF_PIXELS].into_boxed_slice();
         let mut flush_dirty = |state: &mut AppState| {
+            if let Some(tid) = state.text_needs_raster.take() {
+                state.mark_text_dirty(tid);
+                if let Some(entry) = state.store.text_entry_mut(tid) {
+                    rasterize_text_entry(entry);
+                }
+                state.mark_text_dirty(tid);
+            }
             if let Some(dirty) = state.dirty.take_clamped(bg.width, bg.height) {
                 DirtyRegion::for_each_band(dirty, SCRATCH_BUF_PIXELS, |band| {
                     composite_band(bg, state, band, &mut scratch);
@@ -398,23 +413,36 @@ pub fn run_overlay(bg: &RawImage, state: &mut AppState) -> Result<OverlayAction,
                     EV_BUTTON_PRESS => {
                         let b = ev.button;
                         if b.button == 3 {
-                            result = OverlayAction::Cancel;
-                            running = false;
-                            break;
-                        }
-                        if b.button == 1 {
                             if let Some(act) =
-                                state.handle_mouse_down(b.x, b.y, bg.width, bg.height)
+                                state.handle_right_click(b.x, b.y, bg.width, bg.height)
                             {
                                 result = act;
                                 running = false;
                                 break;
                             }
+                        } else if b.button == 4 {
+                            state.handle_mouse_wheel(120);
+                        } else if b.button == 5 {
+                            state.handle_mouse_wheel(-120);
+                        } else if b.button == 1 {
+                            if !state.pick_color_at(bg, b.x, b.y) {
+                                if let Some(act) =
+                                    state.handle_mouse_down(b.x, b.y, bg.width, bg.height)
+                                {
+                                    result = act;
+                                    running = false;
+                                    break;
+                                }
+                            }
                         }
                     }
                     EV_MOTION_NOTIFY => {
                         let m = ev.motion;
-                        state.handle_mouse_move(m.x, m.y, bg.width, bg.height);
+                        let mods = Modifiers {
+                            shift: (m.state & SHIFT_MASK) != 0,
+                            ctrl: (m.state & CONTROL_MASK) != 0,
+                        };
+                        state.handle_mouse_move_with_mods(m.x, m.y, mods, bg.width, bg.height);
                     }
                     EV_BUTTON_RELEASE => {
                         let b = ev.button;
@@ -434,7 +462,26 @@ pub fn run_overlay(bg: &RawImage, state: &mut AppState) -> Result<OverlayAction,
                             ctrl: (k.state & CONTROL_MASK) != 0,
                         };
                         let sym = x_lookup_keysym(&mut k, 0);
-                        if let Some(kc) = map_keysym(sym) {
+                        if state.is_editing_text()
+                            && !matches!(sym, XK_ESCAPE | XK_RETURN | XK_BACKSPACE)
+                        {
+                            if let Some(lookup) = x_lookup_string {
+                                let mut buf = [0u8; 32];
+                                let mut ks: c_ulong = 0;
+                                let n = lookup(
+                                    &mut k,
+                                    buf.as_mut_ptr().cast::<c_char>(),
+                                    buf.len() as c_int,
+                                    &mut ks,
+                                    ptr::null_mut(),
+                                );
+                                if n > 0 {
+                                    if let Ok(s) = core::str::from_utf8(&buf[..n as usize]) {
+                                        state.handle_text_input(s);
+                                    }
+                                }
+                            }
+                        } else if let Some(kc) = map_keysym(sym) {
                             if let Some(act) =
                                 state.handle_key_down(kc, mods, bg.width, bg.height)
                             {

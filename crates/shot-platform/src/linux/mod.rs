@@ -1,6 +1,7 @@
 //! Linux `PlatformBackend` implementation and raw POSIX I/O helpers.
 
 pub mod dl;
+pub mod freetype;
 pub mod overlay_wayland;
 pub mod overlay_x11;
 pub mod png;
