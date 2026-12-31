@@ -1,6 +1,7 @@
 //! Zero-dependency manual CLI argument parser (no `clap`, no `core::fmt`).
 
 use shot_core::fmt_ascii::parse_u32_ascii;
+use shot_core::Language;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Command {
@@ -19,12 +20,14 @@ pub struct CliOptions {
     pub raw_stdout: bool,
     pub accept_on_select: bool,
     pub last_region: bool,
+    pub language: Option<Language>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CliError {
     MissingValue,
     InvalidNumber,
+    InvalidLanguage,
     UnknownArg,
 }
 
@@ -33,12 +36,13 @@ impl CliError {
         match self {
             Self::MissingValue => b"error: missing value for option\n",
             Self::InvalidNumber => b"error: invalid numeric argument\n",
+            Self::InvalidLanguage => b"error: invalid language (use `en` or `vi`)\n",
             Self::UnknownArg => b"error: unknown argument (use -h for help)\n",
         }
     }
 }
 
-pub const USAGE_BYTES: &[u8] = b"\
+pub const USAGE_EN_BYTES: &[u8] = b"\
 Usage: shot-app [gui | full | screen [index]] [OPTIONS]
 
 Commands:
@@ -49,12 +53,41 @@ Commands:
 Options:
   -p, --path <file>     Save PNG to file path
   -d, --delay <ms>      Delay before capture in milliseconds
-  -c, --clipboard       Copy PNG to clipboard (Phase 4)
+  -c, --clipboard       Copy PNG to clipboard
   -r, --raw             Write raw PNG bytes to stdout
   --accept-on-select    Accept selection immediately on mouse release
   --last-region         Restore the previous selection rectangle
+  --lang <en|vi>        Set UI language (English or Vietnamese)
   -h, --help            Show this help message
 ";
+
+pub const USAGE_VI_BYTES: &[u8] = "\
+Cách dùng: shot-app [gui | full | screen [số]] [TÙY CHỌN]
+
+Lệnh:
+  gui               Mở cửa sổ chụp & chỉnh sửa tương tác
+  full              Chụp toàn bộ màn hình ảo (tất cả màn hình)
+  screen [số]       Chụp 1 màn hình theo chỉ số từ 0 (mặc định: 0)
+
+Tùy chọn:
+  -p, --path <file>     Lưu ảnh PNG vào đường dẫn
+  -d, --delay <ms>      Trễ trước khi chụp (mili-giây)
+  -c, --clipboard       Sao chép ảnh PNG vào Clipboard
+  -r, --raw             Xuất dữ liệu PNG thô ra stdout
+  --accept-on-select    Tự động lưu/sao chép ngay khi thả chuột chọn vùng
+  --last-region         Khôi phục vùng chọn lần gần nhất
+  --lang <en|vi>        Chọn ngôn ngữ giao diện (en: Anh, vi: Việt)
+  -h, --help            Hiển thị hướng dẫn này
+"
+.as_bytes();
+
+#[inline]
+pub const fn usage_bytes(lang: Language) -> &'static [u8] {
+    match lang {
+        Language::En => USAGE_EN_BYTES,
+        Language::Vi => USAGE_VI_BYTES,
+    }
+}
 
 /// Parses CLI arguments (excluding `argv[0]`).
 pub fn parse_args<S: AsRef<str>>(args: &[S]) -> Result<CliOptions, CliError> {
@@ -65,21 +98,15 @@ pub fn parse_args<S: AsRef<str>>(args: &[S]) -> Result<CliOptions, CliError> {
     let mut raw_stdout = false;
     let mut accept_on_select = false;
     let mut last_region = false;
+    let mut language: Option<Language> = None;
+    let mut show_help = false;
 
     let mut i = 0usize;
     while i < args.len() {
         let arg = args[i].as_ref();
         match arg {
             "-h" | "--help" => {
-                return Ok(CliOptions {
-                    command: Command::Help,
-                    path: None,
-                    delay_ms: 0,
-                    clipboard: false,
-                    raw_stdout: false,
-                    accept_on_select: false,
-                    last_region: false,
-                });
+                show_help = true;
             }
             "gui" if command.is_none() => {
                 command = Some(Command::Gui);
@@ -126,19 +153,29 @@ pub fn parse_args<S: AsRef<str>>(args: &[S]) -> Result<CliOptions, CliError> {
             "--last-region" => {
                 last_region = true;
             }
+            "--lang" | "-l" => {
+                let val = args.get(i + 1).ok_or(CliError::MissingValue)?;
+                language = Some(Language::parse(val.as_ref()).ok_or(CliError::InvalidLanguage)?);
+                i += 1;
+            }
             _ => return Err(CliError::UnknownArg),
         }
         i += 1;
     }
 
     Ok(CliOptions {
-        command: command.unwrap_or(Command::Gui),
+        command: if show_help {
+            Command::Help
+        } else {
+            command.unwrap_or(Command::Gui)
+        },
         path,
         delay_ms,
         clipboard,
         raw_stdout,
         accept_on_select,
         last_region,
+        language,
     })
 }
 
@@ -181,11 +218,22 @@ mod tests {
 
     #[test]
     fn parses_gui_phase2_flags() {
-        let opts = parse_args(&["gui", "--accept-on-select", "--last-region", "-p", "sel.png"]).unwrap();
+        let opts = parse_args(&[
+            "gui",
+            "--accept-on-select",
+            "--last-region",
+            "--lang",
+            "vi",
+            "-p",
+            "sel.png",
+        ])
+        .unwrap();
         assert_eq!(opts.command, Command::Gui);
         assert!(opts.accept_on_select);
         assert!(opts.last_region);
+        assert_eq!(opts.language, Some(Language::Vi));
         assert_eq!(opts.path.as_deref(), Some("sel.png"));
+        assert_eq!(parse_args(&["gui", "--lang", "jp"]), Err(CliError::InvalidLanguage));
     }
 }
 

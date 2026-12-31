@@ -5,7 +5,7 @@
 mod cli;
 mod pin;
 
-use cli::{parse_args, CliOptions, Command, USAGE_BYTES};
+use cli::{parse_args, usage_bytes, CliOptions, Command};
 use shot_core::fmt_ascii::format_i32;
 use shot_core::ini::{format_timestamp_filename, AppConfig};
 use shot_core::raster::bake_annotations_for_export;
@@ -195,8 +195,10 @@ fn run() -> i32 {
         }
     };
 
+    let active_lang = opts.language.unwrap_or(cfg.language);
+
     if opts.command == Command::Help {
-        let _ = write_stdout(USAGE_BYTES);
+        let _ = write_stdout(usage_bytes(active_lang));
         return 0;
     }
 
@@ -234,6 +236,7 @@ fn run() -> i32 {
                 dim_alpha: cfg.dim_alpha,
                 hidden_buttons_mask: cfg.hidden_buttons_mask,
                 enter_uploads: cfg.enter_uploads,
+                language: active_lang,
             };
             let mut state = AppState::with_config(ovl_cfg, bg.width, bg.height);
             state.active_color = cfg.default_color;
