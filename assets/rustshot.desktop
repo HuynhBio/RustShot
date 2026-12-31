@@ -1,0 +1,10 @@
+[Desktop Entry]
+Name=RustShot
+Comment=Ultra-lightweight screenshot and annotation tool
+Exec=shot-app gui
+Icon=rustshot
+Terminal=false
+Type=Application
+Categories=Graphics;Utility;
+Keywords=screenshot;capture;annotate;flameshot;
+
