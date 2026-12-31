@@ -1,6 +1,8 @@
 //! Linux `PlatformBackend` implementation and raw POSIX I/O helpers.
 
 pub mod dl;
+pub mod overlay_wayland;
+pub mod overlay_x11;
 pub mod png;
 pub mod portal;
 pub mod wayland;
@@ -57,9 +59,16 @@ impl PlatformBackend for LinuxBackend {
         Err(err::ERR_UNSUPPORTED)
     }
 
-    fn run_overlay(&mut self, _bg: &RawImage, _state: &mut AppState) -> Result<OverlayAction, i32> {
-        // Implemented in Phase 2.
-        Err(err::ERR_UNSUPPORTED)
+    fn run_overlay(&mut self, bg: &RawImage, state: &mut AppState) -> Result<OverlayAction, i32> {
+        if has_env(b"WAYLAND_DISPLAY\0") {
+            if let Ok(action) = overlay_wayland::run_overlay(bg, state) {
+                return Ok(action);
+            }
+        }
+        if has_env(b"DISPLAY\0") {
+            return overlay_x11::run_overlay(bg, state);
+        }
+        Err(err::ERR_NO_DISPLAY)
     }
 
     fn open_pin_window(&self, _img: RawImage, _pos: (i32, i32)) -> Result<(), i32> {

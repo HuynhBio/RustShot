@@ -3,6 +3,7 @@
 pub mod capture;
 mod com;
 pub mod wic;
+pub mod window;
 
 use alloc::vec::Vec;
 use shot_core::{err, AppState, OverlayAction, RawImage, Rect};
@@ -38,9 +39,8 @@ impl PlatformBackend for Win32Backend {
         Err(err::ERR_UNSUPPORTED)
     }
 
-    fn run_overlay(&mut self, _bg: &RawImage, _state: &mut AppState) -> Result<OverlayAction, i32> {
-        // Implemented in Phase 2.
-        Err(err::ERR_UNSUPPORTED)
+    fn run_overlay(&mut self, bg: &RawImage, state: &mut AppState) -> Result<OverlayAction, i32> {
+        window::run_overlay(bg, state)
     }
 
     fn open_pin_window(&self, _img: RawImage, _pos: (i32, i32)) -> Result<(), i32> {
