@@ -231,6 +231,9 @@ fn run() -> i32 {
                 } else {
                     None
                 },
+                dim_alpha: cfg.dim_alpha,
+                hidden_buttons_mask: cfg.hidden_buttons_mask,
+                enter_uploads: cfg.enter_uploads,
             };
             let mut state = AppState::with_config(ovl_cfg, bg.width, bg.height);
             state.active_color = cfg.default_color;
