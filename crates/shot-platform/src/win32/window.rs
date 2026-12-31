@@ -60,12 +60,81 @@ type ImmGetCompositionStringWFn =
     unsafe extern "system" fn(*mut c_void, u32, *mut c_void, u32) -> i32;
 type ImmReleaseContextFn = unsafe extern "system" fn(HWND, *mut c_void) -> i32;
 
+struct Imm32Lib {
+    module: windows_sys::Win32::Foundation::HMODULE,
+    get_ctx: ImmGetContextFn,
+    get_str: ImmGetCompositionStringWFn,
+    rel_ctx: ImmReleaseContextFn,
+}
+
+impl Imm32Lib {
+    unsafe fn load() -> Option<Self> {
+        let module = LoadLibraryA(b"imm32.dll\0".as_ptr());
+        if module.is_null() {
+            return None;
+        }
+        let (Some(g), Some(s), Some(r)) = (
+            GetProcAddress(module, b"ImmGetContext\0".as_ptr()),
+            GetProcAddress(module, b"ImmGetCompositionStringW\0".as_ptr()),
+            GetProcAddress(module, b"ImmReleaseContext\0".as_ptr()),
+        ) else {
+            FreeLibrary(module);
+            return None;
+        };
+        Some(Self {
+            module,
+            get_ctx: core::mem::transmute(g),
+            get_str: core::mem::transmute(s),
+            rel_ctx: core::mem::transmute(r),
+        })
+    }
+
+    unsafe fn read_result_string(&self, hwnd: HWND) -> Option<String> {
+        let himc = (self.get_ctx)(hwnd);
+        if himc.is_null() {
+            return None;
+        }
+        let byte_len = (self.get_str)(himc, GCS_RESULTSTR, ptr::null_mut(), 0);
+        let out = if byte_len > 0 {
+            let u16_len = (byte_len as usize) / 2;
+            let mut buf = vec![0u16; u16_len];
+            let copied = (self.get_str)(
+                himc,
+                GCS_RESULTSTR,
+                buf.as_mut_ptr().cast::<c_void>(),
+                byte_len as u32,
+            );
+            if copied > 0 {
+                String::from_utf16(&buf[..(copied as usize) / 2]).ok()
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let _ = (self.rel_ctx)(hwnd, himc);
+        out
+    }
+}
+
+impl Drop for Imm32Lib {
+    fn drop(&mut self) {
+        if !self.module.is_null() {
+            // SAFETY: Releases `imm32.dll` loaded once in `Imm32Lib::load`.
+            unsafe {
+                FreeLibrary(self.module);
+            }
+        }
+    }
+}
+
 struct OverlayCtx<'a> {
     bg: &'a RawImage,
     state: &'a mut AppState,
     scratch: Box<[u32]>,
     result: Option<OverlayAction>,
     pending_high_surrogate: Option<u16>,
+    imm32: Option<Imm32Lib>,
 }
 
 struct WindowClassGuard {
@@ -99,6 +168,8 @@ pub fn run_overlay(bg: &RawImage, state: &mut AppState) -> Result<OverlayAction,
         scratch: vec![0u32; SCRATCH_BUF_PIXELS].into_boxed_slice(),
         result: None,
         pending_high_surrogate: None,
+        // SAFETY: Loads `imm32.dll` once for the lifetime of the overlay window.
+        imm32: unsafe { Imm32Lib::load() },
     };
 
     // SAFETY: Standard Win32 window registration, creation, and synchronous `GetMessageW` loop.
@@ -174,48 +245,6 @@ unsafe fn sync_text_and_invalidate(hwnd: HWND, ctx: &mut OverlayCtx<'_>) {
         };
         InvalidateRect(hwnd, &rc, 0);
     }
-}
-
-unsafe fn read_ime_result_string(hwnd: HWND) -> Option<String> {
-    let imm = LoadLibraryA(b"imm32.dll\0".as_ptr());
-    if imm.is_null() {
-        return None;
-    }
-    let res = (|| -> Option<String> {
-        let get_ctx: ImmGetContextFn =
-            core::mem::transmute(GetProcAddress(imm, b"ImmGetContext\0".as_ptr())?);
-        let get_str: ImmGetCompositionStringWFn =
-            core::mem::transmute(GetProcAddress(imm, b"ImmGetCompositionStringW\0".as_ptr())?);
-        let rel_ctx: ImmReleaseContextFn =
-            core::mem::transmute(GetProcAddress(imm, b"ImmReleaseContext\0".as_ptr())?);
-
-        let himc = get_ctx(hwnd);
-        if himc.is_null() {
-            return None;
-        }
-        let byte_len = get_str(himc, GCS_RESULTSTR, ptr::null_mut(), 0);
-        let out = if byte_len > 0 {
-            let u16_len = (byte_len as usize) / 2;
-            let mut buf = vec![0u16; u16_len];
-            let copied = get_str(
-                himc,
-                GCS_RESULTSTR,
-                buf.as_mut_ptr().cast::<c_void>(),
-                byte_len as u32,
-            );
-            if copied > 0 {
-                String::from_utf16(&buf[..(copied as usize) / 2]).ok()
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-        let _ = rel_ctx(hwnd, himc);
-        out
-    })();
-    FreeLibrary(imm);
-    res
 }
 
 fn map_vk(vk: u16) -> Option<KeyCode> {
@@ -384,10 +413,12 @@ unsafe extern "system" fn overlay_wnd_proc(
         }
         WM_IME_COMPOSITION => {
             if ctx.state.is_editing_text() && ((lparam as u32) & GCS_RESULTSTR) != 0 {
-                if let Some(s) = read_ime_result_string(hwnd) {
-                    ctx.state.handle_text_input(&s);
-                    sync_text_and_invalidate(hwnd, ctx);
-                    return 0;
+                if let Some(ref imm) = ctx.imm32 {
+                    if let Some(s) = imm.read_result_string(hwnd) {
+                        ctx.state.handle_text_input(&s);
+                        sync_text_and_invalidate(hwnd, ctx);
+                        return 0;
+                    }
                 }
             }
             DefWindowProcW(hwnd, msg, wparam, lparam)

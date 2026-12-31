@@ -1,6 +1,7 @@
 //! Linux PNG encoder using dynamically loaded `libpng16.so`.
 //!
-//! Converts cropped BGRA8888 rows on-the-fly through a single reusable RGB row buffer.
+//! Converts cropped BGRA8888 rows on-the-fly through a single reusable RGB row buffer
+//! and installs a `setjmp`/`png_set_longjmp_fn` guard so libpng errors return `Err` cleanly.
 
 use alloc::vec;
 use alloc::vec::Vec;
@@ -17,13 +18,28 @@ const PNG_INTERLACE_NONE: c_int = 0;
 const PNG_COMPRESSION_TYPE_DEFAULT: c_int = 0;
 const PNG_FILTER_TYPE_DEFAULT: c_int = 0;
 
+/// Conservative `jmp_buf` size on Linux x86_64 glibc (200 bytes; 256 bytes gives safe headroom).
+const JMP_BUF_SIZE: usize = 256;
+
+extern "C" {
+    fn setjmp(env: *mut c_void) -> c_int;
+    fn longjmp(env: *mut c_void, val: c_int) -> !;
+}
+
+type PngLongjmpFn = unsafe extern "C" fn(*mut c_void, c_int) -> !;
+type PngErrorFn = unsafe extern "C" fn(*mut c_void, *const c_char);
 type PngRwFn = unsafe extern "C" fn(*mut c_void, *mut u8, usize);
 type PngFlushFn = unsafe extern "C" fn(*mut c_void);
 
-type PngCreateWriteStruct =
-    unsafe extern "C" fn(*const c_char, *mut c_void, *mut c_void, *mut c_void) -> *mut c_void;
+type PngCreateWriteStruct = unsafe extern "C" fn(
+    *const c_char,
+    *mut c_void,
+    Option<PngErrorFn>,
+    Option<PngErrorFn>,
+) -> *mut c_void;
 type PngCreateInfoStruct = unsafe extern "C" fn(*mut c_void) -> *mut c_void;
 type PngDestroyWriteStruct = unsafe extern "C" fn(*mut *mut c_void, *mut *mut c_void);
+type PngSetLongjmpFn = unsafe extern "C" fn(*mut c_void, PngLongjmpFn, usize) -> *mut c_void;
 type PngSetWriteFn = unsafe extern "C" fn(*mut c_void, *mut c_void, PngRwFn, Option<PngFlushFn>);
 type PngGetIoPtr = unsafe extern "C" fn(*mut c_void) -> *mut c_void;
 type PngSetIhdr = unsafe extern "C" fn(
@@ -43,13 +59,13 @@ type PngWriteEnd = unsafe extern "C" fn(*mut c_void, *mut c_void);
 
 struct WriteCtx {
     out: Vec<u8>,
-    get_io_ptr: PngGetIoPtr,
 }
 
+static GET_IO_PTR: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+unsafe extern "C" fn silent_warn_cb(_png_ptr: *mut c_void, _msg: *const c_char) {}
+
 unsafe extern "C" fn write_callback(png_ptr: *mut c_void, data: *mut u8, length: usize) {
-    // SAFETY: `png_get_io_ptr` returns the `&mut WriteCtx` passed to `png_set_write_fn`.
-    // We retrieve `io_ptr` via the stored symbol in thread-local or direct callback pointer.
-    // Note: `png_get_io_ptr` is resolved once before encoding and stored in `GET_IO_PTR`.
     let get_fn = GET_IO_PTR.load(core::sync::atomic::Ordering::Relaxed);
     if get_fn == 0 || data.is_null() || length == 0 {
         return;
@@ -63,18 +79,17 @@ unsafe extern "C" fn write_callback(png_ptr: *mut c_void, data: *mut u8, length:
     (*ctx_ptr).out.extend_from_slice(slice);
 }
 
-static GET_IO_PTR: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
-
 /// Encodes `crop` from `img` into PNG bytes using `libpng16.so`.
 pub fn encode_png(img: &RawImage, crop: Rect) -> Result<Vec<u8>, i32> {
     let crop = img.clamp_crop(crop).ok_or(err::ERR_INVALID_ARG)?;
     let lib = DynLib::open_any(&[b"libpng16.so\0", b"libpng16.so.16\0"])?;
 
-    // SAFETY: Symbol signatures match libpng 1.6 C ABI.
+    // SAFETY: Symbol signatures match libpng 1.6 C ABI; `setjmp` guards all libpng calls.
     unsafe {
         let create_write: PngCreateWriteStruct = lib.symbol(b"png_create_write_struct\0")?;
         let create_info: PngCreateInfoStruct = lib.symbol(b"png_create_info_struct\0")?;
         let destroy_write: PngDestroyWriteStruct = lib.symbol(b"png_destroy_write_struct\0")?;
+        let set_longjmp: Option<PngSetLongjmpFn> = lib.symbol(b"png_set_longjmp_fn\0").ok();
         let set_write_fn: PngSetWriteFn = lib.symbol(b"png_set_write_fn\0")?;
         let get_io_ptr: PngGetIoPtr = lib.symbol(b"png_get_io_ptr\0")?;
         let set_ihdr: PngSetIhdr = lib.symbol(b"png_set_IHDR\0")?;
@@ -87,8 +102,8 @@ pub fn encode_png(img: &RawImage, crop: Rect) -> Result<Vec<u8>, i32> {
         let mut png_ptr = create_write(
             PNG_LIBPNG_VER_STRING.as_ptr().cast::<c_char>(),
             ptr::null_mut(),
-            ptr::null_mut(),
-            ptr::null_mut(),
+            None,
+            Some(silent_warn_cb),
         );
         if png_ptr.is_null() {
             return Err(err::ERR_ENCODE_FAILED);
@@ -102,9 +117,17 @@ pub fn encode_png(img: &RawImage, crop: Rect) -> Result<Vec<u8>, i32> {
 
         let mut ctx = WriteCtx {
             out: Vec::with_capacity((crop.w as usize) * (crop.h as usize) / 2),
-            get_io_ptr,
         };
-        let _ = ctx.get_io_ptr;
+        let mut row_rgb = vec![0u8; (crop.w as usize) * 3];
+
+        // Install libpng longjmp error recovery so internal errors return `Err` instead of aborting.
+        if let Some(set_lj) = set_longjmp {
+            let jmp_buf = set_lj(png_ptr, longjmp, JMP_BUF_SIZE);
+            if !jmp_buf.is_null() && setjmp(jmp_buf) != 0 {
+                destroy_write(&mut png_ptr, &mut info_ptr);
+                return Err(err::ERR_ENCODE_FAILED);
+            }
+        }
 
         set_write_fn(
             png_ptr,
@@ -127,10 +150,7 @@ pub fn encode_png(img: &RawImage, crop: Rect) -> Result<Vec<u8>, i32> {
 
         write_info(png_ptr, info_ptr);
 
-        // Single reusable scanline buffer (RGB24) — avoids cloning full framebuffer.
-        let mut row_rgb = vec![0u8; (crop.w as usize) * 3];
         let stride = img.width as usize;
-
         for y in 0..crop.h {
             let src_row_start = ((crop.y as usize) + (y as usize)) * stride + (crop.x as usize);
             let src_slice = &img.pixels[src_row_start..src_row_start + (crop.w as usize)];
@@ -152,4 +172,3 @@ pub fn encode_png(img: &RawImage, crop: Rect) -> Result<Vec<u8>, i32> {
         Ok(ctx.out)
     }
 }
-

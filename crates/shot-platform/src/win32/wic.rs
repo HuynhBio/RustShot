@@ -28,6 +28,49 @@ const GUID_WIC_PIXEL_FORMAT_32BPP_BGR: GUID =
     GUID::from_u128(0x6fddc324_4e03_4bfe_b185_3d77768dc90e);
 
 const WIC_BITMAP_ENCODER_NO_CACHE: u32 = 2;
+const VT_UI1: u16 = 17;
+const WIC_PNG_FILTER_SUB: u8 = 2;
+
+const FILTER_OPTION_W: [u16; 13] = [
+    b'F' as u16,
+    b'i' as u16,
+    b'l' as u16,
+    b't' as u16,
+    b'e' as u16,
+    b'r' as u16,
+    b'O' as u16,
+    b'p' as u16,
+    b't' as u16,
+    b'i' as u16,
+    b'o' as u16,
+    b'n' as u16,
+    0,
+];
+
+#[repr(C)]
+struct PropBag2 {
+    dw_type: u32,
+    vt: u16,
+    cf_type: u16,
+    dw_hint: u32,
+    pstr_name: *mut u16,
+    clsid: GUID,
+}
+
+#[repr(C)]
+struct VariantUi1 {
+    vt: u16,
+    reserved: [u16; 3],
+    val: u64,
+    pad: u64,
+}
+
+#[repr(C)]
+struct IPropertyBag2Vtbl {
+    unknown: IUnknownVtbl,
+    _read: usize,
+    write: unsafe extern "system" fn(*mut c_void, u32, *mut PropBag2, *mut VariantUi1) -> i32,
+}
 
 #[repr(C)]
 struct IWICImagingFactoryVtbl {
@@ -116,18 +159,40 @@ pub fn encode_png(img: &RawImage, crop: Rect) -> Result<Vec<u8>, i32> {
         }
 
         let mut frame_raw: *mut c_void = ptr::null_mut();
+        let mut props_raw: *mut c_void = ptr::null_mut();
         let hr = (encoder.vtbl().create_new_frame)(
             encoder.as_raw(),
             &mut frame_raw,
-            ptr::null_mut(),
+            &mut props_raw,
         );
         if hr < 0 {
             return Err(hr);
         }
         let frame = ComPtr::<IWICBitmapFrameEncodeVtbl>::from_raw(frame_raw)
             .ok_or(err::ERR_ENCODE_FAILED)?;
+        let props = ComPtr::<IPropertyBag2Vtbl>::from_raw(props_raw);
 
-        let hr = (frame.vtbl().initialize)(frame.as_raw(), ptr::null_mut());
+        if let Some(ref bag) = props {
+            let mut opt_name = FILTER_OPTION_W;
+            let mut pb = PropBag2 {
+                dw_type: 0,
+                vt: 0,
+                cf_type: 0,
+                dw_hint: 0,
+                pstr_name: opt_name.as_mut_ptr(),
+                clsid: GUID::from_u128(0),
+            };
+            let mut var = VariantUi1 {
+                vt: VT_UI1,
+                reserved: [0; 3],
+                val: WIC_PNG_FILTER_SUB as u64,
+                pad: 0,
+            };
+            let _ = (bag.vtbl().write)(bag.as_raw(), 1, &mut pb, &mut var);
+        }
+
+        let props_ptr = props.as_ref().map_or(ptr::null_mut(), |p| p.as_raw());
+        let hr = (frame.vtbl().initialize)(frame.as_raw(), props_ptr);
         if hr < 0 {
             return Err(hr);
         }

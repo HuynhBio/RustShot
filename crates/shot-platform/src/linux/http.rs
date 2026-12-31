@@ -20,8 +20,7 @@ const CURLOPT_POSTFIELDSIZE_LARGE: c_int = 30120;
 type CurlEasyInitFn = unsafe extern "C" fn() -> *mut c_void;
 type CurlEasyCleanupFn = unsafe extern "C" fn(*mut c_void);
 type CurlEasyPerformFn = unsafe extern "C" fn(*mut c_void) -> c_int;
-type CurlEasySetoptPtrFn = unsafe extern "C" fn(*mut c_void, c_int, *const c_void) -> c_int;
-type CurlEasySetoptI64Fn = unsafe extern "C" fn(*mut c_void, c_int, i64) -> c_int;
+type CurlEasySetoptFn = unsafe extern "C" fn(*mut c_void, c_int, ...) -> c_int;
 type CurlSlistAppendFn = unsafe extern "C" fn(*mut c_void, *const c_char) -> *mut c_void;
 type CurlSlistFreeAllFn = unsafe extern "C" fn(*mut c_void);
 
@@ -56,8 +55,7 @@ pub fn upload_imgur(png_bytes: &[u8], client_id: &str) -> Result<String, i32> {
         let init: CurlEasyInitFn = curl_lib.symbol(b"curl_easy_init\0")?;
         let cleanup: CurlEasyCleanupFn = curl_lib.symbol(b"curl_easy_cleanup\0")?;
         let perform: CurlEasyPerformFn = curl_lib.symbol(b"curl_easy_perform\0")?;
-        let setopt_ptr: CurlEasySetoptPtrFn = curl_lib.symbol(b"curl_easy_setopt\0")?;
-        let setopt_i64: CurlEasySetoptI64Fn = curl_lib.symbol(b"curl_easy_setopt\0")?;
+        let setopt: CurlEasySetoptFn = curl_lib.symbol(b"curl_easy_setopt\0")?;
         let slist_append: CurlSlistAppendFn = curl_lib.symbol(b"curl_slist_append\0")?;
         let slist_free: CurlSlistFreeAllFn = curl_lib.symbol(b"curl_slist_free_all\0")?;
 
@@ -76,16 +74,12 @@ pub fn upload_imgur(png_bytes: &[u8], client_id: &str) -> Result<String, i32> {
 
         let mut body: Vec<u8> = Vec::new();
         let url = b"https://api.imgur.com/3/image\0";
-        let _ = setopt_ptr(curl, CURLOPT_URL, url.as_ptr().cast::<c_void>());
-        let _ = setopt_ptr(curl, CURLOPT_HTTPHEADER, hdrs);
-        let _ = setopt_ptr(curl, CURLOPT_POSTFIELDS, png_bytes.as_ptr().cast::<c_void>());
-        let _ = setopt_i64(curl, CURLOPT_POSTFIELDSIZE_LARGE, png_bytes.len() as i64);
-        let _ = setopt_ptr(
-            curl,
-            CURLOPT_WRITEFUNCTION,
-            curl_write_cb as *const c_void,
-        );
-        let _ = setopt_ptr(
+        let _ = setopt(curl, CURLOPT_URL, url.as_ptr().cast::<c_void>());
+        let _ = setopt(curl, CURLOPT_HTTPHEADER, hdrs);
+        let _ = setopt(curl, CURLOPT_POSTFIELDS, png_bytes.as_ptr().cast::<c_void>());
+        let _ = setopt(curl, CURLOPT_POSTFIELDSIZE_LARGE, png_bytes.len() as i64);
+        let _ = setopt(curl, CURLOPT_WRITEFUNCTION, curl_write_cb as *const c_void);
+        let _ = setopt(
             curl,
             CURLOPT_WRITEDATA,
             (&mut body as *mut Vec<u8>).cast::<c_void>(),

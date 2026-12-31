@@ -191,8 +191,174 @@ struct XImage {
     f_destroy_image: Option<unsafe extern "C" fn(*mut XImage) -> c_int>,
 }
 
+const LC_CTYPE: c_int = 0;
+const XIM_PREEDIT_NOTHING: c_long = 0x0008;
+const XIM_STATUS_NOTHING: c_long = 0x0400;
+const IPC_PRIVATE: c_int = 0;
+const IPC_CREAT: c_int = 0o1000;
+const IPC_RMID: c_int = 0;
+
+#[repr(C)]
+struct XShmSegmentInfo {
+    shmseg: c_ulong,
+    shmid: c_int,
+    shmaddr: *mut c_char,
+    read_only: c_int,
+}
+
 extern "C" {
     fn poll(fds: *mut PollFd, nfds: c_ulong, timeout: c_int) -> c_int;
+    fn setlocale(category: c_int, locale: *const c_char) -> *mut c_char;
+    fn shmget(key: c_int, size: usize, shmflg: c_int) -> c_int;
+    fn shmat(shmid: c_int, shmaddr: *const c_void, shmflg: c_int) -> *mut c_void;
+    fn shmdt(shmaddr: *const c_void) -> c_int;
+    fn shmctl(shmid: c_int, cmd: c_int, buf: *mut c_void) -> c_int;
+}
+
+type XShmQueryExtensionFn = unsafe extern "C" fn(*mut c_void) -> c_int;
+type XShmCreateImageFn = unsafe extern "C" fn(
+    *mut c_void,
+    *mut c_void,
+    c_uint,
+    c_int,
+    *mut c_char,
+    *mut XShmSegmentInfo,
+    c_uint,
+    c_uint,
+) -> *mut XImage;
+type XShmAttachFn = unsafe extern "C" fn(*mut c_void, *mut XShmSegmentInfo) -> c_int;
+type XShmDetachFn = unsafe extern "C" fn(*mut c_void, *mut XShmSegmentInfo) -> c_int;
+type XShmPutImageFn = unsafe extern "C" fn(
+    *mut c_void,
+    c_ulong,
+    *mut c_void,
+    *mut XImage,
+    c_int,
+    c_int,
+    c_int,
+    c_int,
+    c_uint,
+    c_uint,
+    c_int,
+) -> c_int;
+type XSyncFn = unsafe extern "C" fn(*mut c_void, c_int) -> c_int;
+
+/// Fixed 512 KB MIT-SHM strip attached once to X11 for zero-socket-copy `XShmPutImage` blits.
+struct XShmStrip {
+    _xext: DynLib,
+    dpy: *mut c_void,
+    ximg: *mut XImage,
+    shminfo: XShmSegmentInfo,
+    shm_detach: XShmDetachFn,
+    shm_put: XShmPutImageFn,
+}
+
+impl XShmStrip {
+    unsafe fn try_create(dpy: *mut c_void, visual: *mut c_void, depth: c_int) -> Option<Self> {
+        let xext = DynLib::open_any(&[b"libXext.so.6\0", b"libXext.so\0"]).ok()?;
+        let query_ext: XShmQueryExtensionFn = xext.symbol(b"XShmQueryExtension\0").ok()?;
+        let create_img: XShmCreateImageFn = xext.symbol(b"XShmCreateImage\0").ok()?;
+        let shm_attach: XShmAttachFn = xext.symbol(b"XShmAttach\0").ok()?;
+        let shm_detach: XShmDetachFn = xext.symbol(b"XShmDetach\0").ok()?;
+        let shm_put: XShmPutImageFn = xext.symbol(b"XShmPutImage\0").ok()?;
+
+        if query_ext(dpy) == 0 {
+            return None;
+        }
+
+        let mut shminfo: XShmSegmentInfo = core::mem::zeroed();
+        let ximg = create_img(
+            dpy,
+            visual,
+            depth as c_uint,
+            ZPIXMAP,
+            ptr::null_mut(),
+            &mut shminfo,
+            SCRATCH_BUF_PIXELS as c_uint,
+            1,
+        );
+        if ximg.is_null() {
+            return None;
+        }
+
+        let total_bytes = SCRATCH_BUF_PIXELS * 4;
+        shminfo.shmid = shmget(IPC_PRIVATE, total_bytes, IPC_CREAT | 0o600);
+        if shminfo.shmid < 0 {
+            if let Some(d) = (*ximg).f_destroy_image {
+                let _ = d(ximg);
+            }
+            return None;
+        }
+
+        let addr = shmat(shminfo.shmid, ptr::null(), 0);
+        let _ = shmctl(shminfo.shmid, IPC_RMID, ptr::null_mut());
+        if addr as isize == -1 {
+            if let Some(d) = (*ximg).f_destroy_image {
+                let _ = d(ximg);
+            }
+            return None;
+        }
+
+        shminfo.shmaddr = addr.cast::<c_char>();
+        shminfo.read_only = 0;
+        (*ximg).data = shminfo.shmaddr;
+
+        if shm_attach(dpy, &mut shminfo) == 0 {
+            let _ = shmdt(addr);
+            (*ximg).data = ptr::null_mut();
+            if let Some(d) = (*ximg).f_destroy_image {
+                let _ = d(ximg);
+            }
+            return None;
+        }
+
+        Some(Self {
+            _xext: xext,
+            dpy,
+            ximg,
+            shminfo,
+            shm_detach,
+            shm_put,
+        })
+    }
+
+    #[inline]
+    unsafe fn pixels_mut(&mut self) -> &mut [u32] {
+        core::slice::from_raw_parts_mut(self.shminfo.shmaddr.cast::<u32>(), SCRATCH_BUF_PIXELS)
+    }
+
+    unsafe fn blit(&mut self, win: c_ulong, gc: *mut c_void, band: Rect) {
+        (*self.ximg).width = band.w as c_int;
+        (*self.ximg).height = band.h as c_int;
+        (*self.ximg).bytes_per_line = (band.w * 4) as c_int;
+        let _ = (self.shm_put)(
+            self.dpy,
+            win,
+            gc,
+            self.ximg,
+            0,
+            0,
+            band.x,
+            band.y,
+            band.w,
+            band.h,
+            0,
+        );
+    }
+}
+
+impl Drop for XShmStrip {
+    fn drop(&mut self) {
+        // SAFETY: Detaches MIT-SHM segment, unmaps shared memory, and destroys XImage.
+        unsafe {
+            let _ = (self.shm_detach)(self.dpy, &mut self.shminfo);
+            let _ = shmdt(self.shminfo.shmaddr.cast::<c_void>());
+            (*self.ximg).data = ptr::null_mut();
+            if let Some(d) = (*self.ximg).f_destroy_image {
+                let _ = d(self.ximg);
+            }
+        }
+    }
 }
 
 type XOpenDisplayFn = unsafe extern "C" fn(*const c_char) -> *mut c_void;
@@ -253,6 +419,19 @@ type XFlushFn = unsafe extern "C" fn(*mut c_void) -> c_int;
 type XLookupKeysymFn = unsafe extern "C" fn(*mut XKeyEvent, c_int) -> c_ulong;
 type XLookupStringFn =
     unsafe extern "C" fn(*mut XKeyEvent, *mut c_char, c_int, *mut c_ulong, *mut c_void) -> c_int;
+type XOpenImFn =
+    unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_char, *mut c_char) -> *mut c_void;
+type XCloseImFn = unsafe extern "C" fn(*mut c_void) -> c_int;
+type XCreateIcFn = unsafe extern "C" fn(*mut c_void, ...) -> *mut c_void;
+type XDestroyIcFn = unsafe extern "C" fn(*mut c_void);
+type XUtf8LookupStringFn = unsafe extern "C" fn(
+    *mut c_void,
+    *mut XKeyEvent,
+    *mut c_char,
+    c_int,
+    *mut c_ulong,
+    *mut c_int,
+) -> c_int;
 
 fn map_keysym(sym: c_ulong) -> Option<KeyCode> {
     match sym {
@@ -303,8 +482,16 @@ pub fn run_overlay(bg: &RawImage, state: &mut AppState) -> Result<OverlayAction,
         let x_pending: XPendingFn = x11.symbol(b"XPending\0")?;
         let x_next_ev: XNextEventFn = x11.symbol(b"XNextEvent\0")?;
         let x_flush: XFlushFn = x11.symbol(b"XFlush\0")?;
+        let x_sync: Option<XSyncFn> = x11.symbol(b"XSync\0").ok();
         let x_lookup_keysym: XLookupKeysymFn = x11.symbol(b"XLookupKeysym\0")?;
         let x_lookup_string: Option<XLookupStringFn> = x11.symbol(b"XLookupString\0").ok();
+        let x_open_im: Option<XOpenImFn> = x11.symbol(b"XOpenIM\0").ok();
+        let x_close_im: Option<XCloseImFn> = x11.symbol(b"XCloseIM\0").ok();
+        let x_create_ic: Option<XCreateIcFn> = x11.symbol(b"XCreateIC\0").ok();
+        let x_destroy_ic: Option<XDestroyIcFn> = x11.symbol(b"XDestroyIC\0").ok();
+        let x_utf8_lookup: Option<XUtf8LookupStringFn> = x11.symbol(b"Xutf8LookupString\0").ok();
+
+        let _ = setlocale(LC_CTYPE, b"\0".as_ptr().cast::<c_char>());
 
         let dpy = x_open(ptr::null());
         if dpy.is_null() {
@@ -343,9 +530,37 @@ pub fn run_overlay(bg: &RawImage, state: &mut AppState) -> Result<OverlayAction,
         let gc = x_create_gc(dpy, win, 0, ptr::null_mut());
         x_map_raised(dpy, win);
         let _ = x_grab_kb(dpy, win, 1, 1, 1, 0);
+
+        // Open XIM / XIC for full UTF-8 / Vietnamese IME input via `Xutf8LookupString`.
+        let xim = match x_open_im {
+            Some(f) => f(dpy, ptr::null_mut(), ptr::null_mut(), ptr::null_mut()),
+            None => ptr::null_mut(),
+        };
+        let xic = if !xim.is_null() {
+            match x_create_ic {
+                Some(f) => f(
+                    xim,
+                    b"inputStyle\0".as_ptr().cast::<c_char>(),
+                    XIM_PREEDIT_NOTHING | XIM_STATUS_NOTHING,
+                    b"clientWindow\0".as_ptr().cast::<c_char>(),
+                    win,
+                    ptr::null::<c_char>(),
+                ),
+                None => ptr::null_mut(),
+            }
+        } else {
+            ptr::null_mut()
+        };
+
         state.dirty.mark_full(bg.width, bg.height);
 
-        let mut scratch: Box<[u32]> = vec![0u32; SCRATCH_BUF_PIXELS].into_boxed_slice();
+        let mut shm_strip = XShmStrip::try_create(dpy, visual, depth);
+        let mut fallback_scratch: Box<[u32]> = if shm_strip.is_some() {
+            Box::new([])
+        } else {
+            vec![0u32; SCRATCH_BUF_PIXELS].into_boxed_slice()
+        };
+
         let mut flush_dirty = |state: &mut AppState| {
             if let Some(tid) = state.text_needs_raster.take() {
                 state.mark_text_dirty(tid);
@@ -356,36 +571,43 @@ pub fn run_overlay(bg: &RawImage, state: &mut AppState) -> Result<OverlayAction,
             }
             if let Some(dirty) = state.dirty.take_clamped(bg.width, bg.height) {
                 DirtyRegion::for_each_band(dirty, SCRATCH_BUF_PIXELS, |band| {
-                    composite_band(bg, state, band, &mut scratch);
-                    let ximg = x_create_img(
-                        dpy,
-                        visual,
-                        depth as c_uint,
-                        ZPIXMAP,
-                        0,
-                        scratch.as_mut_ptr().cast::<c_char>(),
-                        band.w,
-                        band.h,
-                        32,
-                        (band.w * 4) as c_int,
-                    );
-                    if !ximg.is_null() {
-                        let _ = x_put_img(
+                    if let Some(ref mut strip) = shm_strip {
+                        composite_band(bg, state, band, strip.pixels_mut());
+                        strip.blit(win, gc, band);
+                        if let Some(sync_fn) = x_sync {
+                            let _ = sync_fn(dpy, 0);
+                        }
+                    } else {
+                        composite_band(bg, state, band, &mut fallback_scratch);
+                        let ximg = x_create_img(
                             dpy,
-                            win,
-                            gc,
-                            ximg,
+                            visual,
+                            depth as c_uint,
+                            ZPIXMAP,
                             0,
-                            0,
-                            band.x,
-                            band.y,
+                            fallback_scratch.as_mut_ptr().cast::<c_char>(),
                             band.w,
                             band.h,
+                            32,
+                            (band.w * 4) as c_int,
                         );
-                        // Detach data pointer before destroying XImage so Xlib does not free `scratch`.
-                        (*ximg).data = ptr::null_mut();
-                        if let Some(destroy) = (*ximg).f_destroy_image {
-                            let _ = destroy(ximg);
+                        if !ximg.is_null() {
+                            let _ = x_put_img(
+                                dpy,
+                                win,
+                                gc,
+                                ximg,
+                                0,
+                                0,
+                                band.x,
+                                band.y,
+                                band.w,
+                                band.h,
+                            );
+                            (*ximg).data = ptr::null_mut();
+                            if let Some(destroy) = (*ximg).f_destroy_image {
+                                let _ = destroy(ximg);
+                            }
                         }
                     }
                 });
@@ -467,20 +689,36 @@ pub fn run_overlay(bg: &RawImage, state: &mut AppState) -> Result<OverlayAction,
                         if state.is_editing_text()
                             && !matches!(sym, XK_ESCAPE | XK_RETURN | XK_BACKSPACE)
                         {
-                            if let Some(lookup) = x_lookup_string {
-                                let mut buf = [0u8; 32];
-                                let mut ks: c_ulong = 0;
-                                let n = lookup(
+                            let mut buf = [0u8; 64];
+                            let mut ks: c_ulong = 0;
+                            let n = if !xic.is_null() {
+                                if let Some(utf8_fn) = x_utf8_lookup {
+                                    let mut status: c_int = 0;
+                                    utf8_fn(
+                                        xic,
+                                        &mut k,
+                                        buf.as_mut_ptr().cast::<c_char>(),
+                                        buf.len() as c_int,
+                                        &mut ks,
+                                        &mut status,
+                                    )
+                                } else {
+                                    0
+                                }
+                            } else if let Some(lookup) = x_lookup_string {
+                                lookup(
                                     &mut k,
                                     buf.as_mut_ptr().cast::<c_char>(),
                                     buf.len() as c_int,
                                     &mut ks,
                                     ptr::null_mut(),
-                                );
-                                if n > 0 {
-                                    if let Ok(s) = core::str::from_utf8(&buf[..n as usize]) {
-                                        state.handle_text_input(s);
-                                    }
+                                )
+                            } else {
+                                0
+                            };
+                            if n > 0 {
+                                if let Ok(s) = core::str::from_utf8(&buf[..n as usize]) {
+                                    state.handle_text_input(s);
                                 }
                             }
                         } else if let Some(kc) = map_keysym(sym) {
@@ -514,7 +752,19 @@ pub fn run_overlay(bg: &RawImage, state: &mut AppState) -> Result<OverlayAction,
             }
         }
 
+        drop(flush_dirty);
+        drop(shm_strip);
         let _ = x_ungrab_kb(dpy, 0);
+        if !xic.is_null() {
+            if let Some(destroy_ic) = x_destroy_ic {
+                destroy_ic(xic);
+            }
+        }
+        if !xim.is_null() {
+            if let Some(close_im) = x_close_im {
+                let _ = close_im(xim);
+            }
+        }
         if !gc.is_null() {
             let _ = x_free_gc(dpy, gc);
         }

@@ -118,16 +118,23 @@ pub fn init_dpi_awareness() {
     }
 }
 
-/// Enumerates all attached physical monitors in virtual desktop coordinates.
+type GetDpiForMonitorFn =
+    unsafe extern "system" fn(HMONITOR, i32, *mut u32, *mut u32) -> i32;
+
+/// Enumerates all attached physical monitors in virtual desktop coordinates with HiDPI scale.
 pub fn enumerate_monitors() -> Vec<MonitorInfo> {
-    let mut list: Vec<MonitorInfo> = Vec::new();
+    struct EnumCtx {
+        monitors: Vec<MonitorInfo>,
+        get_dpi: Option<GetDpiForMonitorFn>,
+    }
+
     unsafe extern "system" fn callback(
         hmon: HMONITOR,
         _hdc: HDC,
         _lprc: *mut RECT,
         data: LPARAM,
     ) -> BOOL {
-        let monitors = &mut *(data as *mut Vec<MonitorInfo>);
+        let ctx = &mut *(data as *mut EnumCtx);
         let mut info: MONITORINFO = core::mem::zeroed();
         info.cbSize = core::mem::size_of::<MONITORINFO>() as u32;
         if GetMonitorInfoW(hmon, &mut info) != 0 {
@@ -135,11 +142,20 @@ pub fn enumerate_monitors() -> Vec<MonitorInfo> {
             let w = (r.right - r.left).max(0) as u32;
             let h = (r.bottom - r.top).max(0) as u32;
             if w > 0 && h > 0 {
-                let idx = monitors.len();
-                monitors.push(MonitorInfo {
+                let mut scale_milli = 1000u32;
+                if let Some(get_dpi) = ctx.get_dpi {
+                    let mut dpi_x = 96u32;
+                    let mut dpi_y = 96u32;
+                    // 0 = MDT_EFFECTIVE_DPI
+                    if get_dpi(hmon, 0, &mut dpi_x, &mut dpi_y) == 0 && dpi_x >= 48 {
+                        scale_milli = (dpi_x * 1000) / 96;
+                    }
+                }
+                let idx = ctx.monitors.len();
+                ctx.monitors.push(MonitorInfo {
                     index: idx,
                     bounds: Rect::new(r.left, r.top, w, h),
-                    scale_milli: 1000,
+                    scale_milli,
                     primary: (info.dwFlags & MONITORINFOF_PRIMARY) != 0,
                 });
             }
@@ -147,16 +163,31 @@ pub fn enumerate_monitors() -> Vec<MonitorInfo> {
         1
     }
 
-    // SAFETY: `list` outlives the synchronous `EnumDisplayMonitors` call.
+    // SAFETY: Dynamically loads `shcore.dll` (optional) for `GetDpiForMonitor` and frees it
+    // immediately after the synchronous `EnumDisplayMonitors` call.
     unsafe {
+        let shcore = LoadLibraryA(b"shcore.dll\0".as_ptr());
+        let get_dpi = if !shcore.is_null() {
+            GetProcAddress(shcore, b"GetDpiForMonitor\0".as_ptr())
+                .map(|f| core::mem::transmute::<_, GetDpiForMonitorFn>(f))
+        } else {
+            None
+        };
+        let mut ctx = EnumCtx {
+            monitors: Vec::new(),
+            get_dpi,
+        };
         EnumDisplayMonitors(
             ptr::null_mut(),
             ptr::null(),
             Some(callback),
-            (&mut list as *mut Vec<MonitorInfo>) as LPARAM,
+            (&mut ctx as *mut EnumCtx) as LPARAM,
         );
+        if !shcore.is_null() {
+            FreeLibrary(shcore);
+        }
+        ctx.monitors
     }
-    list
 }
 
 /// Captures the full virtual desktop (`None`) or a specific monitor (`Some(idx)`).
@@ -191,13 +222,13 @@ pub fn capture_screen(screen_index: Option<usize>) -> Result<RawImage, i32> {
         return Err(err::ERR_NO_DISPLAY);
     }
 
-    // Try fast GPU-backed DXGI Desktop Duplication first.
-    if let Ok(img) = capture_dxgi(target_rect) {
+    // Fast path for one-shot capture: GDI BitBlt avoids ~100ms cold D3D11CreateDevice startup.
+    if let Ok(img) = capture_bitblt(target_rect) {
         return Ok(img);
     }
 
-    // Fallback to GDI BitBlt (works in RDP, headless sessions, and static desktops).
-    capture_bitblt(target_rect)
+    // Fallback to GPU-backed DXGI Desktop Duplication.
+    capture_dxgi(target_rect)
 }
 
 // ---------------------------------------------------------------------------
@@ -380,7 +411,9 @@ fn capture_dxgi(target: Rect) -> Result<RawImage, i32> {
                     let mut desc = MaybeUninit::<DxgiOutputDesc>::zeroed();
                     if (output.vtbl().get_desc)(output.as_raw(), desc.as_mut_ptr()) >= 0 {
                         let desc = desc.assume_init();
-                        if desc.attached_to_desktop != 0 {
+                        // Only capture unrotated outputs via DXGI (1 = DXGI_MODE_ROTATION_IDENTITY);
+                        // rotated outputs fall back to BitBlt which handles DWM rotation safely.
+                        if desc.attached_to_desktop != 0 && desc.rotation == 1 {
                             let r = desc.desktop_coordinates;
                             let out_rect = Rect::new(
                                 r.left,
@@ -400,6 +433,8 @@ fn capture_dxgi(target: Rect) -> Result<RawImage, i32> {
                                 )?;
                                 captured_any = true;
                             }
+                        } else if desc.attached_to_desktop != 0 && desc.rotation != 1 {
+                            return Err(err::ERR_UNSUPPORTED);
                         }
                     }
                     output_idx += 1;
@@ -541,10 +576,22 @@ unsafe fn capture_dxgi_output(
         let src_y = (overlap.y - out_rect.y) as usize;
         let dst_x = (overlap.x - target.x) as usize;
         let dst_y = (overlap.y - target.y) as usize;
-        let copy_w = overlap.w as usize;
-        let copy_h = overlap.h as usize;
-        let dst_stride = target.w as usize;
+        let tex_w = staging_desc.width as usize;
+        let tex_h = staging_desc.height as usize;
         let src_pitch = mapped.row_pitch as usize;
+        let max_pitch_px = src_pitch / 4;
+        if src_x >= tex_w || src_y >= tex_h || src_x >= max_pitch_px || mapped.p_data.is_null() {
+            (context.vtbl().unmap)(context.as_raw(), staging.as_raw(), 0);
+            return Err(err::ERR_CAPTURE_FAILED);
+        }
+        let copy_w = (overlap.w as usize)
+            .min(tex_w - src_x)
+            .min(max_pitch_px - src_x)
+            .min((target.w as usize).saturating_sub(dst_x));
+        let copy_h = (overlap.h as usize)
+            .min(tex_h - src_y)
+            .min((target.h as usize).saturating_sub(dst_y));
+        let dst_stride = target.w as usize;
         let src_base = mapped.p_data as *const u8;
 
         for row in 0..copy_h {
