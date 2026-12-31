@@ -266,6 +266,27 @@ fn run() -> i32 {
                         export_capture(&backend, baked, full, &opts, &cfg, false)
                     }
                 }
+                OverlayAction::SaveAs(rect) => {
+                    let (y, mo, d, h, mi, s) = backend.local_timestamp();
+                    let default_name = format_timestamp_filename(y, mo, d, h, mi, s);
+                    let chosen = match backend.pick_save_as_path(&default_name, &cfg.save_dir) {
+                        Ok(Some(p)) => p,
+                        Ok(None) => return 0,
+                        Err(_) => auto_save_path(&backend, &cfg),
+                    };
+                    let mut save_opts = opts.clone();
+                    save_opts.path = Some(chosen);
+                    save_opts.clipboard = false;
+                    save_opts.raw_stdout = false;
+                    if state.store.is_empty() {
+                        export_capture(&backend, bg, rect, &save_opts, &cfg, false)
+                    } else {
+                        let baked = bake_annotations_for_export(&bg, rect, &state.store);
+                        drop(bg);
+                        let full = baked.full_rect();
+                        export_capture(&backend, baked, full, &save_opts, &cfg, false)
+                    }
+                }
                 OverlayAction::Copy(rect) => {
                     if state.store.is_empty() {
                         export_capture(&backend, bg, rect, &opts, &cfg, true)
