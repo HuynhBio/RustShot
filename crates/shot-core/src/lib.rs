@@ -4,13 +4,18 @@
 extern crate alloc;
 
 pub mod annotation;
+pub mod compositor;
+pub mod dirty;
 pub mod fmt_ascii;
 pub mod state;
+pub mod toolbar;
 
 use alloc::boxed::Box;
 
 pub use annotation::{Annotation, ToolKind};
-pub use state::{AppState, OverlayAction};
+pub use dirty::{DirtyRegion, SCRATCH_BUF_PIXELS};
+pub use state::{AppState, KeyCode, Modifiers, OverlayAction, OverlayConfig, ResizeHandle};
+pub use toolbar::ToolbarButton;
 
 /// Platform-agnostic integer error codes (avoids `core::fmt` bloat in release builds).
 pub mod err {
