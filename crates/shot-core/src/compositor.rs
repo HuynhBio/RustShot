@@ -1,8 +1,6 @@
-//! Single-Buffer + Banded Dirty-Rect Compositor.
-//!
-//! Computes dimmed background, crisp selection frame, 8 resize handles, and the
-//! floating vector toolbar on-the-fly inside a bounded ~512 KB scratch strip.
+//! Single-Buffer + Banded Dirty-Rect Compositor (Phase 2 + Phase 3 annotations).
 
+use crate::raster::render_annotations_band;
 use crate::state::ResizeHandle;
 use crate::toolbar;
 use crate::{AppState, RawImage, Rect};
@@ -19,8 +17,6 @@ pub const fn dim_pixel(px: u32) -> u32 {
 }
 
 /// Composites `band` (in local image coordinates) into `scratch`.
-///
-/// `scratch.len()` must be at least `(band.w as usize) * (band.h as usize)`.
 pub fn composite_band(bg: &RawImage, state: &AppState, band: Rect, scratch: &mut [u32]) {
     if band.is_empty() {
         return;
@@ -49,7 +45,6 @@ pub fn composite_band(bg: &RawImage, state: &AppState, band: Rect, scratch: &mut
         };
 
         if !in_sel_y {
-            // Fast path: entire scanline is dimmed.
             for col in 0..bw {
                 let sx = band.x + col as i32;
                 if sx >= 0 && (sx as u32) < bg.width {
@@ -73,7 +68,12 @@ pub fn composite_band(bg: &RawImage, state: &AppState, band: Rect, scratch: &mut
         }
     }
 
-    // 2. Selection border + 8 resize handles + floating toolbar.
+    // 2. Render active vector annotations & filters clipped to `band`.
+    if !state.store.is_empty() {
+        render_annotations_band(scratch, band, &state.store);
+    }
+
+    // 3. Selection border + 8 resize handles + floating toolbar.
     if let Some(s) = sel {
         if !s.is_empty() {
             draw_selection_border(scratch, band, s);
@@ -85,10 +85,16 @@ pub fn composite_band(bg: &RawImage, state: &AppState, band: Rect, scratch: &mut
                     s,
                     bg.width,
                     bg.height,
+                    state.active_tool,
                     state.hovered_button,
                 );
             }
         }
+    }
+
+    // 4. Right-click Color Wheel popup (if open).
+    if let Some((cx, cy)) = state.color_wheel_pos {
+        toolbar::render_color_wheel_band(scratch, band, cx, cy, state.active_color);
     }
 }
 
@@ -168,20 +174,16 @@ mod tests {
 
     #[test]
     fn compositor_preserves_selection_and_dims_outside() {
-        let bg = RawImage::new(400, 300, vec![0xFF80_6040u32; 400 * 300].into_boxed_slice());
+        let bg = RawImage::new(500, 350, vec![0xFF80_6040u32; 500 * 350].into_boxed_slice());
         let mut state = AppState::default();
         state.selection = Some(Rect::new(100, 80, 100, 80));
 
-        let band = Rect::new(0, 0, 400, 300);
-        let mut scratch = vec![0u32; 400 * 300];
+        let band = Rect::new(0, 0, 500, 350);
+        let mut scratch = vec![0u32; 500 * 350];
         composite_band(&bg, &state, band, &mut scratch);
 
-        // Outside selection -> dimmed.
         assert_eq!(scratch[0], 0xFF40_3020);
-        // Interior of selection (away from border/handles/toolbar) -> undimmed.
-        assert_eq!(scratch[120 * 400 + 150], 0xFF80_6040);
-        // Top border pixel (away from Top midpoint handle at x=150) -> accent color.
-        assert_eq!(scratch[80 * 400 + 120], BORDER_ACCENT);
+        assert_eq!(scratch[120 * 500 + 150], 0xFF80_6040);
+        assert_eq!(scratch[80 * 500 + 120], BORDER_ACCENT);
     }
 }
-

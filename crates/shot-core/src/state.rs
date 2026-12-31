@@ -1,13 +1,10 @@
-//! Platform-independent interactive overlay state machine (Phase 2).
-//!
-//! Supports drag-selection, 8 resize handles, drag-move, 1px arrow nudging
-//! (`← ↑ ↓ →`, `Shift`, `Ctrl+Shift`), Last Region, and Accept-on-Select.
+//! Platform-independent interactive overlay & annotation state machine (Phase 2 + Phase 3).
 
-use alloc::vec::Vec;
-
+use crate::annotation::{Annotation, AnnotationStore};
 use crate::dirty::DirtyRegion;
-use crate::toolbar::{self, ToolbarButton};
-use crate::{Annotation, Rect, ToolKind};
+use crate::raster::snap_angle_45;
+use crate::toolbar::{self, ToolbarButton, WHEEL_COLORS};
+use crate::{RawImage, Rect, ToolKind};
 
 /// Result returned by the interactive overlay window.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -21,15 +18,12 @@ pub enum OverlayAction {
 /// Overlay startup options.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct OverlayConfig {
-    /// Immediately accept (save/copy) as soon as mouse button is released after selecting.
     pub accept_on_select: bool,
-    /// If `true` and `accept_on_select` triggers, emit `Copy` instead of `Save`.
     pub accept_as_copy: bool,
-    /// Restored previous region, if available.
     pub last_region: Option<Rect>,
 }
 
-/// Modifier key state for keyboard nudging and shortcuts.
+/// Modifier key state for keyboard nudging, angle-locking, and shortcuts.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Modifiers {
     pub shift: bool,
@@ -41,13 +35,16 @@ pub struct Modifiers {
 pub enum KeyCode {
     Escape,
     Enter,
+    Backspace,
     Left,
     Right,
     Up,
     Down,
     KeyC,
-    KeyS,
+    KeyG,
     KeyP,
+    KeyS,
+    KeyZ,
 }
 
 /// Eight resize handles positioned on the corners and edge midpoints of `selection`.
@@ -76,7 +73,6 @@ impl ResizeHandle {
         Self::Left,
     ];
 
-    /// Center coordinate of this handle on `r`.
     #[inline]
     pub const fn anchor_point(self, r: Rect) -> (i32, i32) {
         let x1 = r.x;
@@ -104,6 +100,7 @@ enum DragMode {
     Creating { anchor_x: i32, anchor_y: i32 },
     Moving { offset_x: i32, offset_y: i32 },
     Resizing { handle: ResizeHandle, origin: Rect },
+    Drawing { tool: ToolKind },
 }
 
 const HANDLE_HIT_RADIUS: i32 = 7;
@@ -113,7 +110,15 @@ const HANDLE_PAD: i32 = 6;
 pub struct AppState {
     pub selection: Option<Rect>,
     pub active_tool: ToolKind,
-    pub annotations: Vec<Annotation>,
+    pub store: AnnotationStore,
+    pub active_color: u32,
+    pub thickness: u8,
+    pub counter_next: u16,
+    pub color_picker_active: bool,
+    pub color_wheel_pos: Option<(i32, i32)>,
+    pub editing_text_id: Option<u16>,
+    /// Signals platform layer to rasterize this text entry via GDI / FreeType.
+    pub text_needs_raster: Option<u16>,
     pub config: OverlayConfig,
     pub dirty: DirtyRegion,
     pub hovered_button: Option<ToolbarButton>,
@@ -125,7 +130,14 @@ impl Default for AppState {
         Self {
             selection: None,
             active_tool: ToolKind::Select,
-            annotations: Vec::new(),
+            store: AnnotationStore::new(),
+            active_color: WHEEL_COLORS[0],
+            thickness: 3,
+            counter_next: 1,
+            color_picker_active: false,
+            color_wheel_pos: None,
+            editing_text_id: None,
+            text_needs_raster: None,
             config: OverlayConfig::default(),
             dirty: DirtyRegion::new(),
             hovered_button: None,
@@ -135,7 +147,6 @@ impl Default for AppState {
 }
 
 impl AppState {
-    /// Creates an `AppState` configured with `OverlayConfig`, restoring `last_region` if valid.
     #[must_use]
     pub fn with_config(config: OverlayConfig, screen_w: u32, screen_h: u32) -> Self {
         let screen = Rect::new(0, 0, screen_w, screen_h);
@@ -155,7 +166,11 @@ impl AppState {
         matches!(self.drag, DragMode::Creating { .. })
     }
 
-    /// Marks the visual footprint (selection + handles + toolbar) of `sel` as dirty.
+    #[inline]
+    pub const fn is_editing_text(&self) -> bool {
+        self.editing_text_id.is_some()
+    }
+
     fn mark_selection_visuals(&mut self, sel: Option<Rect>, screen_w: u32, screen_h: u32) {
         if let Some(r) = sel {
             if !r.is_empty() {
@@ -171,7 +186,6 @@ impl AppState {
         }
     }
 
-    /// Hit-tests the 8 resize handles around `self.selection`.
     #[must_use]
     pub fn hit_test_handle(&self, x: i32, y: i32) -> Option<ResizeHandle> {
         let sel = self.selection?;
@@ -187,7 +201,60 @@ impl AppState {
         None
     }
 
-    /// Handles left mouse button press at local overlay coordinates `(x, y)`.
+    /// Samples a color from `bg` when Color Picker (`G`) is active.
+    pub fn pick_color_at(&mut self, bg: &RawImage, x: i32, y: i32) -> bool {
+        if !self.color_picker_active {
+            return false;
+        }
+        if x >= 0 && y >= 0 && (x as u32) < bg.width && (y as u32) < bg.height {
+            let px = bg.pixels[(y as usize) * (bg.width as usize) + (x as usize)];
+            self.active_color = px | 0xFF00_0000;
+        }
+        self.color_picker_active = false;
+        if let Some((cx, cy)) = self.color_wheel_pos {
+            self.dirty.mark(toolbar::color_wheel_rect(cx, cy));
+        }
+        true
+    }
+
+    /// Handles right-click: toggles Color Wheel if selection exists, otherwise cancels overlay.
+    pub fn handle_right_click(
+        &mut self,
+        x: i32,
+        y: i32,
+        screen_w: u32,
+        screen_h: u32,
+    ) -> Option<OverlayAction> {
+        if self.selection.is_none() {
+            return Some(OverlayAction::Cancel);
+        }
+        if let Some((ox, oy)) = self.color_wheel_pos.take() {
+            self.dirty.mark(toolbar::color_wheel_rect(ox, oy));
+            return None;
+        }
+        let cx = x.clamp(64, (screen_w as i32 - 64).max(64));
+        let cy = y.clamp(64, (screen_h as i32 - 64).max(64));
+        self.color_wheel_pos = Some((cx, cy));
+        self.dirty.mark(toolbar::color_wheel_rect(cx, cy));
+        None
+    }
+
+    /// Handles mouse wheel scroll: increments/decrements Counter value or stroke thickness.
+    pub fn handle_mouse_wheel(&mut self, delta: i32) {
+        if delta == 0 {
+            return;
+        }
+        let step: i32 = if delta > 0 { 1 } else { -1 };
+        if self.active_tool == ToolKind::Counter {
+            let next = (self.counter_next as i32 + step).clamp(1, 99) as u16;
+            self.counter_next = next;
+        } else {
+            let next = (self.thickness as i32 + step).clamp(1, 24) as u8;
+            self.thickness = next;
+        }
+    }
+
+    /// Handles left mouse button press.
     pub fn handle_mouse_down(
         &mut self,
         x: i32,
@@ -198,16 +265,114 @@ impl AppState {
         let x = x.clamp(0, (screen_w as i32 - 1).max(0));
         let y = y.clamp(0, (screen_h as i32 - 1).max(0));
 
-        // 1. Toolbar click has highest priority when selection is present.
+        // 1. Active Color Wheel takes priority.
+        if let Some((cx, cy)) = self.color_wheel_pos {
+            if let Some(color) = toolbar::color_wheel_hit_test(cx, cy, x, y) {
+                self.active_color = color;
+            }
+            self.color_wheel_pos = None;
+            self.dirty.mark(toolbar::color_wheel_rect(cx, cy));
+            return None;
+        }
+
+        // 2. Toolbar click.
         if let Some(sel) = self.selection {
             if !sel.is_empty() {
                 if let Some(btn) = toolbar::hit_test(sel, screen_w, screen_h, x, y) {
-                    return Some(btn.to_action(sel));
+                    self.editing_text_id = None;
+                    if let Some(tool) = btn.as_tool() {
+                        self.active_tool = tool;
+                        self.dirty.mark(toolbar::toolbar_rect(sel, screen_w, screen_h));
+                        return None;
+                    }
+                    match btn {
+                        ToolbarButton::Undo => {
+                            self.perform_undo();
+                            return None;
+                        }
+                        ToolbarButton::Redo => {
+                            self.perform_redo();
+                            return None;
+                        }
+                        _ => return btn.to_action(sel),
+                    }
                 }
             }
         }
 
-        // 2. Resize handle hit.
+        // 3. Drawing tools (when a non-Select tool is active and selection exists).
+        if self.active_tool != ToolKind::Select && self.selection.is_some() {
+            let pt = (
+                x.clamp(i16::MIN as i32, i16::MAX as i32) as i16,
+                y.clamp(i16::MIN as i32, i16::MAX as i32) as i16,
+            );
+            self.editing_text_id = None;
+
+            match self.active_tool {
+                ToolKind::Pencil => {
+                    let id = self.store.begin_pencil_stroke(pt);
+                    let ann = Annotation {
+                        kind: ToolKind::Pencil,
+                        color: self.active_color,
+                        thickness: self.thickness,
+                        p1: pt,
+                        p2: pt,
+                        extra_id: id,
+                    };
+                    self.store.push(ann);
+                    self.dirty.mark(self.store.bounds(&ann));
+                    self.drag = DragMode::Drawing {
+                        tool: ToolKind::Pencil,
+                    };
+                }
+                ToolKind::Counter => {
+                    let val = self.counter_next;
+                    self.counter_next = (val + 1).min(99);
+                    let ann = Annotation {
+                        kind: ToolKind::Counter,
+                        color: self.active_color,
+                        thickness: self.thickness,
+                        p1: pt,
+                        p2: pt,
+                        extra_id: val,
+                    };
+                    self.store.push(ann);
+                    self.dirty.mark(self.store.bounds(&ann));
+                }
+                ToolKind::Text => {
+                    let font_size = ((self.thickness as u16) * 4 + 14).clamp(14, 72);
+                    let id = self.store.alloc_text(font_size);
+                    let ann = Annotation {
+                        kind: ToolKind::Text,
+                        color: self.active_color,
+                        thickness: self.thickness,
+                        p1: pt,
+                        p2: pt,
+                        extra_id: id,
+                    };
+                    self.store.push(ann);
+                    self.editing_text_id = Some(id);
+                    self.text_needs_raster = Some(id);
+                    self.dirty.mark(self.store.bounds(&ann));
+                }
+                tool => {
+                    let ann = Annotation {
+                        kind: tool,
+                        color: self.active_color,
+                        thickness: self.thickness,
+                        p1: pt,
+                        p2: pt,
+                        extra_id: 0,
+                    };
+                    self.store.push(ann);
+                    self.dirty.mark(self.store.bounds(&ann));
+                    self.drag = DragMode::Drawing { tool };
+                }
+            }
+            return None;
+        }
+
+        // 4. Resize handle hit (Select mode).
         if let Some(handle) = self.hit_test_handle(x, y) {
             if let Some(origin) = self.selection {
                 self.drag = DragMode::Resizing { handle, origin };
@@ -215,7 +380,7 @@ impl AppState {
             }
         }
 
-        // 3. Inside selection -> move selection.
+        // 5. Inside selection -> move selection (Select mode).
         if let Some(sel) = self.selection {
             if x >= sel.x && y >= sel.y && x < sel.x + sel.w as i32 && y < sel.y + sel.h as i32 {
                 self.drag = DragMode::Moving {
@@ -226,7 +391,7 @@ impl AppState {
             }
         }
 
-        // 4. Start new drag selection.
+        // 6. Start new drag selection.
         let prev = self.selection;
         self.mark_selection_visuals(prev, screen_w, screen_h);
         self.hovered_button = None;
@@ -239,8 +404,25 @@ impl AppState {
         None
     }
 
-    /// Handles pointer movement at local overlay coordinates `(x, y)`.
-    pub fn handle_mouse_move(&mut self, x: i32, y: i32, screen_w: u32, screen_h: u32) {
+    /// Handles pointer movement (with optional modifier state for 45°/90° angle locking).
+    pub fn handle_mouse_move(
+        &mut self,
+        x: i32,
+        y: i32,
+        screen_w: u32,
+        screen_h: u32,
+    ) {
+        self.handle_mouse_move_with_mods(x, y, Modifiers::default(), screen_w, screen_h);
+    }
+
+    pub fn handle_mouse_move_with_mods(
+        &mut self,
+        x: i32,
+        y: i32,
+        mods: Modifiers,
+        screen_w: u32,
+        screen_h: u32,
+    ) {
         let x = x.clamp(0, (screen_w as i32 - 1).max(0));
         let y = y.clamp(0, (screen_h as i32 - 1).max(0));
 
@@ -294,6 +476,38 @@ impl AppState {
                     self.mark_selection_visuals(Some(next), screen_w, screen_h);
                 }
             }
+            DragMode::Drawing { tool } => {
+                let pt = (
+                    x.clamp(i16::MIN as i32, i16::MAX as i32) as i16,
+                    y.clamp(i16::MIN as i32, i16::MAX as i32) as i16,
+                );
+                let Some(old_ann) = self.store.active().last().copied() else {
+                    return;
+                };
+                let old_bounds = self.store.bounds(&old_ann);
+
+                if tool == ToolKind::Pencil {
+                    self.store.append_pencil_point(old_ann.extra_id, pt);
+                    if let Some(last) = self.store.last_active_mut() {
+                        last.p2 = pt;
+                    }
+                } else {
+                    let snapped = if mods.ctrl && (tool == ToolKind::Line || tool == ToolKind::Arrow)
+                    {
+                        snap_angle_45(old_ann.p1, pt)
+                    } else {
+                        pt
+                    };
+                    if let Some(last) = self.store.last_active_mut() {
+                        last.p2 = snapped;
+                    }
+                }
+
+                if let Some(new_ann) = self.store.active().last().copied() {
+                    self.dirty.mark(old_bounds);
+                    self.dirty.mark(self.store.bounds(&new_ann));
+                }
+            }
         }
     }
 
@@ -310,7 +524,6 @@ impl AppState {
 
         if let Some(sel) = self.selection {
             if !sel.is_empty() {
-                // Toolbar now becomes visible after creating finishes.
                 if was_creating {
                     self.dirty.mark(toolbar::toolbar_rect(sel, screen_w, screen_h));
                 }
@@ -327,7 +540,57 @@ impl AppState {
         None
     }
 
-    /// Handles keyboard input: Escape, Enter, Ctrl+C/S/P, and 1px arrow nudging.
+    /// Appends UTF-8 text (including Vietnamese IME composition results) to active text entry.
+    pub fn handle_text_input(&mut self, text: &str) {
+        let Some(id) = self.editing_text_id else {
+            return;
+        };
+        if text.is_empty() {
+            return;
+        }
+        if let Some(entry) = self.store.text_entry_mut(id) {
+            entry.text.push_str(text);
+            self.text_needs_raster = Some(id);
+        }
+        self.mark_text_dirty(id);
+    }
+
+    /// Removes the last UTF-8 character from the active text entry.
+    pub fn handle_backspace(&mut self) {
+        let Some(id) = self.editing_text_id else {
+            return;
+        };
+        self.mark_text_dirty(id);
+        if let Some(entry) = self.store.text_entry_mut(id) {
+            entry.text.pop();
+            self.text_needs_raster = Some(id);
+        }
+    }
+
+    /// Marks the bounding box of text entry `id` dirty (call after OS rasterizer updates bitmap).
+    pub fn mark_text_dirty(&mut self, id: u16) {
+        for ann in self.store.active() {
+            if ann.kind == ToolKind::Text && ann.extra_id == id {
+                let b = self.store.bounds(ann);
+                self.dirty.mark(b);
+                break;
+            }
+        }
+    }
+
+    pub fn perform_undo(&mut self) {
+        if let Some(ann) = self.store.undo() {
+            self.dirty.mark(self.store.bounds(&ann));
+        }
+    }
+
+    pub fn perform_redo(&mut self) {
+        if let Some(ann) = self.store.redo() {
+            self.dirty.mark(self.store.bounds(&ann));
+        }
+    }
+
+    /// Handles keyboard input: Escape, Enter, Ctrl+Z / Ctrl+Shift+Z, G, Ctrl+C/S/P, 1px arrows.
     pub fn handle_key_down(
         &mut self,
         key: KeyCode,
@@ -335,12 +598,48 @@ impl AppState {
         screen_w: u32,
         screen_h: u32,
     ) -> Option<OverlayAction> {
+        if self.editing_text_id.is_some() {
+            match key {
+                KeyCode::Escape | KeyCode::Enter => {
+                    self.editing_text_id = None;
+                    return None;
+                }
+                KeyCode::Backspace => {
+                    self.handle_backspace();
+                    return None;
+                }
+                _ => return None,
+            }
+        }
+
         match key {
-            KeyCode::Escape => Some(OverlayAction::Cancel),
+            KeyCode::Escape => {
+                if let Some((cx, cy)) = self.color_wheel_pos.take() {
+                    self.dirty.mark(toolbar::color_wheel_rect(cx, cy));
+                    return None;
+                }
+                if self.color_picker_active {
+                    self.color_picker_active = false;
+                    return None;
+                }
+                Some(OverlayAction::Cancel)
+            }
             KeyCode::Enter => self
                 .selection
                 .filter(|s| !s.is_empty())
                 .map(OverlayAction::Save),
+            KeyCode::KeyZ if mods.ctrl && mods.shift => {
+                self.perform_redo();
+                None
+            }
+            KeyCode::KeyZ if mods.ctrl => {
+                self.perform_undo();
+                None
+            }
+            KeyCode::KeyG if !mods.ctrl => {
+                self.color_picker_active = !self.color_picker_active;
+                None
+            }
             KeyCode::KeyS if mods.ctrl => self
                 .selection
                 .filter(|s| !s.is_empty())
@@ -423,16 +722,11 @@ fn apply_resize(
     Rect::new(left, top, (right - left + 1) as u32, (bottom - top + 1) as u32)
 }
 
-/// Applies 1px keyboard nudging:
-/// - Bare arrow: move 1px.
-/// - `Shift` + arrow: expand by 1px in arrow direction.
-/// - `Ctrl+Shift` + arrow: shrink by 1px from opposite/arrow edge (min 1px).
 fn nudge_rect(r: Rect, key: KeyCode, mods: Modifiers, screen_w: u32, screen_h: u32) -> Rect {
     let sw = screen_w as i32;
     let sh = screen_h as i32;
 
     if mods.ctrl && mods.shift {
-        // Shrink by 1px.
         match key {
             KeyCode::Left => Rect::new(r.x, r.y, r.w.saturating_sub(1).max(1), r.h),
             KeyCode::Right => {
@@ -453,7 +747,6 @@ fn nudge_rect(r: Rect, key: KeyCode, mods: Modifiers, screen_w: u32, screen_h: u
             _ => r,
         }
     } else if mods.shift {
-        // Expand by 1px.
         match key {
             KeyCode::Left => {
                 if r.x > 0 {
@@ -486,7 +779,6 @@ fn nudge_rect(r: Rect, key: KeyCode, mods: Modifiers, screen_w: u32, screen_h: u
             _ => r,
         }
     } else {
-        // Move by 1px, clamped to screen bounds.
         let max_x = (sw - r.w as i32).max(0);
         let max_y = (sh - r.h as i32).max(0);
         match key {
@@ -502,6 +794,7 @@ fn nudge_rect(r: Rect, key: KeyCode, mods: Modifiers, screen_w: u32, screen_h: u
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::vec;
 
     #[test]
     fn drag_create_and_accept_on_select() {
@@ -528,13 +821,11 @@ mod tests {
             1920,
             1080,
         );
-        // Drag interior to move by (+50, +30).
         st.handle_mouse_down(150, 150, 1920, 1080);
         st.handle_mouse_move(200, 180, 1920, 1080);
         st.handle_mouse_up(200, 180, 1920, 1080);
         assert_eq!(st.selection, Some(Rect::new(150, 130, 200, 100)));
 
-        // Grab BottomRight handle at (349, 229) and drag to (400, 280).
         assert_eq!(st.hit_test_handle(349, 229), Some(ResizeHandle::BottomRight));
         st.handle_mouse_down(349, 229, 1920, 1080);
         st.handle_mouse_move(400, 280, 1920, 1080);
@@ -553,11 +844,9 @@ mod tests {
             1080,
         );
 
-        // Bare arrow -> move 1px right.
         st.handle_key_down(KeyCode::Right, Modifiers::default(), 1920, 1080);
         assert_eq!(st.selection, Some(Rect::new(51, 50, 100, 80)));
 
-        // Shift + Down -> expand height by 1px.
         st.handle_key_down(
             KeyCode::Down,
             Modifiers {
@@ -569,7 +858,6 @@ mod tests {
         );
         assert_eq!(st.selection, Some(Rect::new(51, 50, 100, 81)));
 
-        // Ctrl+Shift + Left -> shrink width by 1px.
         st.handle_key_down(
             KeyCode::Left,
             Modifiers {
@@ -580,5 +868,47 @@ mod tests {
             1080,
         );
         assert_eq!(st.selection, Some(Rect::new(51, 50, 99, 81)));
+    }
+
+    #[test]
+    fn drawing_undo_redo_wheel_picker_and_vietnamese_text() {
+        let bg = RawImage::new(400, 400, vec![0xFF12_3456u32; 400 * 400].into_boxed_slice());
+        let mut st = AppState::with_config(
+            OverlayConfig {
+                last_region: Some(Rect::new(20, 20, 300, 300)),
+                ..OverlayConfig::default()
+            },
+            400,
+            400,
+        );
+
+        // Toggle Color Picker (`G`) and pick pixel color from bg.
+        st.handle_key_down(KeyCode::KeyG, Modifiers::default(), 400, 400);
+        assert!(st.color_picker_active);
+        assert!(st.pick_color_at(&bg, 50, 50));
+        assert_eq!(st.active_color, 0xFF12_3456);
+
+        // Wheel adjusts thickness, and adjusts counter_next when Counter tool is active.
+        st.handle_mouse_wheel(120);
+        assert_eq!(st.thickness, 4);
+        st.active_tool = ToolKind::Counter;
+        st.handle_mouse_wheel(120);
+        assert_eq!(st.counter_next, 2);
+
+        // Place Counter, then Undo (Ctrl+Z) and Redo (Ctrl+Shift+Z).
+        st.handle_mouse_down(100, 100, 400, 400);
+        assert_eq!(st.store.len(), 1);
+        st.handle_key_down(KeyCode::KeyZ, Modifiers { shift: false, ctrl: true }, 400, 400);
+        assert_eq!(st.store.len(), 0);
+        st.handle_key_down(KeyCode::KeyZ, Modifiers { shift: true, ctrl: true }, 400, 400);
+        assert_eq!(st.store.len(), 1);
+
+        // Vietnamese UTF-8 text entry + backspace.
+        st.active_tool = ToolKind::Text;
+        st.handle_mouse_down(120, 120, 400, 400);
+        st.handle_text_input("Tiếng Việt");
+        st.handle_backspace();
+        let tid = st.editing_text_id.unwrap();
+        assert_eq!(st.store.text_entry(tid).unwrap().text, "Tiếng Việ");
     }
 }
