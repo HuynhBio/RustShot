@@ -1,5 +1,6 @@
 //! Minimal floating vector toolbar & right-click Color Wheel (pure math, zero bitmaps/fonts).
 
+use crate::ini::Language;
 use crate::{OverlayAction, Rect, ToolKind};
 
 /// All toolbar buttons (Row 1: drawing tools, Row 2: history + output actions).
@@ -101,6 +102,50 @@ impl ToolbarButton {
             _ => None,
         }
     }
+
+    /// Short quick-help tooltip displayed when hovering this toolbar button (EN / VI).
+    #[inline]
+    pub const fn tooltip(self, lang: Language) -> &'static str {
+        match (lang, self) {
+            (Language::En, Self::Select) => "Select / Move / Resize",
+            (Language::En, Self::Pencil) => "Pencil (Freehand)",
+            (Language::En, Self::Line) => "Line (Ctrl: 45 deg)",
+            (Language::En, Self::Arrow) => "Arrow (Ctrl: 45 deg)",
+            (Language::En, Self::Marker) => "Highlighter Marker",
+            (Language::En, Self::RectOutline) => "Rectangle Outline",
+            (Language::En, Self::RectFilled) => "Filled Rectangle",
+            (Language::En, Self::Circle) => "Circle / Ellipse",
+            (Language::En, Self::Pixelate) => "Pixelate (Mosaic)",
+            (Language::En, Self::Blur) => "Box Blur",
+            (Language::En, Self::Counter) => "Counter (Scroll: +/-)",
+            (Language::En, Self::Text) => "Text Tool (IME)",
+            (Language::En, Self::Undo) => "Undo (Ctrl+Z)",
+            (Language::En, Self::Redo) => "Redo (Ctrl+Shift+Z)",
+            (Language::En, Self::Save) => "Save PNG (Ctrl+S)",
+            (Language::En, Self::Copy) => "Copy (Ctrl+C)",
+            (Language::En, Self::Pin) => "Pin Window (Ctrl+P)",
+            (Language::En, Self::Cancel) => "Cancel (Esc)",
+
+            (Language::Vi, Self::Select) => "Chọn / Di chuyển / Cỡ",
+            (Language::Vi, Self::Pencil) => "Bút chì (Vẽ tự do)",
+            (Language::Vi, Self::Line) => "Đường thẳng (Ctrl: 45 độ)",
+            (Language::Vi, Self::Arrow) => "Mũi tên (Ctrl: 45 độ)",
+            (Language::Vi, Self::Marker) => "Bút dạ quang",
+            (Language::Vi, Self::RectOutline) => "Hình chữ nhật viền",
+            (Language::Vi, Self::RectFilled) => "Hình chữ nhật đặc",
+            (Language::Vi, Self::Circle) => "Hình tròn / Elip",
+            (Language::Vi, Self::Pixelate) => "Làm mờ ô vuông",
+            (Language::Vi, Self::Blur) => "Làm mờ (Blur)",
+            (Language::Vi, Self::Counter) => "Đánh số (Cuộn: +/-)",
+            (Language::Vi, Self::Text) => "Chữ (Tiếng Việt IME)",
+            (Language::Vi, Self::Undo) => "Hoàn tác (Ctrl+Z)",
+            (Language::Vi, Self::Redo) => "Làm lại (Ctrl+Shift+Z)",
+            (Language::Vi, Self::Save) => "Lưu PNG (Ctrl+S)",
+            (Language::Vi, Self::Copy) => "Sao chép (Ctrl+C)",
+            (Language::Vi, Self::Pin) => "Ghim ảnh (Ctrl+P)",
+            (Language::Vi, Self::Cancel) => "Hủy (Esc)",
+        }
+    }
 }
 
 /// 12-color palette displayed in the right-click Color Wheel popup (ARGB8888).
@@ -151,6 +196,258 @@ const ACTIVE_COLOR: u32 = 0xFF25_63EB;
 const ICON_COLOR: u32 = 0xFFF2_F4F8;
 const CANCEL_COLOR: u32 = 0xFFFF_6B6B;
 const SAVE_COLOR: u32 = 0xFF52_E08A;
+const TOOLTIP_BG: u32 = 0xFF14_161B;
+const TOOLTIP_BORDER: u32 = 0xFF52_5866;
+const TOOLTIP_TEXT: u32 = 0xFFF8_FAFC;
+
+const TIP_CHAR_W: u32 = 6; // 5px glyph + 1px spacing
+const TIP_PAD_X: u32 = 8;
+const TIP_PAD_TOP: u32 = 7; // Extra headroom for Vietnamese diacritics
+const TIP_PAD_BOT: u32 = 6; // Extra room for under-dot (nặng)
+const TIP_H: u32 = 7 + TIP_PAD_TOP + TIP_PAD_BOT;
+const TIP_GAP: i32 = 6;
+
+/// Diacritic bitflags for compositional Vietnamese rendering on 5×7 glyphs.
+const D_ACUTE: u8 = 1 << 0; // sắc ´
+const D_GRAVE: u8 = 1 << 1; // huyền `
+const D_HOOK: u8 = 1 << 2;  // hỏi ̉
+const D_TILDE: u8 = 1 << 3; // ngã ~
+const D_DOT: u8 = 1 << 4;   // nặng .
+const D_CIRC: u8 = 1 << 5;  // mũ ^ (Â, Ê, Ô)
+const D_BREVE: u8 = 1 << 6; // trăng ˘ (Ă)
+const D_HORN: u8 = 1 << 7;  // móc (Ơ, Ư)
+
+/// Decomposes a Unicode/Vietnamese character into `(base_ascii, diacritic_flags, is_d_bar)`.
+fn decompose_vi(ch: char) -> (u8, u8, bool) {
+    match ch {
+        'Đ' | 'đ' => (b'D', 0, true),
+        'Á' | 'á' => (b'A', D_ACUTE, false),
+        'À' | 'à' => (b'A', D_GRAVE, false),
+        'Ả' | 'ả' => (b'A', D_HOOK, false),
+        'Ã' | 'ã' => (b'A', D_TILDE, false),
+        'Ạ' | 'ạ' => (b'A', D_DOT, false),
+        'Ă' | 'ă' => (b'A', D_BREVE, false),
+        'Ắ' | 'ắ' => (b'A', D_BREVE | D_ACUTE, false),
+        'Ằ' | 'ằ' => (b'A', D_BREVE | D_GRAVE, false),
+        'Ẳ' | 'ẳ' => (b'A', D_BREVE | D_HOOK, false),
+        'Ẵ' | 'ẵ' => (b'A', D_BREVE | D_TILDE, false),
+        'Ặ' | 'ặ' => (b'A', D_BREVE | D_DOT, false),
+        'Â' | 'â' => (b'A', D_CIRC, false),
+        'Ấ' | 'ấ' => (b'A', D_CIRC | D_ACUTE, false),
+        'Ầ' | 'ầ' => (b'A', D_CIRC | D_GRAVE, false),
+        'Ẩ' | 'ẩ' => (b'A', D_CIRC | D_HOOK, false),
+        'Ẫ' | 'ẫ' => (b'A', D_CIRC | D_TILDE, false),
+        'Ậ' | 'ậ' => (b'A', D_CIRC | D_DOT, false),
+        'É' | 'é' => (b'E', D_ACUTE, false),
+        'È' | 'è' => (b'E', D_GRAVE, false),
+        'Ẻ' | 'ẻ' => (b'E', D_HOOK, false),
+        'Ẽ' | 'ẽ' => (b'E', D_TILDE, false),
+        'Ẹ' | 'ẹ' => (b'E', D_DOT, false),
+        'Ê' | 'ê' => (b'E', D_CIRC, false),
+        'Ế' | 'ế' => (b'E', D_CIRC | D_ACUTE, false),
+        'Ề' | 'ề' => (b'E', D_CIRC | D_GRAVE, false),
+        'Ể' | 'ể' => (b'E', D_CIRC | D_HOOK, false),
+        'Ễ' | 'ễ' => (b'E', D_CIRC | D_TILDE, false),
+        'Ệ' | 'ệ' => (b'E', D_CIRC | D_DOT, false),
+        'Í' | 'í' => (b'I', D_ACUTE, false),
+        'Ì' | 'ì' => (b'I', D_GRAVE, false),
+        'Ỉ' | 'ỉ' => (b'I', D_HOOK, false),
+        'Ĩ' | 'ĩ' => (b'I', D_TILDE, false),
+        'Ị' | 'ị' => (b'I', D_DOT, false),
+        'Ó' | 'ó' => (b'O', D_ACUTE, false),
+        'Ò' | 'ò' => (b'O', D_GRAVE, false),
+        'Ỏ' | 'ỏ' => (b'O', D_HOOK, false),
+        'Õ' | 'õ' => (b'O', D_TILDE, false),
+        'Ọ' | 'ọ' => (b'O', D_DOT, false),
+        'Ô' | 'ô' => (b'O', D_CIRC, false),
+        'Ố' | 'ố' => (b'O', D_CIRC | D_ACUTE, false),
+        'Ồ' | 'ồ' => (b'O', D_CIRC | D_GRAVE, false),
+        'Ổ' | 'ổ' => (b'O', D_CIRC | D_HOOK, false),
+        'Ỗ' | 'ỗ' => (b'O', D_CIRC | D_TILDE, false),
+        'Ộ' | 'ộ' => (b'O', D_CIRC | D_DOT, false),
+        'Ơ' | 'ơ' => (b'O', D_HORN, false),
+        'Ớ' | 'ớ' => (b'O', D_HORN | D_ACUTE, false),
+        'Ờ' | 'ờ' => (b'O', D_HORN | D_GRAVE, false),
+        'Ở' | 'ở' => (b'O', D_HORN | D_HOOK, false),
+        'Ỡ' | 'ỡ' => (b'O', D_HORN | D_TILDE, false),
+        'Ợ' | 'ợ' => (b'O', D_HORN | D_DOT, false),
+        'Ú' | 'ú' => (b'U', D_ACUTE, false),
+        'Ù' | 'ù' => (b'U', D_GRAVE, false),
+        'Ủ' | 'ủ' => (b'U', D_HOOK, false),
+        'Ũ' | 'ũ' => (b'U', D_TILDE, false),
+        'Ụ' | 'ụ' => (b'U', D_DOT, false),
+        'Ư' | 'ư' => (b'U', D_HORN, false),
+        'Ứ' | 'ứ' => (b'U', D_HORN | D_ACUTE, false),
+        'Ừ' | 'ừ' => (b'U', D_HORN | D_GRAVE, false),
+        'Ử' | 'ử' => (b'U', D_HORN | D_HOOK, false),
+        'Ữ' | 'ữ' => (b'U', D_HORN | D_TILDE, false),
+        'Ự' | 'ự' => (b'U', D_HORN | D_DOT, false),
+        'Ý' | 'ý' => (b'Y', D_ACUTE, false),
+        'Ỳ' | 'ỳ' => (b'Y', D_GRAVE, false),
+        'Ỷ' | 'ỷ' => (b'Y', D_HOOK, false),
+        'Ỹ' | 'ỹ' => (b'Y', D_TILDE, false),
+        'Ỵ' | 'ỵ' => (b'Y', D_DOT, false),
+        c if c.is_ascii() => (c as u8, 0, false),
+        _ => (b' ', 0, false),
+    }
+}
+
+/// Minimal 5×7 ASCII uppercase/digit/symbol bitmap font (zero external font crates).
+fn glyph_5x7(ch: u8) -> [u8; 7] {
+    match ch.to_ascii_uppercase() {
+        b'A' => [0b01110, 0b10001, 0b10001, 0b11111, 0b10001, 0b10001, 0b10001],
+        b'B' => [0b11110, 0b10001, 0b10001, 0b11110, 0b10001, 0b10001, 0b11110],
+        b'C' => [0b01110, 0b10001, 0b10000, 0b10000, 0b10000, 0b10001, 0b01110],
+        b'D' => [0b11100, 0b10010, 0b10001, 0b10001, 0b10001, 0b10010, 0b11100],
+        b'E' => [0b11111, 0b10000, 0b10000, 0b11110, 0b10000, 0b10000, 0b11111],
+        b'F' => [0b11111, 0b10000, 0b10000, 0b11110, 0b10000, 0b10000, 0b10000],
+        b'G' => [0b01110, 0b10001, 0b10000, 0b10111, 0b10001, 0b10001, 0b01110],
+        b'H' => [0b10001, 0b10001, 0b10001, 0b11111, 0b10001, 0b10001, 0b10001],
+        b'I' => [0b01110, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110],
+        b'J' => [0b00111, 0b00010, 0b00010, 0b00010, 0b10010, 0b10010, 0b01100],
+        b'K' => [0b10001, 0b10010, 0b10100, 0b11000, 0b10100, 0b10010, 0b10001],
+        b'L' => [0b10000, 0b10000, 0b10000, 0b10000, 0b10000, 0b10000, 0b11111],
+        b'M' => [0b10001, 0b11011, 0b10101, 0b10101, 0b10001, 0b10001, 0b10001],
+        b'N' => [0b10001, 0b11001, 0b10101, 0b10011, 0b10001, 0b10001, 0b10001],
+        b'O' => [0b01110, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01110],
+        b'P' => [0b11110, 0b10001, 0b10001, 0b11110, 0b10000, 0b10000, 0b10000],
+        b'Q' => [0b01110, 0b10001, 0b10001, 0b10001, 0b10101, 0b10010, 0b01101],
+        b'R' => [0b11110, 0b10001, 0b10001, 0b11110, 0b10100, 0b10010, 0b10001],
+        b'S' => [0b01111, 0b10000, 0b10000, 0b01110, 0b00001, 0b00001, 0b11110],
+        b'T' => [0b11111, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100],
+        b'U' => [0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01110],
+        b'V' => [0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01010, 0b00100],
+        b'W' => [0b10001, 0b10001, 0b10001, 0b10101, 0b10101, 0b11011, 0b10001],
+        b'X' => [0b10001, 0b10001, 0b01010, 0b00100, 0b01010, 0b10001, 0b10001],
+        b'Y' => [0b10001, 0b10001, 0b01010, 0b00100, 0b00100, 0b00100, 0b00100],
+        b'Z' => [0b11111, 0b00001, 0b00010, 0b00100, 0b01000, 0b10000, 0b11111],
+        b'0' => [0b01110, 0b10001, 0b10011, 0b10101, 0b11001, 0b10001, 0b01110],
+        b'1' => [0b00100, 0b01100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110],
+        b'2' => [0b01110, 0b10001, 0b00001, 0b00110, 0b01000, 0b10000, 0b11111],
+        b'3' => [0b11110, 0b00001, 0b00001, 0b01110, 0b00001, 0b00001, 0b11110],
+        b'4' => [0b00010, 0b00110, 0b01010, 0b10010, 0b11111, 0b00010, 0b00010],
+        b'5' => [0b11111, 0b10000, 0b11110, 0b00001, 0b00001, 0b10001, 0b01110],
+        b'6' => [0b00110, 0b01000, 0b10000, 0b11110, 0b10001, 0b10001, 0b01110],
+        b'7' => [0b11111, 0b00001, 0b00010, 0b00100, 0b01000, 0b01000, 0b01000],
+        b'8' => [0b01110, 0b10001, 0b10001, 0b01110, 0b10001, 0b10001, 0b01110],
+        b'9' => [0b01110, 0b10001, 0b10001, 0b01111, 0b00001, 0b00010, 0b01100],
+        b'+' => [0b00000, 0b00100, 0b00100, 0b11111, 0b00100, 0b00100, 0b00000],
+        b'-' => [0b00000, 0b00000, 0b00000, 0b11111, 0b00000, 0b00000, 0b00000],
+        b'/' => [0b00001, 0b00010, 0b00010, 0b00100, 0b01000, 0b01000, 0b10000],
+        b':' => [0b00000, 0b00100, 0b00100, 0b00000, 0b00100, 0b00100, 0b00000],
+        b'(' => [0b00010, 0b00100, 0b01000, 0b01000, 0b01000, 0b00100, 0b00010],
+        b')' => [0b01000, 0b00100, 0b00010, 0b00010, 0b00010, 0b00100, 0b01000],
+        _ => [0; 7],
+    }
+}
+
+/// Computes the screen-space bounding rectangle of the hover tooltip for `btn`.
+#[must_use]
+pub fn tooltip_rect(
+    selection: Rect,
+    screen_w: u32,
+    screen_h: u32,
+    btn: ToolbarButton,
+    lang: Language,
+) -> Rect {
+    let text = btn.tooltip(lang);
+    let char_count = text.chars().count() as u32;
+    let bar = toolbar_rect(selection, screen_w, screen_h);
+    let br = button_rect(bar, btn);
+    let w = TIP_PAD_X * 2 + char_count * TIP_CHAR_W;
+    let h = TIP_H;
+
+    let btn_cx = br.x + (br.w as i32) / 2;
+    let max_x = (screen_w as i32 - w as i32 - 4).max(0);
+    let x = (btn_cx - (w as i32) / 2).clamp(4.min(max_x), max_x);
+
+    // Prefer above toolbar; flip below toolbar if near top edge.
+    let above_y = bar.y - h as i32 - TIP_GAP;
+    let below_y = bar.y + bar.h as i32 + TIP_GAP;
+    let y = if above_y >= 4 {
+        above_y
+    } else {
+        below_y.min((screen_h as i32 - h as i32 - 4).max(0))
+    };
+
+    Rect::new(x, y, w, h)
+}
+
+/// Renders the hover tooltip pill clipped strictly to `band` inside `scratch`.
+pub fn render_tooltip_band(
+    scratch: &mut [u32],
+    band: Rect,
+    selection: Rect,
+    screen_w: u32,
+    screen_h: u32,
+    btn: ToolbarButton,
+    lang: Language,
+) {
+    let tip = tooltip_rect(selection, screen_w, screen_h, btn, lang);
+    if tip.intersect(band).is_none() {
+        return;
+    }
+
+    fill_rect_clipped(scratch, band, tip, TOOLTIP_BG);
+    stroke_rect_clipped(scratch, band, tip, TOOLTIP_BORDER);
+
+    let text = btn.tooltip(lang);
+    let mut pen_x = tip.x + TIP_PAD_X as i32;
+    let pen_y = tip.y + TIP_PAD_TOP as i32;
+    for ch in text.chars() {
+        let (base, flags, is_d_bar) = decompose_vi(ch);
+        let g = glyph_5x7(base);
+        for (row, &bits) in g.iter().enumerate() {
+            for col in 0..5 {
+                if (bits & (1 << (4 - col))) != 0 {
+                    put_px(scratch, band, pen_x + col, pen_y + row as i32, TOOLTIP_TEXT);
+                }
+            }
+        }
+        if is_d_bar {
+            for dx in -1..=2 {
+                put_px(scratch, band, pen_x + dx, pen_y + 3, TOOLTIP_TEXT);
+            }
+        }
+        if (flags & D_HORN) != 0 {
+            put_px(scratch, band, pen_x + 4, pen_y - 1, TOOLTIP_TEXT);
+            put_px(scratch, band, pen_x + 5, pen_y - 1, TOOLTIP_TEXT);
+            put_px(scratch, band, pen_x + 5, pen_y, TOOLTIP_TEXT);
+        }
+        let mut tone_y = pen_y - 2;
+        if (flags & D_CIRC) != 0 {
+            put_px(scratch, band, pen_x + 2, pen_y - 3, TOOLTIP_TEXT);
+            put_px(scratch, band, pen_x + 1, pen_y - 2, TOOLTIP_TEXT);
+            put_px(scratch, band, pen_x + 3, pen_y - 2, TOOLTIP_TEXT);
+            tone_y = pen_y - 4;
+        } else if (flags & D_BREVE) != 0 {
+            put_px(scratch, band, pen_x + 1, pen_y - 3, TOOLTIP_TEXT);
+            put_px(scratch, band, pen_x + 2, pen_y - 2, TOOLTIP_TEXT);
+            put_px(scratch, band, pen_x + 3, pen_y - 3, TOOLTIP_TEXT);
+            tone_y = pen_y - 4;
+        }
+        if (flags & D_ACUTE) != 0 {
+            put_px(scratch, band, pen_x + 3, tone_y - 1, TOOLTIP_TEXT);
+            put_px(scratch, band, pen_x + 2, tone_y, TOOLTIP_TEXT);
+        } else if (flags & D_GRAVE) != 0 {
+            put_px(scratch, band, pen_x + 1, tone_y - 1, TOOLTIP_TEXT);
+            put_px(scratch, band, pen_x + 2, tone_y, TOOLTIP_TEXT);
+        } else if (flags & D_HOOK) != 0 {
+            put_px(scratch, band, pen_x + 2, tone_y - 2, TOOLTIP_TEXT);
+            put_px(scratch, band, pen_x + 3, tone_y - 1, TOOLTIP_TEXT);
+            put_px(scratch, band, pen_x + 2, tone_y, TOOLTIP_TEXT);
+        } else if (flags & D_TILDE) != 0 {
+            put_px(scratch, band, pen_x + 1, tone_y, TOOLTIP_TEXT);
+            put_px(scratch, band, pen_x + 2, tone_y - 1, TOOLTIP_TEXT);
+            put_px(scratch, band, pen_x + 3, tone_y, TOOLTIP_TEXT);
+        }
+        if (flags & D_DOT) != 0 {
+            put_px(scratch, band, pen_x + 2, pen_y + 8, TOOLTIP_TEXT);
+            put_px(scratch, band, pen_x + 2, pen_y + 9, TOOLTIP_TEXT);
+        }
+        pen_x += TIP_CHAR_W as i32;
+    }
+}
 
 /// Computes the 2-row toolbar bounding rectangle positioned near `selection`.
 #[must_use]
@@ -575,5 +872,32 @@ mod tests {
         );
         assert!(scratch.iter().any(|&p| p == BG_COLOR));
         assert!(scratch.iter().any(|&p| p == ACTIVE_COLOR));
+    }
+
+    #[test]
+    fn tooltips_exist_for_all_buttons_and_render_in_bounds() {
+        let sel = Rect::new(300, 200, 400, 180);
+        for lang in [Language::En, Language::Vi] {
+            for btn in ToolbarButton::ALL {
+                assert!(!btn.tooltip(lang).is_empty());
+                let tip = tooltip_rect(sel, 1920, 1080, btn, lang);
+                assert!(tip.x >= 0 && tip.y >= 0);
+                assert!(tip.right() <= 1920 && tip.bottom() <= 1080);
+            }
+        }
+
+        let tip_vi = tooltip_rect(sel, 1920, 1080, ToolbarButton::Line, Language::Vi);
+        let mut scratch = vec![0u32; (tip_vi.w as usize) * (tip_vi.h as usize)];
+        render_tooltip_band(
+            &mut scratch,
+            tip_vi,
+            sel,
+            1920,
+            1080,
+            ToolbarButton::Line,
+            Language::Vi,
+        );
+        assert!(scratch.iter().any(|&p| p == TOOLTIP_BG));
+        assert!(scratch.iter().any(|&p| p == TOOLTIP_TEXT));
     }
 }

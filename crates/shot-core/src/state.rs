@@ -2,6 +2,7 @@
 
 use crate::annotation::{Annotation, AnnotationStore};
 use crate::dirty::DirtyRegion;
+use crate::ini::Language;
 use crate::raster::snap_angle_45;
 use crate::toolbar::{self, ToolbarButton, WHEEL_COLORS};
 use crate::{RawImage, Rect, ToolKind};
@@ -26,6 +27,7 @@ pub struct OverlayConfig {
     pub dim_alpha: u8,
     pub hidden_buttons_mask: u32,
     pub enter_uploads: bool,
+    pub language: Language,
 }
 
 impl Default for OverlayConfig {
@@ -37,6 +39,7 @@ impl Default for OverlayConfig {
             dim_alpha: 128,
             hidden_buttons_mask: 0,
             enter_uploads: false,
+            language: Language::En,
         }
     }
 }
@@ -202,6 +205,15 @@ impl AppState {
                 );
                 self.dirty.mark(padded);
                 self.dirty.mark(toolbar::toolbar_rect(r, screen_w, screen_h));
+                if let Some(btn) = self.hovered_button {
+                    self.dirty.mark(toolbar::tooltip_rect(
+                        r,
+                        screen_w,
+                        screen_h,
+                        btn,
+                        self.config.language,
+                    ));
+                }
             }
         }
     }
@@ -461,9 +473,28 @@ impl AppState {
                     .filter(|s| !s.is_empty())
                     .and_then(|s| toolbar::hit_test_masked(s, screen_w, screen_h, x, y, mask));
                 if new_hover != self.hovered_button {
+                    let old_hover = self.hovered_button;
                     self.hovered_button = new_hover;
                     if let Some(s) = self.selection {
                         self.dirty.mark(toolbar::toolbar_rect(s, screen_w, screen_h));
+                        if let Some(old_btn) = old_hover {
+                            self.dirty.mark(toolbar::tooltip_rect(
+                                s,
+                                screen_w,
+                                screen_h,
+                                old_btn,
+                                self.config.language,
+                            ));
+                        }
+                        if let Some(new_btn) = new_hover {
+                            self.dirty.mark(toolbar::tooltip_rect(
+                                s,
+                                screen_w,
+                                screen_h,
+                                new_btn,
+                                self.config.language,
+                            ));
+                        }
                     }
                 }
             }

@@ -17,7 +17,7 @@ use alloc::boxed::Box;
 
 pub use annotation::{Annotation, AnnotationStore, TextGlyphEntry, ToolKind};
 pub use dirty::{DirtyRegion, SCRATCH_BUF_PIXELS};
-pub use ini::AppConfig;
+pub use ini::{AppConfig, Language};
 pub use state::{AppState, KeyCode, Modifiers, OverlayAction, OverlayConfig, ResizeHandle};
 pub use toolbar::ToolbarButton;
 

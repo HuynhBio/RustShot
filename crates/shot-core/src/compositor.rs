@@ -107,6 +107,17 @@ pub fn composite_band(bg: &RawImage, state: &AppState, band: Rect, scratch: &mut
                     state.hovered_button,
                     state.config.hidden_buttons_mask,
                 );
+                if let Some(btn) = state.hovered_button {
+                    toolbar::render_tooltip_band(
+                        scratch,
+                        band,
+                        s,
+                        bg.width,
+                        bg.height,
+                        btn,
+                        state.config.language,
+                    );
+                }
             }
         }
     }

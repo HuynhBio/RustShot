@@ -6,10 +6,43 @@ use alloc::string::String;
 use crate::fmt_ascii::parse_u32_ascii;
 use crate::toolbar::WHEEL_COLORS;
 
+/// UI language setting (`en` = English, `vi` = Vietnamese).
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Language {
+    #[default]
+    En,
+    Vi,
+}
+
+impl Language {
+    /// Parses language identifier (`en`, `english`, `vi`, `vietnamese`, `vi-VN`, etc.).
+    #[must_use]
+    pub fn parse(s: &str) -> Option<Self> {
+        if s.eq_ignore_ascii_case("vi")
+            || s.eq_ignore_ascii_case("vn")
+            || s.eq_ignore_ascii_case("vietnamese")
+            || s.eq_ignore_ascii_case("vi-vn")
+            || s.eq_ignore_ascii_case("vi_vn")
+        {
+            Some(Self::Vi)
+        } else if s.eq_ignore_ascii_case("en")
+            || s.eq_ignore_ascii_case("english")
+            || s.eq_ignore_ascii_case("en-us")
+            || s.eq_ignore_ascii_case("en_us")
+        {
+            Some(Self::En)
+        } else {
+            None
+        }
+    }
+}
+
 /// Parsed `rustshot.ini` application settings (supports Portable mode).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AppConfig {
     pub portable: bool,
+    pub language: Language,
     pub default_color: u32,
     pub default_thickness: u8,
     pub dim_alpha: u8,
@@ -26,6 +59,7 @@ impl Default for AppConfig {
     fn default() -> Self {
         Self {
             portable: false,
+            language: Language::En,
             default_color: WHEEL_COLORS[0],
             default_thickness: 3,
             dim_alpha: 128,
@@ -64,6 +98,11 @@ impl AppConfig {
                 "portable" => {
                     if let Some(b) = parse_bool(val) {
                         cfg.portable = b;
+                    }
+                }
+                "language" | "lang" => {
+                    if let Some(lang) = Language::parse(val) {
+                        cfg.language = lang;
                     }
                 }
                 "default_color" | "color" => {
@@ -263,6 +302,7 @@ mod tests {
 # RustShot Portable Config
 [General]
 portable = true
+language = vi
 default_color = #007AFF
 default_thickness = 6
 dim_alpha = 160
@@ -273,6 +313,7 @@ hide_buttons = pin, blur, cancel
 ";
         let cfg = AppConfig::parse(src);
         assert!(cfg.portable);
+        assert_eq!(cfg.language, Language::Vi);
         assert_eq!(cfg.default_color, 0xFF00_7AFF);
         assert_eq!(cfg.default_thickness, 6);
         assert_eq!(cfg.dim_alpha, 160);
