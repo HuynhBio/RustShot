@@ -11,6 +11,7 @@ pub mod fmt_ascii;
 pub mod ini;
 pub mod raster;
 pub mod state;
+pub mod theme;
 pub mod toolbar;
 
 use alloc::boxed::Box;

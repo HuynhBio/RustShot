@@ -198,25 +198,23 @@ fn parse_hidden_buttons(val: &str) -> u32 {
     for part in val.split(',') {
         let name = trim_ascii(part);
         let bit = match name {
-            "select" => Some(0),
-            "pencil" => Some(1),
-            "line" => Some(2),
-            "arrow" => Some(3),
-            "marker" => Some(4),
-            "rect" => Some(5),
-            "rect_filled" => Some(6),
-            "circle" => Some(7),
-            "pixelate" => Some(8),
-            "blur" => Some(9),
-            "counter" => Some(10),
-            "text" => Some(11),
-            "undo" => Some(12),
-            "redo" => Some(13),
-            "save" => Some(14),
-            "save_as" => Some(15),
-            "copy" => Some(16),
-            "pin" => Some(17),
-            "cancel" => Some(18),
+            "pencil" => Some(0),
+            "line" => Some(1),
+            "arrow" => Some(2),
+            "marker" => Some(3),
+            "rect" => Some(4),
+            "circle" => Some(5),
+            "counter" => Some(6),
+            "pixelate" | "blur" => Some(7),
+            "text" => Some(8),
+            "color" | "color_swatch" => Some(9),
+            "undo" => Some(10),
+            "redo" => Some(11),
+            "pin" => Some(12),
+            "copy" => Some(13),
+            "save_as" => Some(14),
+            "save" => Some(15),
+            "cancel" | "close" => Some(16),
             _ => None,
         };
         if let Some(b) = bit {
@@ -321,7 +319,7 @@ hide_buttons = pin, blur, cancel
         assert!(cfg.accept_on_select);
         assert_eq!(cfg.save_dir, "C:\\Captures");
         assert_eq!(cfg.imgur_client_id, "abc123");
-        assert_eq!(cfg.hidden_buttons_mask, (1 << 17) | (1 << 9) | (1 << 18));
+        assert_eq!(cfg.hidden_buttons_mask, (1 << 12) | (1 << 7) | (1 << 16));
     }
 
     #[test]

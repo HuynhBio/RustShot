@@ -1,6 +1,7 @@
 //! Platform-independent interactive overlay & annotation state machine (Phase 2 + Phase 3).
 
 use crate::annotation::{Annotation, AnnotationStore};
+use crate::compositor::dimension_badge_rect;
 use crate::dirty::DirtyRegion;
 use crate::ini::Language;
 use crate::raster::snap_angle_45;
@@ -127,8 +128,9 @@ enum DragMode {
     Drawing { tool: ToolKind },
 }
 
-const HANDLE_HIT_RADIUS: i32 = 7;
-const HANDLE_PAD: i32 = 6;
+const CORNER_HIT_RADIUS: i32 = 8; // 16x16 px hitbox for L-brackets
+const EDGE_HIT_RADIUS: i32 = 6;   // 12x12 px hitbox for edge handles
+const HANDLE_PAD: i32 = 16;       // Covers L-brackets + handles cleanly
 
 /// Core interactive editor state.
 pub struct AppState {
@@ -205,7 +207,9 @@ impl AppState {
                     r.h.saturating_add((HANDLE_PAD * 2) as u32),
                 );
                 self.dirty.mark(padded);
-                self.dirty.mark(toolbar::toolbar_rect(r, screen_w, screen_h));
+                self.dirty.mark(dimension_badge_rect(r, screen_w, screen_h));
+                self.dirty
+                    .mark(toolbar::toolbar_visual_rect(r, screen_w, screen_h));
                 if let Some(btn) = self.hovered_button {
                     self.dirty.mark(toolbar::tooltip_rect(
                         r,
@@ -227,7 +231,14 @@ impl AppState {
         }
         for handle in ResizeHandle::ALL {
             let (hx, hy) = handle.anchor_point(sel);
-            if (x - hx).abs() <= HANDLE_HIT_RADIUS && (y - hy).abs() <= HANDLE_HIT_RADIUS {
+            let rad = match handle {
+                ResizeHandle::TopLeft
+                | ResizeHandle::TopRight
+                | ResizeHandle::BottomLeft
+                | ResizeHandle::BottomRight => CORNER_HIT_RADIUS,
+                _ => EDGE_HIT_RADIUS,
+            };
+            if (x - hx).abs() <= rad && (y - hy).abs() <= rad {
                 return Some(handle);
             }
         }
@@ -321,17 +332,31 @@ impl AppState {
                 ) {
                     self.editing_text_id = None;
                     if let Some(tool) = btn.as_tool() {
-                        self.active_tool = tool;
-                        self.dirty.mark(toolbar::toolbar_rect(sel, screen_w, screen_h));
+                        // Clicking the already-active drawing tool toggles back to Select/Resize mode.
+                        self.active_tool = if self.active_tool == tool {
+                            ToolKind::Select
+                        } else {
+                            tool
+                        };
+                        self.dirty
+                            .mark(toolbar::toolbar_visual_rect(sel, screen_w, screen_h));
                         return None;
                     }
                     match btn {
+                        ToolbarButton::ColorSwatch => {
+                            let _ = self.handle_right_click(x, y, screen_w, screen_h);
+                            return None;
+                        }
                         ToolbarButton::Undo => {
                             self.perform_undo();
+                            self.dirty
+                                .mark(toolbar::toolbar_visual_rect(sel, screen_w, screen_h));
                             return None;
                         }
                         ToolbarButton::Redo => {
                             self.perform_redo();
+                            self.dirty
+                                .mark(toolbar::toolbar_visual_rect(sel, screen_w, screen_h));
                             return None;
                         }
                         _ => return btn.to_action(sel),
@@ -477,7 +502,8 @@ impl AppState {
                     let old_hover = self.hovered_button;
                     self.hovered_button = new_hover;
                     if let Some(s) = self.selection {
-                        self.dirty.mark(toolbar::toolbar_rect(s, screen_w, screen_h));
+                        self.dirty
+                            .mark(toolbar::toolbar_visual_rect(s, screen_w, screen_h));
                         if let Some(old_btn) = old_hover {
                             self.dirty.mark(toolbar::tooltip_rect(
                                 s,
@@ -585,7 +611,8 @@ impl AppState {
         if let Some(sel) = self.selection {
             if !sel.is_empty() {
                 if was_creating {
-                    self.dirty.mark(toolbar::toolbar_rect(sel, screen_w, screen_h));
+                    self.dirty
+                        .mark(toolbar::toolbar_visual_rect(sel, screen_w, screen_h));
                 }
                 self.config.last_region = Some(sel);
                 if was_creating && self.config.accept_on_select {
