@@ -29,7 +29,7 @@ fn main() {
                 .status();
             if let Ok(s) = status {
                 if s.success() {
-                    println!("cargo:rustc-link-arg-bin=shot-app={}", res_path.display());
+                    println!("cargo:rustc-link-arg-bin=RustShot={}", res_path.display());
                 }
             }
         }
@@ -44,7 +44,7 @@ fn main() {
             .status();
         if let Ok(s) = status {
             if s.success() {
-                println!("cargo:rustc-link-arg-bin=shot-app={}", obj_path.display());
+                println!("cargo:rustc-link-arg-bin=RustShot={}", obj_path.display());
             }
         }
     }

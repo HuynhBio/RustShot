@@ -9,6 +9,7 @@ pub enum Command {
     Full,
     Screen { index: usize },
     Help,
+    Version,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -42,8 +43,11 @@ impl CliError {
     }
 }
 
+pub const VERSION_BYTES: &[u8] = b"RustShot 0.1.0\n";
+
 pub const USAGE_EN_BYTES: &[u8] = b"\
-Usage: shot-app [gui | full | screen [index]] [OPTIONS]
+RustShot 0.1.0
+Usage: RustShot [gui | full | screen [index]] [OPTIONS]
 
 Commands:
   gui               Interactive capture overlay
@@ -58,11 +62,13 @@ Options:
   --accept-on-select    Accept selection immediately on mouse release
   --last-region         Restore the previous selection rectangle
   --lang <en|vi>        Set UI language (English or Vietnamese)
+  -v, --version         Show version information
   -h, --help            Show this help message
 ";
 
 pub const USAGE_VI_BYTES: &[u8] = "\
-Cách dùng: shot-app [gui | full | screen [số]] [TÙY CHỌN]
+RustShot 0.1.0
+Cách dùng: RustShot [gui | full | screen [số]] [TÙY CHỌN]
 
 Lệnh:
   gui               Mở cửa sổ chụp & chỉnh sửa tương tác
@@ -77,6 +83,7 @@ Tùy chọn:
   --accept-on-select    Tự động lưu/sao chép ngay khi thả chuột chọn vùng
   --last-region         Khôi phục vùng chọn lần gần nhất
   --lang <en|vi>        Chọn ngôn ngữ giao diện (en: Anh, vi: Việt)
+  -v, --version         Hiển thị phiên bản ứng dụng
   -h, --help            Hiển thị hướng dẫn này
 "
 .as_bytes();
@@ -100,6 +107,7 @@ pub fn parse_args<S: AsRef<str>>(args: &[S]) -> Result<CliOptions, CliError> {
     let mut last_region = false;
     let mut language: Option<Language> = None;
     let mut show_help = false;
+    let mut show_version = false;
 
     let mut i = 0usize;
     while i < args.len() {
@@ -107,6 +115,9 @@ pub fn parse_args<S: AsRef<str>>(args: &[S]) -> Result<CliOptions, CliError> {
         match arg {
             "-h" | "--help" => {
                 show_help = true;
+            }
+            "-v" | "--version" => {
+                show_version = true;
             }
             "gui" if command.is_none() => {
                 command = Some(Command::Gui);
@@ -166,6 +177,8 @@ pub fn parse_args<S: AsRef<str>>(args: &[S]) -> Result<CliOptions, CliError> {
     Ok(CliOptions {
         command: if show_help {
             Command::Help
+        } else if show_version {
+            Command::Version
         } else {
             command.unwrap_or(Command::Gui)
         },

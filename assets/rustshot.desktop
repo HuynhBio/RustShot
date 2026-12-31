@@ -1,7 +1,7 @@
 [Desktop Entry]
 Name=RustShot
 Comment=Ultra-lightweight screenshot and annotation tool
-Exec=shot-app gui
+Exec=RustShot gui
 Icon=rustshot
 Terminal=false
 Type=Application

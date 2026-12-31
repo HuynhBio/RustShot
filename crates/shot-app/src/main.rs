@@ -5,7 +5,7 @@
 mod cli;
 mod pin;
 
-use cli::{parse_args, usage_bytes, CliOptions, Command};
+use cli::{parse_args, usage_bytes, CliOptions, Command, VERSION_BYTES};
 use shot_core::fmt_ascii::format_i32;
 use shot_core::ini::{format_timestamp_filename, AppConfig};
 use shot_core::raster::bake_annotations_for_export;
@@ -202,6 +202,11 @@ fn run() -> i32 {
         return 0;
     }
 
+    if opts.command == Command::Version {
+        let _ = write_stdout(VERSION_BYTES);
+        return 0;
+    }
+
     if opts.delay_ms > 0 {
         sleep_ms(opts.delay_ms);
     }
@@ -215,7 +220,7 @@ fn run() -> i32 {
     };
 
     match opts.command {
-        Command::Help => 0,
+        Command::Help | Command::Version => 0,
         Command::Gui => {
             let bg = match backend.capture_screen(None) {
                 Ok(i) => i,
