@@ -22,9 +22,10 @@ pub enum ToolbarButton {
     Undo = 12,
     Redo = 13,
     Save = 14,
-    Copy = 15,
-    Pin = 16,
-    Cancel = 17,
+    SaveAs = 15,
+    Copy = 16,
+    Pin = 17,
+    Cancel = 18,
 }
 
 impl ToolbarButton {
@@ -43,16 +44,17 @@ impl ToolbarButton {
         Self::Text,
     ];
 
-    pub const ROW2: [Self; 6] = [
+    pub const ROW2: [Self; 7] = [
         Self::Undo,
         Self::Redo,
         Self::Save,
+        Self::SaveAs,
         Self::Copy,
         Self::Pin,
         Self::Cancel,
     ];
 
-    pub const ALL: [Self; 18] = [
+    pub const ALL: [Self; 19] = [
         Self::Select,
         Self::Pencil,
         Self::Line,
@@ -68,6 +70,7 @@ impl ToolbarButton {
         Self::Undo,
         Self::Redo,
         Self::Save,
+        Self::SaveAs,
         Self::Copy,
         Self::Pin,
         Self::Cancel,
@@ -96,6 +99,7 @@ impl ToolbarButton {
     pub const fn to_action(self, selection: Rect) -> Option<OverlayAction> {
         match self {
             Self::Save => Some(OverlayAction::Save(selection)),
+            Self::SaveAs => Some(OverlayAction::SaveAs(selection)),
             Self::Copy => Some(OverlayAction::Copy(selection)),
             Self::Pin => Some(OverlayAction::Pin(selection)),
             Self::Cancel => Some(OverlayAction::Cancel),
@@ -121,7 +125,8 @@ impl ToolbarButton {
             (Language::En, Self::Text) => "Text Tool (IME)",
             (Language::En, Self::Undo) => "Undo (Ctrl+Z)",
             (Language::En, Self::Redo) => "Redo (Ctrl+Shift+Z)",
-            (Language::En, Self::Save) => "Save PNG (Ctrl+S)",
+            (Language::En, Self::Save) => "Quick Save (Ctrl+S)",
+            (Language::En, Self::SaveAs) => "Save As (Ctrl+Shift+S)",
             (Language::En, Self::Copy) => "Copy (Ctrl+C)",
             (Language::En, Self::Pin) => "Pin Window (Ctrl+P)",
             (Language::En, Self::Cancel) => "Cancel (Esc)",
@@ -140,7 +145,8 @@ impl ToolbarButton {
             (Language::Vi, Self::Text) => "Chữ (Tiếng Việt IME)",
             (Language::Vi, Self::Undo) => "Hoàn tác (Ctrl+Z)",
             (Language::Vi, Self::Redo) => "Làm lại (Ctrl+Shift+Z)",
-            (Language::Vi, Self::Save) => "Lưu PNG (Ctrl+S)",
+            (Language::Vi, Self::Save) => "Lưu nhanh (Ctrl+S)",
+            (Language::Vi, Self::SaveAs) => "Lưu thành (Ctrl+Shift+S)",
             (Language::Vi, Self::Copy) => "Sao chép (Ctrl+C)",
             (Language::Vi, Self::Pin) => "Ghim ảnh (Ctrl+P)",
             (Language::Vi, Self::Cancel) => "Hủy (Esc)",
@@ -791,6 +797,14 @@ fn draw_icon_clipped(scratch: &mut [u32], band: Rect, r: Rect, btn: ToolbarButto
                 put_px(scratch, band, cx + k - 1, cy + 2 - k, SAVE_COLOR);
             }
             fill_rect_clipped(scratch, band, Rect::new(cx - 5, cy + 4, 10, 2), SAVE_COLOR);
+        }
+        ToolbarButton::SaveAs => {
+            // Floppy/folder outline + small '+' badge in sky blue.
+            const SAVE_AS_COLOR: u32 = 0xFF38_BDF8;
+            stroke_rect_clipped(scratch, band, Rect::new(cx - 6, cy - 5, 11, 11), SAVE_AS_COLOR);
+            fill_rect_clipped(scratch, band, Rect::new(cx - 4, cy - 5, 6, 4), SAVE_AS_COLOR);
+            fill_rect_clipped(scratch, band, Rect::new(cx + 2, cy + 1, 5, 1), ICON_COLOR);
+            fill_rect_clipped(scratch, band, Rect::new(cx + 4, cy - 1, 1, 5), ICON_COLOR);
         }
         ToolbarButton::Copy => {
             stroke_rect_clipped(scratch, band, Rect::new(cx - 5, cy - 5, 8, 9), ICON_COLOR);

@@ -12,6 +12,7 @@ use crate::{RawImage, Rect, ToolKind};
 pub enum OverlayAction {
     Cancel,
     Save(Rect),
+    SaveAs(Rect),
     Copy(Rect),
     Pin(Rect),
     Upload(Rect),
@@ -702,6 +703,10 @@ impl AppState {
                 self.color_picker_active = !self.color_picker_active;
                 None
             }
+            KeyCode::KeyS if mods.ctrl && mods.shift => self
+                .selection
+                .filter(|s| !s.is_empty())
+                .map(OverlayAction::SaveAs),
             KeyCode::KeyS if mods.ctrl => self
                 .selection
                 .filter(|s| !s.is_empty())

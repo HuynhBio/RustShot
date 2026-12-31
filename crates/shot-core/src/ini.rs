@@ -213,9 +213,10 @@ fn parse_hidden_buttons(val: &str) -> u32 {
             "undo" => Some(12),
             "redo" => Some(13),
             "save" => Some(14),
-            "copy" => Some(15),
-            "pin" => Some(16),
-            "cancel" => Some(17),
+            "save_as" => Some(15),
+            "copy" => Some(16),
+            "pin" => Some(17),
+            "cancel" => Some(18),
             _ => None,
         };
         if let Some(b) = bit {
@@ -320,7 +321,7 @@ hide_buttons = pin, blur, cancel
         assert!(cfg.accept_on_select);
         assert_eq!(cfg.save_dir, "C:\\Captures");
         assert_eq!(cfg.imgur_client_id, "abc123");
-        assert_eq!(cfg.hidden_buttons_mask, (1 << 16) | (1 << 9) | (1 << 17));
+        assert_eq!(cfg.hidden_buttons_mask, (1 << 17) | (1 << 9) | (1 << 18));
     }
 
     #[test]
