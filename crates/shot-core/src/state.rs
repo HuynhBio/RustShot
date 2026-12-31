@@ -13,6 +13,8 @@ pub enum OverlayAction {
     Save(Rect),
     Copy(Rect),
     Pin(Rect),
+    Upload(Rect),
+    OpenExternal(Rect),
 }
 
 /// Overlay startup options.
@@ -42,8 +44,10 @@ pub enum KeyCode {
     Down,
     KeyC,
     KeyG,
+    KeyO,
     KeyP,
     KeyS,
+    KeyU,
     KeyZ,
 }
 
@@ -648,10 +652,18 @@ impl AppState {
                 .selection
                 .filter(|s| !s.is_empty())
                 .map(OverlayAction::Copy),
+            KeyCode::KeyO if mods.ctrl => self
+                .selection
+                .filter(|s| !s.is_empty())
+                .map(OverlayAction::OpenExternal),
             KeyCode::KeyP if mods.ctrl => self
                 .selection
                 .filter(|s| !s.is_empty())
                 .map(OverlayAction::Pin),
+            KeyCode::KeyU if mods.ctrl => self
+                .selection
+                .filter(|s| !s.is_empty())
+                .map(OverlayAction::Upload),
             KeyCode::Left | KeyCode::Right | KeyCode::Up | KeyCode::Down => {
                 let prev = self.selection?;
                 if prev.is_empty() {

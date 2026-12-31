@@ -8,6 +8,7 @@ pub mod compositor;
 pub mod dirty;
 pub mod filter;
 pub mod fmt_ascii;
+pub mod ini;
 pub mod raster;
 pub mod state;
 pub mod toolbar;
@@ -16,6 +17,7 @@ use alloc::boxed::Box;
 
 pub use annotation::{Annotation, AnnotationStore, TextGlyphEntry, ToolKind};
 pub use dirty::{DirtyRegion, SCRATCH_BUF_PIXELS};
+pub use ini::AppConfig;
 pub use state::{AppState, KeyCode, Modifiers, OverlayAction, OverlayConfig, ResizeHandle};
 pub use toolbar::ToolbarButton;
 

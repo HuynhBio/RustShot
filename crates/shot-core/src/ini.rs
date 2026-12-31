@@ -1,0 +1,295 @@
+//! Ultra-lightweight `.ini` configuration parser, timestamp filename formatter,
+//! and zero-dependency Imgur JSON response link extractor (`#![no_std]` + `alloc`).
+
+use alloc::string::String;
+
+use crate::fmt_ascii::parse_u32_ascii;
+use crate::toolbar::WHEEL_COLORS;
+
+/// Parsed `rustshot.ini` application settings (supports Portable mode).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AppConfig {
+    pub portable: bool,
+    pub default_color: u32,
+    pub default_thickness: u8,
+    pub dim_alpha: u8,
+    pub accept_on_select: bool,
+    pub save_dir: String,
+    pub imgur_client_id: String,
+    /// Bitmask of hidden `ToolbarButton` indices.
+    pub hidden_buttons_mask: u32,
+}
+
+impl Default for AppConfig {
+    fn default() -> Self {
+        Self {
+            portable: false,
+            default_color: WHEEL_COLORS[0],
+            default_thickness: 3,
+            dim_alpha: 128,
+            accept_on_select: false,
+            save_dir: String::new(),
+            imgur_client_id: String::new(),
+            hidden_buttons_mask: 0,
+        }
+    }
+}
+
+impl AppConfig {
+    /// Parses `rustshot.ini` text without regex or serde.
+    #[must_use]
+    pub fn parse(input: &str) -> Self {
+        let mut cfg = Self::default();
+        for raw_line in input.lines() {
+            let line = trim_ascii(raw_line);
+            if line.is_empty()
+                || line.starts_with('#')
+                || line.starts_with(';')
+                || line.starts_with('[')
+            {
+                continue;
+            }
+            let Some(eq_idx) = line.find('=') else {
+                continue;
+            };
+            let key = trim_ascii(&line[..eq_idx]);
+            let val = trim_ascii(&line[eq_idx + 1..]);
+            if key.is_empty() {
+                continue;
+            }
+            match key {
+                "portable" => {
+                    if let Some(b) = parse_bool(val) {
+                        cfg.portable = b;
+                    }
+                }
+                "default_color" | "color" => {
+                    if let Some(c) = parse_hex_color(val) {
+                        cfg.default_color = c;
+                    }
+                }
+                "default_thickness" | "thickness" => {
+                    if let Some(n) = parse_u32_ascii(val.as_bytes()) {
+                        cfg.default_thickness = n.clamp(1, 24) as u8;
+                    }
+                }
+                "dim_alpha" | "opacity" => {
+                    if let Some(n) = parse_u32_ascii(val.as_bytes()) {
+                        cfg.dim_alpha = n.min(255) as u8;
+                    }
+                }
+                "accept_on_select" => {
+                    if let Some(b) = parse_bool(val) {
+                        cfg.accept_on_select = b;
+                    }
+                }
+                "save_dir" => {
+                    cfg.save_dir.clear();
+                    cfg.save_dir.push_str(val);
+                }
+                "imgur_client_id" => {
+                    cfg.imgur_client_id.clear();
+                    cfg.imgur_client_id.push_str(val);
+                }
+                "hide_buttons" => {
+                    cfg.hidden_buttons_mask = parse_hidden_buttons(val);
+                }
+                _ => {}
+            }
+        }
+        cfg
+    }
+}
+
+fn trim_ascii(s: &str) -> &str {
+    let bytes = s.as_bytes();
+    let mut start = 0usize;
+    let mut end = bytes.len();
+    while start < end && bytes[start].is_ascii_whitespace() {
+        start += 1;
+    }
+    while end > start && bytes[end - 1].is_ascii_whitespace() {
+        end -= 1;
+    }
+    &s[start..end]
+}
+
+fn parse_bool(s: &str) -> Option<bool> {
+    if s.eq_ignore_ascii_case("true") || s == "1" || s.eq_ignore_ascii_case("yes") {
+        Some(true)
+    } else if s.eq_ignore_ascii_case("false") || s == "0" || s.eq_ignore_ascii_case("no") {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+fn parse_hex_color(s: &str) -> Option<u32> {
+    let hex = s.strip_prefix('#').unwrap_or(s);
+    if hex.len() != 6 && hex.len() != 8 {
+        return None;
+    }
+    let mut val: u32 = 0;
+    for b in hex.bytes() {
+        let digit = match b {
+            b'0'..=b'9' => (b - b'0') as u32,
+            b'a'..=b'f' => (b - b'a' + 10) as u32,
+            b'A'..=b'F' => (b - b'A' + 10) as u32,
+            _ => return None,
+        };
+        val = (val << 4) | digit;
+    }
+    if hex.len() == 6 {
+        Some(0xFF00_0000 | val)
+    } else {
+        Some(val)
+    }
+}
+
+fn parse_hidden_buttons(val: &str) -> u32 {
+    let mut mask = 0u32;
+    for part in val.split(',') {
+        let name = trim_ascii(part);
+        let bit = match name {
+            "select" => Some(0),
+            "pencil" => Some(1),
+            "line" => Some(2),
+            "arrow" => Some(3),
+            "marker" => Some(4),
+            "rect" => Some(5),
+            "rect_filled" => Some(6),
+            "circle" => Some(7),
+            "pixelate" => Some(8),
+            "blur" => Some(9),
+            "counter" => Some(10),
+            "text" => Some(11),
+            "undo" => Some(12),
+            "redo" => Some(13),
+            "save" => Some(14),
+            "copy" => Some(15),
+            "pin" => Some(16),
+            "cancel" => Some(17),
+            _ => None,
+        };
+        if let Some(b) = bit {
+            mask |= 1u32 << b;
+        }
+    }
+    mask
+}
+
+/// Formats an auto-generated filename `rustshot_YYYYMMDD_HHMMSS.png` without `core::fmt`.
+#[must_use]
+pub fn format_timestamp_filename(
+    year: u16,
+    month: u8,
+    day: u8,
+    hour: u8,
+    min: u8,
+    sec: u8,
+) -> String {
+    let mut s = String::with_capacity(28);
+    s.push_str("rustshot_");
+    push_digits(&mut s, year as u32, 4);
+    push_digits(&mut s, month as u32, 2);
+    push_digits(&mut s, day as u32, 2);
+    s.push('_');
+    push_digits(&mut s, hour as u32, 2);
+    push_digits(&mut s, min as u32, 2);
+    push_digits(&mut s, sec as u32, 2);
+    s.push_str(".png");
+    s
+}
+
+fn push_digits(out: &mut String, val: u32, width: usize) {
+    let mut div = 1u32;
+    for _ in 1..width {
+        div *= 10;
+    }
+    let mut rem = val;
+    for _ in 0..width {
+        let d = ((rem / div) % 10) as u8;
+        out.push((b'0' + d) as char);
+        rem %= div;
+        div /= 10;
+    }
+}
+
+/// Extracts `"link":"https://..."` from an Imgur JSON response without a JSON crate.
+#[must_use]
+pub fn extract_imgur_link(json: &[u8]) -> Option<String> {
+    let needle = b"\"link\":\"";
+    let start = json
+        .windows(needle.len())
+        .position(|w| w == needle)?
+        + needle.len();
+    let rest = &json[start..];
+    let mut out = String::new();
+    let mut i = 0usize;
+    while i < rest.len() {
+        let b = rest[i];
+        if b == b'"' {
+            return if out.is_empty() { None } else { Some(out) };
+        }
+        if b == b'\\' && i + 1 < rest.len() {
+            let next = rest[i + 1];
+            if next == b'/' || next == b'\\' || next == b'"' {
+                out.push(next as char);
+                i += 2;
+                continue;
+            }
+        }
+        out.push(b as char);
+        i += 1;
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_valid_ini_with_comments_and_sections() {
+        let src = "\
+# RustShot Portable Config
+[General]
+portable = true
+default_color = #007AFF
+default_thickness = 6
+dim_alpha = 160
+accept_on_select = yes
+save_dir = C:\\Captures
+imgur_client_id = abc123
+hide_buttons = pin, blur, cancel
+";
+        let cfg = AppConfig::parse(src);
+        assert!(cfg.portable);
+        assert_eq!(cfg.default_color, 0xFF00_7AFF);
+        assert_eq!(cfg.default_thickness, 6);
+        assert_eq!(cfg.dim_alpha, 160);
+        assert!(cfg.accept_on_select);
+        assert_eq!(cfg.save_dir, "C:\\Captures");
+        assert_eq!(cfg.imgur_client_id, "abc123");
+        assert_eq!(cfg.hidden_buttons_mask, (1 << 16) | (1 << 9) | (1 << 17));
+    }
+
+    #[test]
+    fn formats_timestamp_filename_cleanly() {
+        assert_eq!(
+            format_timestamp_filename(2027, 1, 5, 9, 4, 32),
+            "rustshot_20270105_090432.png"
+        );
+    }
+
+    #[test]
+    fn extracts_escaped_imgur_link_from_json() {
+        let body = br#"{"data":{"id":"AbC12","link":"https:\/\/i.imgur.com\/AbC12.png"},"success":true}"#;
+        assert_eq!(
+            extract_imgur_link(body).as_deref(),
+            Some("https://i.imgur.com/AbC12.png")
+        );
+        assert_eq!(extract_imgur_link(br#"{"success":false}"#), None);
+    }
+}
+
