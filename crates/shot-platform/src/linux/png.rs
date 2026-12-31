@@ -1,0 +1,155 @@
+//! Linux PNG encoder using dynamically loaded `libpng16.so`.
+//!
+//! Converts cropped BGRA8888 rows on-the-fly through a single reusable RGB row buffer.
+
+use alloc::vec;
+use alloc::vec::Vec;
+use core::ffi::{c_char, c_int, c_void};
+use core::ptr;
+
+use shot_core::{err, RawImage, Rect};
+
+use super::dl::DynLib;
+
+const PNG_LIBPNG_VER_STRING: &[u8] = b"1.6.0\0";
+const PNG_COLOR_TYPE_RGB: c_int = 2;
+const PNG_INTERLACE_NONE: c_int = 0;
+const PNG_COMPRESSION_TYPE_DEFAULT: c_int = 0;
+const PNG_FILTER_TYPE_DEFAULT: c_int = 0;
+
+type PngRwFn = unsafe extern "C" fn(*mut c_void, *mut u8, usize);
+type PngFlushFn = unsafe extern "C" fn(*mut c_void);
+
+type PngCreateWriteStruct =
+    unsafe extern "C" fn(*const c_char, *mut c_void, *mut c_void, *mut c_void) -> *mut c_void;
+type PngCreateInfoStruct = unsafe extern "C" fn(*mut c_void) -> *mut c_void;
+type PngDestroyWriteStruct = unsafe extern "C" fn(*mut *mut c_void, *mut *mut c_void);
+type PngSetWriteFn = unsafe extern "C" fn(*mut c_void, *mut c_void, PngRwFn, Option<PngFlushFn>);
+type PngGetIoPtr = unsafe extern "C" fn(*mut c_void) -> *mut c_void;
+type PngSetIhdr = unsafe extern "C" fn(
+    *mut c_void,
+    *mut c_void,
+    u32,
+    u32,
+    c_int,
+    c_int,
+    c_int,
+    c_int,
+    c_int,
+);
+type PngWriteInfo = unsafe extern "C" fn(*mut c_void, *mut c_void);
+type PngWriteRow = unsafe extern "C" fn(*mut c_void, *const u8);
+type PngWriteEnd = unsafe extern "C" fn(*mut c_void, *mut c_void);
+
+struct WriteCtx {
+    out: Vec<u8>,
+    get_io_ptr: PngGetIoPtr,
+}
+
+unsafe extern "C" fn write_callback(png_ptr: *mut c_void, data: *mut u8, length: usize) {
+    // SAFETY: `png_get_io_ptr` returns the `&mut WriteCtx` passed to `png_set_write_fn`.
+    // We retrieve `io_ptr` via the stored symbol in thread-local or direct callback pointer.
+    // Note: `png_get_io_ptr` is resolved once before encoding and stored in `GET_IO_PTR`.
+    let get_fn = GET_IO_PTR.load(core::sync::atomic::Ordering::Relaxed);
+    if get_fn == 0 || data.is_null() || length == 0 {
+        return;
+    }
+    let get_io_ptr: PngGetIoPtr = core::mem::transmute(get_fn);
+    let ctx_ptr = get_io_ptr(png_ptr).cast::<WriteCtx>();
+    if ctx_ptr.is_null() {
+        return;
+    }
+    let slice = core::slice::from_raw_parts(data, length);
+    (*ctx_ptr).out.extend_from_slice(slice);
+}
+
+static GET_IO_PTR: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+/// Encodes `crop` from `img` into PNG bytes using `libpng16.so`.
+pub fn encode_png(img: &RawImage, crop: Rect) -> Result<Vec<u8>, i32> {
+    let crop = img.clamp_crop(crop).ok_or(err::ERR_INVALID_ARG)?;
+    let lib = DynLib::open_any(&[b"libpng16.so\0", b"libpng16.so.16\0"])?;
+
+    // SAFETY: Symbol signatures match libpng 1.6 C ABI.
+    unsafe {
+        let create_write: PngCreateWriteStruct = lib.symbol(b"png_create_write_struct\0")?;
+        let create_info: PngCreateInfoStruct = lib.symbol(b"png_create_info_struct\0")?;
+        let destroy_write: PngDestroyWriteStruct = lib.symbol(b"png_destroy_write_struct\0")?;
+        let set_write_fn: PngSetWriteFn = lib.symbol(b"png_set_write_fn\0")?;
+        let get_io_ptr: PngGetIoPtr = lib.symbol(b"png_get_io_ptr\0")?;
+        let set_ihdr: PngSetIhdr = lib.symbol(b"png_set_IHDR\0")?;
+        let write_info: PngWriteInfo = lib.symbol(b"png_write_info\0")?;
+        let write_row: PngWriteRow = lib.symbol(b"png_write_row\0")?;
+        let write_end: PngWriteEnd = lib.symbol(b"png_write_end\0")?;
+
+        GET_IO_PTR.store(get_io_ptr as usize, core::sync::atomic::Ordering::Relaxed);
+
+        let mut png_ptr = create_write(
+            PNG_LIBPNG_VER_STRING.as_ptr().cast::<c_char>(),
+            ptr::null_mut(),
+            ptr::null_mut(),
+            ptr::null_mut(),
+        );
+        if png_ptr.is_null() {
+            return Err(err::ERR_ENCODE_FAILED);
+        }
+
+        let mut info_ptr = create_info(png_ptr);
+        if info_ptr.is_null() {
+            destroy_write(&mut png_ptr, ptr::null_mut());
+            return Err(err::ERR_ENCODE_FAILED);
+        }
+
+        let mut ctx = WriteCtx {
+            out: Vec::with_capacity((crop.w as usize) * (crop.h as usize) / 2),
+            get_io_ptr,
+        };
+        let _ = ctx.get_io_ptr;
+
+        set_write_fn(
+            png_ptr,
+            (&mut ctx as *mut WriteCtx).cast::<c_void>(),
+            write_callback,
+            None,
+        );
+
+        set_ihdr(
+            png_ptr,
+            info_ptr,
+            crop.w,
+            crop.h,
+            8,
+            PNG_COLOR_TYPE_RGB,
+            PNG_INTERLACE_NONE,
+            PNG_COMPRESSION_TYPE_DEFAULT,
+            PNG_FILTER_TYPE_DEFAULT,
+        );
+
+        write_info(png_ptr, info_ptr);
+
+        // Single reusable scanline buffer (RGB24) — avoids cloning full framebuffer.
+        let mut row_rgb = vec![0u8; (crop.w as usize) * 3];
+        let stride = img.width as usize;
+
+        for y in 0..crop.h {
+            let src_row_start = ((crop.y as usize) + (y as usize)) * stride + (crop.x as usize);
+            let src_slice = &img.pixels[src_row_start..src_row_start + (crop.w as usize)];
+            for (x, &px) in src_slice.iter().enumerate() {
+                let b = (px & 0xFF) as u8;
+                let g = ((px >> 8) & 0xFF) as u8;
+                let r = ((px >> 16) & 0xFF) as u8;
+                let o = x * 3;
+                row_rgb[o] = r;
+                row_rgb[o + 1] = g;
+                row_rgb[o + 2] = b;
+            }
+            write_row(png_ptr, row_rgb.as_ptr());
+        }
+
+        write_end(png_ptr, info_ptr);
+        destroy_write(&mut png_ptr, &mut info_ptr);
+
+        Ok(ctx.out)
+    }
+}
+

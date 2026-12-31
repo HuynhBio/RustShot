@@ -1,0 +1,213 @@
+//! Windows Imaging Component (`windowscodecs.dll`) PNG encoder.
+//!
+//! Encodes cropped `RawImage` regions directly without cloning the full framebuffer.
+
+use alloc::vec;
+use alloc::vec::Vec;
+use core::ffi::c_void;
+use core::ptr;
+
+use shot_core::{err, RawImage, Rect};
+use windows_sys::core::GUID;
+use windows_sys::Win32::System::Com::StructuredStorage::{
+    CreateStreamOnHGlobal, GetHGlobalFromStream,
+};
+use windows_sys::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
+use windows_sys::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
+
+use super::com::{ComGuard, ComPtr, IUnknownVtbl};
+
+const CLSID_WIC_IMAGING_FACTORY: GUID =
+    GUID::from_u128(0xcacaf262_9370_4615_a13b_9f5539da4c0a);
+const IID_IWIC_IMAGING_FACTORY: GUID =
+    GUID::from_u128(0xec5ec8a9_c395_4314_9c77_54d7a935ff70);
+const GUID_CONTAINER_FORMAT_PNG: GUID =
+    GUID::from_u128(0x1b7cfaf4_713f_473c_bbcd_6137425faeaf);
+/// `GUID_WICPixelFormat32bppBGR`: 4 bytes/pixel BGRA layout with ignored alpha (opaque PNG).
+const GUID_WIC_PIXEL_FORMAT_32BPP_BGR: GUID =
+    GUID::from_u128(0x6fddc324_4e03_4bfe_b185_3d77768dc90e);
+
+const WIC_BITMAP_ENCODER_NO_CACHE: u32 = 2;
+
+#[repr(C)]
+struct IWICImagingFactoryVtbl {
+    unknown: IUnknownVtbl,
+    _slots_3_to_7: [usize; 5],
+    create_encoder: unsafe extern "system" fn(
+        *mut c_void,
+        *const GUID,
+        *const GUID,
+        *mut *mut c_void,
+    ) -> i32,
+}
+
+#[repr(C)]
+struct IWICBitmapEncoderVtbl {
+    unknown: IUnknownVtbl,
+    initialize: unsafe extern "system" fn(*mut c_void, *mut c_void, u32) -> i32,
+    _slots_4_to_9: [usize; 6],
+    create_new_frame:
+        unsafe extern "system" fn(*mut c_void, *mut *mut c_void, *mut *mut c_void) -> i32,
+    commit: unsafe extern "system" fn(*mut c_void) -> i32,
+}
+
+#[repr(C)]
+struct IWICBitmapFrameEncodeVtbl {
+    unknown: IUnknownVtbl,
+    initialize: unsafe extern "system" fn(*mut c_void, *mut c_void) -> i32,
+    set_size: unsafe extern "system" fn(*mut c_void, u32, u32) -> i32,
+    _set_resolution: usize,
+    set_pixel_format: unsafe extern "system" fn(*mut c_void, *mut GUID) -> i32,
+    _slots_7_to_9: [usize; 3],
+    write_pixels: unsafe extern "system" fn(*mut c_void, u32, u32, u32, *const u8) -> i32,
+    _write_source: usize,
+    commit: unsafe extern "system" fn(*mut c_void) -> i32,
+}
+
+/// Encodes `crop` (in local `RawImage` coordinates) to PNG bytes via WIC.
+pub fn encode_png(img: &RawImage, crop: Rect) -> Result<Vec<u8>, i32> {
+    let crop = img.clamp_crop(crop).ok_or(err::ERR_INVALID_ARG)?;
+    let _com = ComGuard::init_sta()?;
+
+    // SAFETY: Standard WIC COM pipeline; all interfaces are RAII-managed by `ComPtr`.
+    unsafe {
+        let mut factory_raw: *mut c_void = ptr::null_mut();
+        let hr = CoCreateInstance(
+            &CLSID_WIC_IMAGING_FACTORY,
+            ptr::null_mut(),
+            CLSCTX_INPROC_SERVER,
+            &IID_IWIC_IMAGING_FACTORY,
+            &mut factory_raw,
+        );
+        if hr < 0 {
+            return Err(hr);
+        }
+        let factory = ComPtr::<IWICImagingFactoryVtbl>::from_raw(factory_raw)
+            .ok_or(err::ERR_ENCODE_FAILED)?;
+
+        let mut stream_raw: *mut c_void = ptr::null_mut();
+        let hr = CreateStreamOnHGlobal(ptr::null_mut(), 1, &mut stream_raw);
+        if hr < 0 {
+            return Err(hr);
+        }
+        let stream =
+            ComPtr::<IUnknownVtbl>::from_raw(stream_raw).ok_or(err::ERR_ENCODE_FAILED)?;
+
+        let mut encoder_raw: *mut c_void = ptr::null_mut();
+        let hr = (factory.vtbl().create_encoder)(
+            factory.as_raw(),
+            &GUID_CONTAINER_FORMAT_PNG,
+            ptr::null(),
+            &mut encoder_raw,
+        );
+        if hr < 0 {
+            return Err(hr);
+        }
+        let encoder = ComPtr::<IWICBitmapEncoderVtbl>::from_raw(encoder_raw)
+            .ok_or(err::ERR_ENCODE_FAILED)?;
+
+        let hr = (encoder.vtbl().initialize)(
+            encoder.as_raw(),
+            stream.as_raw(),
+            WIC_BITMAP_ENCODER_NO_CACHE,
+        );
+        if hr < 0 {
+            return Err(hr);
+        }
+
+        let mut frame_raw: *mut c_void = ptr::null_mut();
+        let hr = (encoder.vtbl().create_new_frame)(
+            encoder.as_raw(),
+            &mut frame_raw,
+            ptr::null_mut(),
+        );
+        if hr < 0 {
+            return Err(hr);
+        }
+        let frame = ComPtr::<IWICBitmapFrameEncodeVtbl>::from_raw(frame_raw)
+            .ok_or(err::ERR_ENCODE_FAILED)?;
+
+        let hr = (frame.vtbl().initialize)(frame.as_raw(), ptr::null_mut());
+        if hr < 0 {
+            return Err(hr);
+        }
+        let hr = (frame.vtbl().set_size)(frame.as_raw(), crop.w, crop.h);
+        if hr < 0 {
+            return Err(hr);
+        }
+
+        let mut pixel_fmt = GUID_WIC_PIXEL_FORMAT_32BPP_BGR;
+        let hr = (frame.vtbl().set_pixel_format)(frame.as_raw(), &mut pixel_fmt);
+        if hr < 0 {
+            return Err(hr);
+        }
+
+        let row_bytes = crop.w.checked_mul(4).ok_or(err::ERR_ENCODE_FAILED)?;
+        let img_stride_px = img.width as usize;
+
+        if crop.x == 0 && crop.w == img.width {
+            // Fast path: contiguous slice directly from `RawImage` (zero copy).
+            let start_px = (crop.y as usize) * img_stride_px;
+            let buf_bytes = row_bytes
+                .checked_mul(crop.h)
+                .ok_or(err::ERR_ENCODE_FAILED)?;
+            let ptr_bytes = img.pixels[start_px..].as_ptr().cast::<u8>();
+            let hr = (frame.vtbl().write_pixels)(
+                frame.as_raw(),
+                crop.h,
+                row_bytes,
+                buf_bytes,
+                ptr_bytes,
+            );
+            if hr < 0 {
+                return Err(hr);
+            }
+        } else {
+            // Sub-region crop: stream scanline by scanline with zero extra image buffer.
+            for row in 0..crop.h {
+                let start_px = ((crop.y as usize) + (row as usize)) * img_stride_px + (crop.x as usize);
+                let ptr_bytes = img.pixels[start_px..].as_ptr().cast::<u8>();
+                let hr = (frame.vtbl().write_pixels)(
+                    frame.as_raw(),
+                    1,
+                    row_bytes,
+                    row_bytes,
+                    ptr_bytes,
+                );
+                if hr < 0 {
+                    return Err(hr);
+                }
+            }
+        }
+
+        let hr = (frame.vtbl().commit)(frame.as_raw());
+        if hr < 0 {
+            return Err(hr);
+        }
+        let hr = (encoder.vtbl().commit)(encoder.as_raw());
+        if hr < 0 {
+            return Err(hr);
+        }
+
+        let mut hglobal = ptr::null_mut();
+        let hr = GetHGlobalFromStream(stream.as_raw(), &mut hglobal);
+        if hr < 0 || hglobal.is_null() {
+            return Err(err::ERR_ENCODE_FAILED);
+        }
+
+        let size = GlobalSize(hglobal);
+        if size == 0 {
+            return Err(err::ERR_ENCODE_FAILED);
+        }
+        let locked = GlobalLock(hglobal);
+        if locked.is_null() {
+            return Err(err::ERR_ENCODE_FAILED);
+        }
+
+        let mut out = vec![0u8; size];
+        ptr::copy_nonoverlapping(locked.cast::<u8>(), out.as_mut_ptr(), size);
+        GlobalUnlock(hglobal);
+
+        Ok(out)
+    }
+}

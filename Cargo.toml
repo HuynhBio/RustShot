@@ -1,0 +1,20 @@
+[workspace]
+members = [
+    "crates/shot-core",
+    "crates/shot-platform",
+    "crates/shot-app",
+]
+resolver = "2"
+
+[profile.release]
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"
+
+[profile.release-min]
+inherits = "release"
+debug = false
+overflow-checks = false
+

@@ -1,0 +1,9 @@
+[package]
+name = "shot-app"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+shot-core = { path = "../shot-core" }
+shot-platform = { path = "../shot-platform" }
+
