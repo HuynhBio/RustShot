@@ -16,6 +16,22 @@ pub const fn dim_pixel(px: u32) -> u32 {
     ((px >> 1) & 0x007F_7F7F) | 0xFF00_0000
 }
 
+/// Dims an opaque BGRA8888 pixel by `dim_alpha` (0 = unchanged, 128 = 50% fast shift, 255 = black).
+#[inline]
+pub const fn dim_pixel_alpha(px: u32, dim_alpha: u8) -> u32 {
+    if dim_alpha == 128 {
+        return dim_pixel(px);
+    }
+    if dim_alpha == 0 {
+        return px | 0xFF00_0000;
+    }
+    let keep = (255u32).saturating_sub(dim_alpha as u32);
+    let r = (((px >> 16) & 0xFF) * keep) >> 8;
+    let g = (((px >> 8) & 0xFF) * keep) >> 8;
+    let b = ((px & 0xFF) * keep) >> 8;
+    0xFF00_0000 | (r << 16) | (g << 8) | b
+}
+
 /// Composites `band` (in local image coordinates) into `scratch`.
 pub fn composite_band(bg: &RawImage, state: &AppState, band: Rect, scratch: &mut [u32]) {
     if band.is_empty() {
@@ -29,6 +45,7 @@ pub fn composite_band(bg: &RawImage, state: &AppState, band: Rect, scratch: &mut
 
     let bg_stride = bg.width as usize;
     let sel = state.selection;
+    let dim_alpha = state.config.dim_alpha;
 
     // 1. Base pass: copy from single `bg` buffer, dimming everything outside `sel`.
     for row in 0..bh {
@@ -48,7 +65,8 @@ pub fn composite_band(bg: &RawImage, state: &AppState, band: Rect, scratch: &mut
             for col in 0..bw {
                 let sx = band.x + col as i32;
                 if sx >= 0 && (sx as u32) < bg.width {
-                    scratch[dst_row_off + col] = dim_pixel(bg.pixels[src_row_off + sx as usize]);
+                    scratch[dst_row_off + col] =
+                        dim_pixel_alpha(bg.pixels[src_row_off + sx as usize], dim_alpha);
                 }
             }
         } else if let Some(s) = sel {
@@ -61,7 +79,7 @@ pub fn composite_band(bg: &RawImage, state: &AppState, band: Rect, scratch: &mut
                     scratch[dst_row_off + col] = if sx >= sx1 && sx < sx2 {
                         px | 0xFF00_0000
                     } else {
-                        dim_pixel(px)
+                        dim_pixel_alpha(px, dim_alpha)
                     };
                 }
             }
@@ -79,7 +97,7 @@ pub fn composite_band(bg: &RawImage, state: &AppState, band: Rect, scratch: &mut
             draw_selection_border(scratch, band, s);
             draw_handles(scratch, band, s);
             if !state.is_creating() {
-                toolbar::render_toolbar_band(
+                toolbar::render_toolbar_band_masked(
                     scratch,
                     band,
                     s,
@@ -87,6 +105,7 @@ pub fn composite_band(bg: &RawImage, state: &AppState, band: Rect, scratch: &mut
                     bg.height,
                     state.active_tool,
                     state.hovered_button,
+                    state.config.hidden_buttons_mask,
                 );
             }
         }

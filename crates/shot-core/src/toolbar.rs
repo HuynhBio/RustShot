@@ -202,7 +202,7 @@ pub fn button_rect(bar: Rect, btn: ToolbarButton) -> Rect {
     }
 }
 
-/// Hit-tests `(x, y)` against the floating toolbar buttons.
+/// Hit-tests `(x, y)` against all visible floating toolbar buttons (unmasked).
 #[must_use]
 pub fn hit_test(
     selection: Rect,
@@ -211,11 +211,27 @@ pub fn hit_test(
     x: i32,
     y: i32,
 ) -> Option<ToolbarButton> {
+    hit_test_masked(selection, screen_w, screen_h, x, y, 0)
+}
+
+/// Hit-tests `(x, y)` against visible floating toolbar buttons, skipping bits set in `hidden_mask`.
+#[must_use]
+pub fn hit_test_masked(
+    selection: Rect,
+    screen_w: u32,
+    screen_h: u32,
+    x: i32,
+    y: i32,
+    hidden_mask: u32,
+) -> Option<ToolbarButton> {
     let bar = toolbar_rect(selection, screen_w, screen_h);
     if x < bar.x || y < bar.y || x >= bar.x + bar.w as i32 || y >= bar.y + bar.h as i32 {
         return None;
     }
     for btn in ToolbarButton::ALL {
+        if (hidden_mask & (1u32 << (btn as u32))) != 0 {
+            continue;
+        }
         let r = button_rect(bar, btn);
         if x >= r.x && y >= r.y && x < r.x + r.w as i32 && y < r.y + r.h as i32 {
             return Some(btn);
@@ -283,6 +299,21 @@ pub fn render_toolbar_band(
     active_tool: ToolKind,
     hovered: Option<ToolbarButton>,
 ) {
+    render_toolbar_band_masked(scratch, band, selection, screen_w, screen_h, active_tool, hovered, 0);
+}
+
+/// Renders the floating vector toolbar, skipping buttons whose bit is set in `hidden_mask`.
+#[allow(clippy::too_many_arguments)]
+pub fn render_toolbar_band_masked(
+    scratch: &mut [u32],
+    band: Rect,
+    selection: Rect,
+    screen_w: u32,
+    screen_h: u32,
+    active_tool: ToolKind,
+    hovered: Option<ToolbarButton>,
+    hidden_mask: u32,
+) {
     let bar = toolbar_rect(selection, screen_w, screen_h);
     if bar.intersect(band).is_none() {
         return;
@@ -292,6 +323,9 @@ pub fn render_toolbar_band(
     stroke_rect_clipped(scratch, band, bar, BORDER_COLOR);
 
     for btn in ToolbarButton::ALL {
+        if (hidden_mask & (1u32 << (btn as u32))) != 0 {
+            continue;
+        }
         let r = button_rect(bar, btn);
         if r.intersect(band).is_none() {
             continue;
@@ -508,6 +542,14 @@ mod tests {
             assert_eq!(hit, Some(btn));
         }
         assert_eq!(hit_test(sel, 1920, 1080, 0, 0), None);
+
+        // Hidden button mask skips masked buttons in hit-testing.
+        let pin_r = button_rect(bar, ToolbarButton::Pin);
+        let mask = 1u32 << (ToolbarButton::Pin as u32);
+        assert_eq!(
+            hit_test_masked(sel, 1920, 1080, pin_r.x + 5, pin_r.y + 5, mask),
+            None
+        );
     }
 
     #[test]

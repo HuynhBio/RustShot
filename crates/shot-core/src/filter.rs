@@ -4,7 +4,7 @@
 
 use alloc::vec;
 
-use crate::Rect;
+use crate::{Rect, SCRATCH_BUF_PIXELS};
 
 /// Applies an integer-only mosaic pixelate filter to `region` clipped to `band`.
 pub fn apply_pixelate_band(scratch: &mut [u32], band: Rect, region: Rect, block_size: u32) {
@@ -64,6 +64,9 @@ pub fn apply_pixelate_band(scratch: &mut [u32], band: Rect, region: Rect, block_
 }
 
 /// Applies a separable 2-pass integer-only Box Blur to `region` clipped to `band`.
+///
+/// Automatically processes large regions (e.g. 4K export baking) in bounded horizontal strips
+/// so temporary memory stays <= ~512 KB.
 pub fn apply_box_blur_band(scratch: &mut [u32], band: Rect, region: Rect, radius: u32) {
     let Some(vis) = region.intersect(band) else {
         return;
@@ -75,49 +78,63 @@ pub fn apply_box_blur_band(scratch: &mut [u32], band: Rect, region: Rect, radius
     let off_x = (vis.x - band.x) as usize;
     let off_y = (vis.y - band.y) as usize;
 
-    let mut tmp = vec![0u32; vw * vh];
+    // Limit temp strip height so `vw * (strip_h + 2*r)` stays within `SCRATCH_BUF_PIXELS`.
+    let max_tmp_rows = (SCRATCH_BUF_PIXELS / vw.max(1)).max(2 * r + 1).min(vh);
+    let out_step = max_tmp_rows.saturating_sub(2 * r).max(1);
+    let mut tmp = vec![0u32; vw * max_tmp_rows];
 
-    // Pass 1: Horizontal sliding window (integer-only).
-    for y in 0..vh {
-        let src_row = (off_y + y) * stride + off_x;
-        let dst_row = y * vw;
-        for x in 0..vw {
-            let x0 = x.saturating_sub(r);
-            let x1 = (x + r).min(vw - 1);
-            let count = (x1 - x0 + 1) as u32;
-            let mut sr = 0u32;
-            let mut sg = 0u32;
-            let mut sb = 0u32;
-            for sx in x0..=x1 {
-                let px = scratch[src_row + sx];
-                sb += px & 0xFF;
-                sg += (px >> 8) & 0xFF;
-                sr += (px >> 16) & 0xFF;
+    let mut y_out = 0usize;
+    while y_out < vh {
+        let out_end = (y_out + out_step).min(vh);
+        let src_y0 = y_out.saturating_sub(r);
+        let src_y1 = (out_end + r).min(vh);
+        let tmp_h = src_y1 - src_y0;
+
+        // Pass 1: Horizontal blur for rows `src_y0..src_y1` into `tmp`.
+        for ty in 0..tmp_h {
+            let sy = src_y0 + ty;
+            let src_row = (off_y + sy) * stride + off_x;
+            let dst_row = ty * vw;
+            for x in 0..vw {
+                let x0 = x.saturating_sub(r);
+                let x1 = (x + r).min(vw - 1);
+                let count = (x1 - x0 + 1) as u32;
+                let mut sr = 0u32;
+                let mut sg = 0u32;
+                let mut sb = 0u32;
+                for sx in x0..=x1 {
+                    let px = scratch[src_row + sx];
+                    sb += px & 0xFF;
+                    sg += (px >> 8) & 0xFF;
+                    sr += (px >> 16) & 0xFF;
+                }
+                tmp[dst_row + x] =
+                    0xFF00_0000 | ((sr / count) << 16) | ((sg / count) << 8) | (sb / count);
             }
-            tmp[dst_row + x] =
-                0xFF00_0000 | ((sr / count) << 16) | ((sg / count) << 8) | (sb / count);
         }
-    }
 
-    // Pass 2: Vertical sliding window back into `scratch`.
-    for x in 0..vw {
-        for y in 0..vh {
-            let y0 = y.saturating_sub(r);
-            let y1 = (y + r).min(vh - 1);
+        // Pass 2: Vertical blur for `y_out..out_end` reading from `tmp` back into `scratch`.
+        for y in y_out..out_end {
+            let y0 = y.saturating_sub(r) - src_y0;
+            let y1 = (y + r).min(vh - 1) - src_y0;
             let count = (y1 - y0 + 1) as u32;
-            let mut sr = 0u32;
-            let mut sg = 0u32;
-            let mut sb = 0u32;
-            for sy in y0..=y1 {
-                let px = tmp[sy * vw + x];
-                sb += px & 0xFF;
-                sg += (px >> 8) & 0xFF;
-                sr += (px >> 16) & 0xFF;
+            let dst_row = (off_y + y) * stride + off_x;
+            for x in 0..vw {
+                let mut sr = 0u32;
+                let mut sg = 0u32;
+                let mut sb = 0u32;
+                for ty in y0..=y1 {
+                    let px = tmp[ty * vw + x];
+                    sb += px & 0xFF;
+                    sg += (px >> 8) & 0xFF;
+                    sr += (px >> 16) & 0xFF;
+                }
+                scratch[dst_row + x] =
+                    0xFF00_0000 | ((sr / count) << 16) | ((sg / count) << 8) | (sb / count);
             }
-            let dst_idx = (off_y + y) * stride + (off_x + x);
-            scratch[dst_idx] =
-                0xFF00_0000 | ((sr / count) << 16) | ((sg / count) << 8) | (sb / count);
         }
+
+        y_out = out_end;
     }
 }
 

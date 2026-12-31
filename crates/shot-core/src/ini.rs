@@ -18,6 +18,8 @@ pub struct AppConfig {
     pub imgur_client_id: String,
     /// Bitmask of hidden `ToolbarButton` indices.
     pub hidden_buttons_mask: u32,
+    /// When `true`, pressing `Enter` uploads to Imgur instead of saving locally.
+    pub enter_uploads: bool,
 }
 
 impl Default for AppConfig {
@@ -31,6 +33,7 @@ impl Default for AppConfig {
             save_dir: String::new(),
             imgur_client_id: String::new(),
             hidden_buttons_mask: 0,
+            enter_uploads: false,
         }
     }
 }
@@ -93,6 +96,11 @@ impl AppConfig {
                 }
                 "hide_buttons" => {
                     cfg.hidden_buttons_mask = parse_hidden_buttons(val);
+                }
+                "enter_uploads" => {
+                    if let Some(b) = parse_bool(val) {
+                        cfg.enter_uploads = b;
+                    }
                 }
                 _ => {}
             }

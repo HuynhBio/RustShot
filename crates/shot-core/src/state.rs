@@ -18,11 +18,27 @@ pub enum OverlayAction {
 }
 
 /// Overlay startup options.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct OverlayConfig {
     pub accept_on_select: bool,
     pub accept_as_copy: bool,
     pub last_region: Option<Rect>,
+    pub dim_alpha: u8,
+    pub hidden_buttons_mask: u32,
+    pub enter_uploads: bool,
+}
+
+impl Default for OverlayConfig {
+    fn default() -> Self {
+        Self {
+            accept_on_select: false,
+            accept_as_copy: false,
+            last_region: None,
+            dim_alpha: 128,
+            hidden_buttons_mask: 0,
+            enter_uploads: false,
+        }
+    }
 }
 
 /// Modifier key state for keyboard nudging, angle-locking, and shortcuts.
@@ -282,7 +298,14 @@ impl AppState {
         // 2. Toolbar click.
         if let Some(sel) = self.selection {
             if !sel.is_empty() {
-                if let Some(btn) = toolbar::hit_test(sel, screen_w, screen_h, x, y) {
+                if let Some(btn) = toolbar::hit_test_masked(
+                    sel,
+                    screen_w,
+                    screen_h,
+                    x,
+                    y,
+                    self.config.hidden_buttons_mask,
+                ) {
                     self.editing_text_id = None;
                     if let Some(tool) = btn.as_tool() {
                         self.active_tool = tool;
@@ -432,10 +455,11 @@ impl AppState {
 
         match self.drag {
             DragMode::Idle => {
+                let mask = self.config.hidden_buttons_mask;
                 let new_hover = self
                     .selection
                     .filter(|s| !s.is_empty())
-                    .and_then(|s| toolbar::hit_test(s, screen_w, screen_h, x, y));
+                    .and_then(|s| toolbar::hit_test_masked(s, screen_w, screen_h, x, y, mask));
                 if new_hover != self.hovered_button {
                     self.hovered_button = new_hover;
                     if let Some(s) = self.selection {
@@ -628,10 +652,13 @@ impl AppState {
                 }
                 Some(OverlayAction::Cancel)
             }
-            KeyCode::Enter => self
-                .selection
-                .filter(|s| !s.is_empty())
-                .map(OverlayAction::Save),
+            KeyCode::Enter => self.selection.filter(|s| !s.is_empty()).map(|r| {
+                if self.config.enter_uploads {
+                    OverlayAction::Upload(r)
+                } else {
+                    OverlayAction::Save(r)
+                }
+            }),
             KeyCode::KeyZ if mods.ctrl && mods.shift => {
                 self.perform_redo();
                 None
@@ -814,6 +841,7 @@ mod tests {
             accept_on_select: true,
             accept_as_copy: false,
             last_region: None,
+            ..OverlayConfig::default()
         };
         let mut st = AppState::with_config(cfg, 1920, 1080);
         assert_eq!(st.handle_mouse_down(200, 150, 1920, 1080), None);
