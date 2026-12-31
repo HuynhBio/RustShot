@@ -229,8 +229,10 @@ fn map_vk(vk: u16) -> Option<KeyCode> {
         x if x == VK_DOWN => Some(KeyCode::Down),
         0x43 => Some(KeyCode::KeyC), // 'C'
         0x47 => Some(KeyCode::KeyG), // 'G'
+        0x4F => Some(KeyCode::KeyO), // 'O'
         0x50 => Some(KeyCode::KeyP), // 'P'
         0x53 => Some(KeyCode::KeyS), // 'S'
+        0x55 => Some(KeyCode::KeyU), // 'U'
         0x5A => Some(KeyCode::KeyZ), // 'Z'
         _ => None,
     }

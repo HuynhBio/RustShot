@@ -1,17 +1,49 @@
 //! Windows `PlatformBackend` implementation and minimal Win32 I/O helpers.
 
 pub mod capture;
+pub mod clipboard;
 mod com;
+pub mod http;
+pub mod pin;
 pub mod text;
 pub mod wic;
 pub mod window;
 
+use alloc::string::String;
 use alloc::vec::Vec;
+use core::ptr;
 use shot_core::{err, AppState, OverlayAction, RawImage, Rect};
+use windows_sys::Win32::Foundation::{FreeLibrary, HWND};
+use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryA};
 
 use crate::PlatformBackend;
 
 pub use capture::init_dpi_awareness;
+
+#[repr(C)]
+struct SystemTime {
+    year: u16,
+    month: u16,
+    day_of_week: u16,
+    day: u16,
+    hour: u16,
+    minute: u16,
+    second: u16,
+    milliseconds: u16,
+}
+
+extern "system" {
+    fn GetLocalTime(lp_system_time: *mut SystemTime);
+}
+
+type ShellExecuteWFn = unsafe extern "system" fn(
+    HWND,
+    *const u16,
+    *const u16,
+    *const u16,
+    *const u16,
+    i32,
+) -> isize;
 
 pub struct Win32Backend;
 
@@ -30,23 +62,88 @@ impl PlatformBackend for Win32Backend {
         wic::encode_png(img, crop)
     }
 
-    fn copy_to_clipboard(
-        &self,
-        _img: &RawImage,
-        _crop: Rect,
-        _png_bytes: &[u8],
-    ) -> Result<(), i32> {
-        // Implemented in Phase 4.
-        Err(err::ERR_UNSUPPORTED)
+    fn copy_to_clipboard(&self, img: &RawImage, crop: Rect, png_bytes: &[u8]) -> Result<(), i32> {
+        clipboard::copy_image(Some((img, crop)), png_bytes)
+    }
+
+    fn copy_png_bytes_to_clipboard(&self, png_bytes: &[u8]) -> Result<(), i32> {
+        clipboard::copy_image(None, png_bytes)
+    }
+
+    fn copy_text_to_clipboard(&self, text: &str) -> Result<(), i32> {
+        clipboard::copy_text(text)
     }
 
     fn run_overlay(&mut self, bg: &RawImage, state: &mut AppState) -> Result<OverlayAction, i32> {
         window::run_overlay(bg, state)
     }
 
-    fn open_pin_window(&self, _img: RawImage, _pos: (i32, i32)) -> Result<(), i32> {
-        // Implemented in Phase 4.
-        Err(err::ERR_UNSUPPORTED)
+    fn open_pin_window(&self, img: RawImage, pos: (i32, i32)) -> Result<(), i32> {
+        pin::open_pin_window(img, pos)
+    }
+
+    fn upload_imgur(&self, png_bytes: &[u8], client_id: &str) -> Result<String, i32> {
+        http::upload_imgur(png_bytes, client_id)
+    }
+
+    fn open_external(&self, path: &str) -> Result<(), i32> {
+        let mut wide_path: Vec<u16> = path.encode_utf16().collect();
+        wide_path.push(0);
+        let verb: [u16; 5] = [b'o' as u16, b'p' as u16, b'e' as u16, b'n' as u16, 0];
+
+        // SAFETY: Dynamically loads `shell32.dll` for `ShellExecuteW` and frees module.
+        unsafe {
+            let dll = LoadLibraryA(b"shell32.dll\0".as_ptr());
+            if dll.is_null() {
+                return Err(err::ERR_LIBRARY_LOAD);
+            }
+            let ok = match GetProcAddress(dll, b"ShellExecuteW\0".as_ptr()) {
+                Some(sym) => {
+                    let shell_exec: ShellExecuteWFn = core::mem::transmute(sym);
+                    let ret = shell_exec(
+                        ptr::null_mut(),
+                        verb.as_ptr(),
+                        wide_path.as_ptr(),
+                        ptr::null(),
+                        ptr::null(),
+                        1, // SW_SHOWNORMAL
+                    );
+                    ret > 32
+                }
+                None => false,
+            };
+            FreeLibrary(dll);
+            if ok {
+                Ok(())
+            } else {
+                Err(err::ERR_IO_FAILED)
+            }
+        }
+    }
+
+    fn local_timestamp(&self) -> (u16, u8, u8, u8, u8, u8) {
+        let mut st = SystemTime {
+            year: 2027,
+            month: 1,
+            day_of_week: 0,
+            day: 1,
+            hour: 0,
+            minute: 0,
+            second: 0,
+            milliseconds: 0,
+        };
+        // SAFETY: Standard Win32 `GetLocalTime` query.
+        unsafe {
+            GetLocalTime(&mut st);
+        }
+        (
+            st.year,
+            st.month as u8,
+            st.day as u8,
+            st.hour as u8,
+            st.minute as u8,
+            st.second as u8,
+        )
     }
 }
 
@@ -65,7 +162,10 @@ pub mod io {
     };
     use windows_sys::Win32::System::Threading::Sleep;
 
-    fn write_handle_all(handle: windows_sys::Win32::Foundation::HANDLE, mut data: &[u8]) -> Result<(), i32> {
+    fn write_handle_all(
+        handle: windows_sys::Win32::Foundation::HANDLE,
+        mut data: &[u8],
+    ) -> Result<(), i32> {
         if handle.is_null() || handle == INVALID_HANDLE_VALUE {
             return Err(err::ERR_IO_FAILED);
         }
@@ -141,4 +241,3 @@ pub mod io {
         ((counter as u128 * 1_000_000u128) / (freq as u128)) as u64
     }
 }
-

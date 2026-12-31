@@ -1,22 +1,47 @@
 //! Linux `PlatformBackend` implementation and raw POSIX I/O helpers.
 
+pub mod clipboard;
 pub mod dl;
 pub mod freetype;
+pub mod http;
 pub mod overlay_wayland;
 pub mod overlay_x11;
+pub mod pin;
 pub mod png;
 pub mod portal;
 pub mod wayland;
 pub mod x11;
 
+use alloc::string::String;
 use alloc::vec::Vec;
-use core::ffi::c_char;
+use core::ffi::{c_char, c_int, c_long};
+use core::ptr;
 use shot_core::{err, AppState, OverlayAction, RawImage, Rect};
 
 use crate::PlatformBackend;
 
+#[repr(C)]
+struct Tm {
+    tm_sec: c_int,
+    tm_min: c_int,
+    tm_hour: c_int,
+    tm_mday: c_int,
+    tm_mon: c_int,
+    tm_year: c_int,
+    tm_wday: c_int,
+    tm_yday: c_int,
+    tm_isdst: c_int,
+    tm_gmtoff: c_long,
+    tm_zone: *const c_char,
+}
+
 extern "C" {
     fn getenv(name: *const c_char) -> *const c_char;
+    fn fork() -> c_int;
+    fn _exit(status: c_int) -> !;
+    fn execlp(file: *const c_char, arg0: *const c_char, ...) -> c_int;
+    fn time(tloc: *mut c_long) -> c_long;
+    fn localtime_r(timep: *const c_long, result: *mut Tm) -> *mut Tm;
 }
 
 fn has_env(name_nul: &[u8]) -> bool {
@@ -54,10 +79,17 @@ impl PlatformBackend for LinuxBackend {
         &self,
         _img: &RawImage,
         _crop: Rect,
-        _png_bytes: &[u8],
+        png_bytes: &[u8],
     ) -> Result<(), i32> {
-        // Implemented in Phase 4.
-        Err(err::ERR_UNSUPPORTED)
+        clipboard::copy_bytes_forked(b"image/png\0", png_bytes)
+    }
+
+    fn copy_png_bytes_to_clipboard(&self, png_bytes: &[u8]) -> Result<(), i32> {
+        clipboard::copy_bytes_forked(b"image/png\0", png_bytes)
+    }
+
+    fn copy_text_to_clipboard(&self, text: &str) -> Result<(), i32> {
+        clipboard::copy_bytes_forked(b"UTF8_STRING\0", text.as_bytes())
     }
 
     fn run_overlay(&mut self, bg: &RawImage, state: &mut AppState) -> Result<OverlayAction, i32> {
@@ -72,9 +104,51 @@ impl PlatformBackend for LinuxBackend {
         Err(err::ERR_NO_DISPLAY)
     }
 
-    fn open_pin_window(&self, _img: RawImage, _pos: (i32, i32)) -> Result<(), i32> {
-        // Implemented in Phase 4.
-        Err(err::ERR_UNSUPPORTED)
+    fn open_pin_window(&self, img: RawImage, pos: (i32, i32)) -> Result<(), i32> {
+        pin::open_pin_window(img, pos)
+    }
+
+    fn upload_imgur(&self, png_bytes: &[u8], client_id: &str) -> Result<String, i32> {
+        http::upload_imgur(png_bytes, client_id)
+    }
+
+    fn open_external(&self, path: &str) -> Result<(), i32> {
+        let mut cpath = Vec::with_capacity(path.len() + 1);
+        cpath.extend_from_slice(path.as_bytes());
+        cpath.push(0);
+
+        // SAFETY: Forks and execs `xdg-open <path>` without blocking the parent.
+        unsafe {
+            let pid = fork();
+            if pid < 0 {
+                return Err(err::ERR_IO_FAILED);
+            }
+            if pid == 0 {
+                let cmd = b"xdg-open\0".as_ptr().cast::<c_char>();
+                execlp(cmd, cmd, cpath.as_ptr().cast::<c_char>(), ptr::null::<c_char>());
+                _exit(127);
+            }
+        }
+        Ok(())
+    }
+
+    fn local_timestamp(&self) -> (u16, u8, u8, u8, u8, u8) {
+        // SAFETY: Standard POSIX `time` + `localtime_r`.
+        unsafe {
+            let now = time(ptr::null_mut());
+            let mut tm: Tm = core::mem::zeroed();
+            if localtime_r(&now, &mut tm).is_null() {
+                return (2027, 1, 1, 0, 0, 0);
+            }
+            (
+                (tm.tm_year + 1900) as u16,
+                (tm.tm_mon + 1) as u8,
+                tm.tm_mday as u8,
+                tm.tm_hour as u8,
+                tm.tm_min as u8,
+                tm.tm_sec as u8,
+            )
+        }
     }
 }
 
@@ -172,4 +246,3 @@ pub mod io {
         (ts.tv_sec as u64) * 1_000_000 + (ts.tv_nsec as u64) / 1000
     }
 }
-

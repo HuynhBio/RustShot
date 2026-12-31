@@ -265,8 +265,10 @@ fn map_keysym(sym: c_ulong) -> Option<KeyCode> {
         XK_DOWN => Some(KeyCode::Down),
         0x63 | 0x43 => Some(KeyCode::KeyC),
         0x67 | 0x47 => Some(KeyCode::KeyG),
+        0x6f | 0x4f => Some(KeyCode::KeyO),
         0x70 | 0x50 => Some(KeyCode::KeyP),
         0x73 | 0x53 => Some(KeyCode::KeyS),
+        0x75 | 0x55 => Some(KeyCode::KeyU),
         0x7a | 0x5a => Some(KeyCode::KeyZ),
         _ => None,
     }

@@ -5,6 +5,7 @@
 
 extern crate alloc;
 
+use alloc::string::String;
 use alloc::vec::Vec;
 use shot_core::{AppState, OverlayAction, RawImage, Rect};
 
@@ -14,7 +15,7 @@ pub mod win32;
 #[cfg(target_os = "linux")]
 pub mod linux;
 
-/// Core OS backend contract (see `rustshot.md` Section 5.3).
+/// Core OS backend contract (see `rustshot.md` Section 5.3 + Phase 4 extensions).
 pub trait PlatformBackend {
     /// Captures the entire virtual desktop (`None`) or a specific monitor (`Some(index)`).
     fn capture_screen(&mut self, screen_index: Option<usize>) -> Result<RawImage, i32>;
@@ -22,14 +23,29 @@ pub trait PlatformBackend {
     /// Encodes the cropped region of `img` to PNG bytes using the OS-native codec.
     fn encode_png(&self, img: &RawImage, crop: Rect) -> Result<Vec<u8>, i32>;
 
-    /// Copies the image to the system clipboard (Phase 4).
+    /// Copies the image (`CF_DIB` + `PNG` on Win32 / forked `image/png` holder on Linux).
     fn copy_to_clipboard(&self, img: &RawImage, crop: Rect, png_bytes: &[u8]) -> Result<(), i32>;
 
-    /// Runs the borderless interactive overlay window (Phase 2).
+    /// Copies PNG bytes directly to clipboard after `RawImage` has been dropped (Linux `< 1 MB` fork).
+    fn copy_png_bytes_to_clipboard(&self, png_bytes: &[u8]) -> Result<(), i32>;
+
+    /// Copies UTF-8 text (e.g., Imgur URL) to the system clipboard.
+    fn copy_text_to_clipboard(&self, text: &str) -> Result<(), i32>;
+
+    /// Runs the borderless interactive overlay window.
     fn run_overlay(&mut self, bg: &RawImage, state: &mut AppState) -> Result<OverlayAction, i32>;
 
-    /// Opens an always-on-top pinned image window (Phase 4).
+    /// Opens an always-on-top pinned image window.
     fn open_pin_window(&self, img: RawImage, pos: (i32, i32)) -> Result<(), i32>;
+
+    /// Uploads PNG bytes to Imgur and returns the resulting public URL.
+    fn upload_imgur(&self, png_bytes: &[u8], client_id: &str) -> Result<String, i32>;
+
+    /// Opens a saved image file in the OS default external application.
+    fn open_external(&self, path: &str) -> Result<(), i32>;
+
+    /// Returns local wall-clock `(year, month, day, hour, minute, second)` for auto-naming.
+    fn local_timestamp(&self) -> (u16, u8, u8, u8, u8, u8);
 }
 
 #[cfg(windows)]
