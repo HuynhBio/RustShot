@@ -6,6 +6,7 @@ mod cli;
 
 use cli::{parse_args, CliOptions, Command, USAGE_BYTES};
 use shot_core::fmt_ascii::format_i32;
+use shot_core::raster::bake_annotations_for_export;
 use shot_core::{AppState, OverlayAction, OverlayConfig, RawImage, Rect};
 use shot_platform::io::{sleep_ms, write_file_bytes, write_stderr, write_stdout};
 use shot_platform::{create_backend, init_dpi_awareness, PlatformBackend};
@@ -169,8 +170,22 @@ fn run() -> i32 {
 
             match action {
                 OverlayAction::Cancel => 0,
-                OverlayAction::Save(rect) => export_capture(&backend, &bg, rect, &opts, false),
-                OverlayAction::Copy(rect) => export_capture(&backend, &bg, rect, &opts, true),
+                OverlayAction::Save(rect) => {
+                    if state.store.is_empty() {
+                        export_capture(&backend, &bg, rect, &opts, false)
+                    } else {
+                        let baked = bake_annotations_for_export(&bg, rect, &state.store);
+                        export_capture(&backend, &baked, baked.full_rect(), &opts, false)
+                    }
+                }
+                OverlayAction::Copy(rect) => {
+                    if state.store.is_empty() {
+                        export_capture(&backend, &bg, rect, &opts, true)
+                    } else {
+                        let baked = bake_annotations_for_export(&bg, rect, &state.store);
+                        export_capture(&backend, &baked, baked.full_rect(), &opts, true)
+                    }
+                }
                 OverlayAction::Pin(_rect) => {
                     let _ = write_stderr(b"pin window is implemented in Phase 4\n");
                     1
