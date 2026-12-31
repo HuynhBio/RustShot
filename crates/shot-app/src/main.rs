@@ -1,11 +1,13 @@
-//! RustShot entry point (Phase 1 CLI capture + Phase 2 interactive overlay).
+//! RustShot entry point (Phase 1–4: CLI, Overlay, Annotations, Clipboard, Pin, Imgur, INI).
 //!
 //! Avoids `std::fmt` / `println!` / `eprintln!` completely to keep binary size minimal.
 
 mod cli;
+mod pin;
 
 use cli::{parse_args, CliOptions, Command, USAGE_BYTES};
 use shot_core::fmt_ascii::format_i32;
+use shot_core::ini::{format_timestamp_filename, AppConfig};
 use shot_core::raster::bake_annotations_for_export;
 use shot_core::{AppState, OverlayAction, OverlayConfig, RawImage, Rect};
 use shot_platform::io::{sleep_ms, write_file_bytes, write_stderr, write_stdout};
@@ -19,15 +21,51 @@ fn write_err_code(prefix: &[u8], code: i32) {
     let _ = write_stderr(b"\n");
 }
 
-fn last_region_path() -> String {
+fn exe_dir() -> Option<String> {
+    let exe = std::env::current_exe().ok()?;
+    let parent = exe.parent()?;
+    Some(parent.to_string_lossy().into_owned())
+}
+
+fn join_path(dir: &str, file: &str) -> String {
+    if dir.is_empty() {
+        return String::from(file);
+    }
+    let mut out = String::with_capacity(dir.len() + file.len() + 1);
+    out.push_str(dir);
+    if !out.ends_with('\\') && !out.ends_with('/') {
+        #[cfg(windows)]
+        out.push('\\');
+        #[cfg(not(windows))]
+        out.push('/');
+    }
+    out.push_str(file);
+    out
+}
+
+fn load_app_config() -> AppConfig {
+    if let Some(dir) = exe_dir() {
+        let portable_ini = join_path(&dir, "rustshot.ini");
+        if let Ok(text) = std::fs::read_to_string(&portable_ini) {
+            return AppConfig::parse(&text);
+        }
+    }
+    if let Ok(text) = std::fs::read_to_string("rustshot.ini") {
+        return AppConfig::parse(&text);
+    }
+    AppConfig::default()
+}
+
+fn last_region_path(cfg: &AppConfig) -> String {
+    if cfg.portable {
+        if let Some(dir) = exe_dir() {
+            return join_path(&dir, "rustshot.last");
+        }
+    }
     #[cfg(windows)]
     {
-        if let Ok(mut tmp) = std::env::var("TEMP") {
-            if !tmp.ends_with('\\') && !tmp.ends_with('/') {
-                tmp.push('\\');
-            }
-            tmp.push_str("rustshot.last");
-            return tmp;
+        if let Ok(tmp) = std::env::var("TEMP") {
+            return join_path(&tmp, "rustshot.last");
         }
         String::from("rustshot.last")
     }
@@ -37,8 +75,25 @@ fn last_region_path() -> String {
     }
 }
 
-fn load_last_region() -> Option<Rect> {
-    let data = std::fs::read(last_region_path()).ok()?;
+fn history_file_path(cfg: &AppConfig) -> String {
+    if cfg.portable {
+        if let Some(dir) = exe_dir() {
+            return join_path(&dir, "rustshot_history.txt");
+        }
+    }
+    join_path(&cfg.save_dir, "rustshot_history.txt")
+}
+
+fn append_history_line(cfg: &AppConfig, line: &str) {
+    let path = history_file_path(cfg);
+    let mut content = std::fs::read(&path).unwrap_or_default();
+    content.extend_from_slice(line.as_bytes());
+    content.push(b'\n');
+    let _ = write_file_bytes(&path, &content);
+}
+
+fn load_last_region(cfg: &AppConfig) -> Option<Rect> {
+    let data = std::fs::read(last_region_path(cfg)).ok()?;
     if data.len() != 16 {
         return None;
     }
@@ -50,23 +105,30 @@ fn load_last_region() -> Option<Rect> {
     if r.is_empty() { None } else { Some(r) }
 }
 
-fn save_last_region(r: Rect) {
+fn save_last_region(cfg: &AppConfig, r: Rect) {
     let mut buf = [0u8; 16];
     buf[0..4].copy_from_slice(&r.x.to_le_bytes());
     buf[4..8].copy_from_slice(&r.y.to_le_bytes());
     buf[8..12].copy_from_slice(&r.w.to_le_bytes());
     buf[12..16].copy_from_slice(&r.h.to_le_bytes());
-    let _ = write_file_bytes(&last_region_path(), &buf);
+    let _ = write_file_bytes(&last_region_path(cfg), &buf);
+}
+
+fn auto_save_path(backend: &impl PlatformBackend, cfg: &AppConfig) -> String {
+    let (y, mo, d, h, mi, s) = backend.local_timestamp();
+    let name = format_timestamp_filename(y, mo, d, h, mi, s);
+    join_path(&cfg.save_dir, &name)
 }
 
 fn export_capture(
     backend: &impl PlatformBackend,
-    img: &RawImage,
+    img: RawImage,
     crop: Rect,
     opts: &CliOptions,
+    cfg: &AppConfig,
     force_clipboard: bool,
 ) -> i32 {
-    let png = match backend.encode_png(img, crop) {
+    let png = match backend.encode_png(&img, crop) {
         Ok(p) => p,
         Err(code) => {
             write_err_code(b"error: png encode failed: ", code);
@@ -89,14 +151,29 @@ fn export_capture(
     }
 
     if opts.clipboard || force_clipboard {
-        if let Err(code) = backend.copy_to_clipboard(img, crop, &png) {
-            write_err_code(b"error: clipboard failed: ", code);
-            return 1;
+        #[cfg(target_os = "linux")]
+        {
+            // Release full-screen `RawImage` BEFORE `fork()` so clipboard holder stays < 1 MB RAM.
+            drop(img);
+            if let Err(code) = backend.copy_png_bytes_to_clipboard(&png) {
+                write_err_code(b"error: clipboard failed: ", code);
+                return 1;
+            }
+            return 0;
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            if let Err(code) = backend.copy_to_clipboard(&img, crop, &png) {
+                write_err_code(b"error: clipboard failed: ", code);
+                return 1;
+            }
+            return 0;
         }
     }
 
-    if !opts.raw_stdout && opts.path.is_none() && !opts.clipboard && !force_clipboard {
-        if let Err(code) = write_file_bytes("rustshot.png", &png) {
+    if !opts.raw_stdout && opts.path.is_none() {
+        let out_path = auto_save_path(backend, cfg);
+        if let Err(code) = write_file_bytes(&out_path, &png) {
             write_err_code(b"error: file write failed: ", code);
             return 1;
         }
@@ -107,6 +184,7 @@ fn export_capture(
 
 fn run() -> i32 {
     init_dpi_awareness();
+    let cfg = load_app_config();
 
     let args: Vec<String> = std::env::args().skip(1).collect();
     let opts = match parse_args(&args) {
@@ -145,16 +223,18 @@ fn run() -> i32 {
                 }
             };
 
-            let cfg = OverlayConfig {
-                accept_on_select: opts.accept_on_select,
+            let ovl_cfg = OverlayConfig {
+                accept_on_select: opts.accept_on_select || cfg.accept_on_select,
                 accept_as_copy: opts.clipboard,
                 last_region: if opts.last_region {
-                    load_last_region()
+                    load_last_region(&cfg)
                 } else {
                     None
                 },
             };
-            let mut state = AppState::with_config(cfg, bg.width, bg.height);
+            let mut state = AppState::with_config(ovl_cfg, bg.width, bg.height);
+            state.active_color = cfg.default_color;
+            state.thickness = cfg.default_thickness;
 
             let action = match backend.run_overlay(&bg, &mut state) {
                 Ok(a) => a,
@@ -165,30 +245,100 @@ fn run() -> i32 {
             };
 
             if let Some(last) = state.config.last_region {
-                save_last_region(last);
+                save_last_region(&cfg, last);
             }
 
             match action {
                 OverlayAction::Cancel => 0,
                 OverlayAction::Save(rect) => {
                     if state.store.is_empty() {
-                        export_capture(&backend, &bg, rect, &opts, false)
+                        export_capture(&backend, bg, rect, &opts, &cfg, false)
                     } else {
                         let baked = bake_annotations_for_export(&bg, rect, &state.store);
-                        export_capture(&backend, &baked, baked.full_rect(), &opts, false)
+                        drop(bg);
+                        let full = baked.full_rect();
+                        export_capture(&backend, baked, full, &opts, &cfg, false)
                     }
                 }
                 OverlayAction::Copy(rect) => {
                     if state.store.is_empty() {
-                        export_capture(&backend, &bg, rect, &opts, true)
+                        export_capture(&backend, bg, rect, &opts, &cfg, true)
                     } else {
                         let baked = bake_annotations_for_export(&bg, rect, &state.store);
-                        export_capture(&backend, &baked, baked.full_rect(), &opts, true)
+                        drop(bg);
+                        let full = baked.full_rect();
+                        export_capture(&backend, baked, full, &opts, &cfg, true)
                     }
                 }
-                OverlayAction::Pin(_rect) => {
-                    let _ = write_stderr(b"pin window is implemented in Phase 4\n");
-                    1
+                OverlayAction::Pin(rect) => {
+                    if let Err(code) = pin::open_pinned_region(&backend, bg, rect, &state.store) {
+                        write_err_code(b"error: pin window failed: ", code);
+                        return 1;
+                    }
+                    0
+                }
+                OverlayAction::Upload(rect) => {
+                    let png = if state.store.is_empty() {
+                        backend.encode_png(&bg, rect)
+                    } else {
+                        let baked = bake_annotations_for_export(&bg, rect, &state.store);
+                        backend.encode_png(&baked, baked.full_rect())
+                    };
+                    drop(bg);
+                    let png = match png {
+                        Ok(p) => p,
+                        Err(code) => {
+                            write_err_code(b"error: png encode failed: ", code);
+                            return 1;
+                        }
+                    };
+                    let client_id = if cfg.imgur_client_id.is_empty() {
+                        "546c25a59c58ad7"
+                    } else {
+                        &cfg.imgur_client_id
+                    };
+                    match backend.upload_imgur(&png, client_id) {
+                        Ok(url) => {
+                            let _ = backend.copy_text_to_clipboard(&url);
+                            append_history_line(&cfg, &url);
+                            let _ = write_stdout(url.as_bytes());
+                            let _ = write_stdout(b"\n");
+                            0
+                        }
+                        Err(code) => {
+                            write_err_code(b"error: imgur upload failed: ", code);
+                            1
+                        }
+                    }
+                }
+                OverlayAction::OpenExternal(rect) => {
+                    let png = if state.store.is_empty() {
+                        backend.encode_png(&bg, rect)
+                    } else {
+                        let baked = bake_annotations_for_export(&bg, rect, &state.store);
+                        backend.encode_png(&baked, baked.full_rect())
+                    };
+                    drop(bg);
+                    let png = match png {
+                        Ok(p) => p,
+                        Err(code) => {
+                            write_err_code(b"error: png encode failed: ", code);
+                            return 1;
+                        }
+                    };
+                    let path = opts
+                        .path
+                        .clone()
+                        .unwrap_or_else(|| auto_save_path(&backend, &cfg));
+                    if let Err(code) = write_file_bytes(&path, &png) {
+                        write_err_code(b"error: file write failed: ", code);
+                        return 1;
+                    }
+                    if let Err(code) = backend.open_external(&path) {
+                        write_err_code(b"error: open external failed: ", code);
+                        return 1;
+                    }
+                    0
                 }
             }
         }
@@ -205,8 +355,8 @@ fn run() -> i32 {
                     return 1;
                 }
             };
-
-            export_capture(&backend, &img, img.full_rect(), &opts, false)
+            let full = img.full_rect();
+            export_capture(&backend, img, full, &opts, &cfg, false)
         }
     }
 }
