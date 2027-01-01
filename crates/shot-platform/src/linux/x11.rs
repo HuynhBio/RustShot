@@ -180,6 +180,42 @@ pub fn capture_screen(screen_index: Option<usize>) -> Result<RawImage, i32> {
     }
 }
 
+/// Captures an arbitrary virtual desktop sub-rectangle via X11 `XShmGetImage` / `XGetImage`.
+pub(crate) fn capture_region(target: Rect) -> Result<RawImage, i32> {
+    if target.is_empty() {
+        return Err(err::ERR_INVALID_ARG);
+    }
+    let x11 = DynLib::open_any(&[b"libX11.so.6\0", b"libX11.so\0"])?;
+    // SAFETY: Standard libX11 capture sequence with display cleanup.
+    unsafe {
+        let x_open: XOpenDisplayFn = x11.symbol(b"XOpenDisplay\0")?;
+        let x_close: XCloseDisplayFn = x11.symbol(b"XCloseDisplay\0")?;
+        let x_root: XDefaultRootWindowFn = x11.symbol(b"XDefaultRootWindow\0")?;
+        let x_attrs: XGetWindowAttributesFn = x11.symbol(b"XGetWindowAttributes\0")?;
+        let x_get_image: XGetImageFn = x11.symbol(b"XGetImage\0")?;
+
+        let dpy = x_open(ptr::null());
+        if dpy.is_null() {
+            return Err(err::ERR_NO_DISPLAY);
+        }
+        let root = x_root(dpy);
+        let mut attrs: XWindowAttributes = core::mem::zeroed();
+        if x_attrs(dpy, root, &mut attrs) == 0 || attrs.width <= 0 || attrs.height <= 0 {
+            x_close(dpy);
+            return Err(err::ERR_CAPTURE_FAILED);
+        }
+        let full = Rect::new(0, 0, attrs.width as u32, attrs.height as u32);
+        let Some(clamped) = target.intersect(full) else {
+            x_close(dpy);
+            return Err(err::ERR_INVALID_ARG);
+        };
+        let res = capture_xshm(dpy, root, &attrs, clamped)
+            .or_else(|_| capture_xgetimage(dpy, root, x_get_image, clamped));
+        x_close(dpy);
+        res
+    }
+}
+
 unsafe fn query_randr_monitor(
     dpy: *mut c_void,
     root: c_ulong,

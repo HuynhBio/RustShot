@@ -6,6 +6,7 @@ mod com;
 pub mod dialog;
 pub mod http;
 pub mod pin;
+pub mod record;
 pub mod settings;
 pub mod text;
 pub mod wic;
@@ -170,6 +171,15 @@ impl PlatformBackend for Win32Backend {
 
     fn run_mode_picker(&self, cfg: &mut AppConfig) -> Result<Option<DefaultCaptureMode>, i32> {
         settings::run_mode_picker(cfg)
+    }
+
+    fn run_recording_session(
+        &mut self,
+        region_virtual: Rect,
+        output_path: &str,
+        fps: u32,
+    ) -> Result<bool, i32> {
+        record::run_recording_session(region_virtual, output_path, fps)
     }
 }
 

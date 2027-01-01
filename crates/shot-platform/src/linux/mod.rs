@@ -9,6 +9,7 @@ pub mod overlay_x11;
 pub mod pin;
 pub mod png;
 pub mod portal;
+pub mod record;
 pub mod settings;
 pub mod wayland;
 pub mod x11;
@@ -271,6 +272,15 @@ impl PlatformBackend for LinuxBackend {
 
     fn run_mode_picker(&self, cfg: &mut AppConfig) -> Result<Option<DefaultCaptureMode>, i32> {
         settings::run_mode_picker(cfg)
+    }
+
+    fn run_recording_session(
+        &mut self,
+        region_virtual: Rect,
+        output_path: &str,
+        fps: u32,
+    ) -> Result<bool, i32> {
+        record::run_recording_session(region_virtual, output_path, fps)
     }
 }
 

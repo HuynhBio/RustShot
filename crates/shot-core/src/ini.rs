@@ -363,11 +363,12 @@ fn parse_hidden_buttons(val: &str) -> u32 {
             "color" | "color_swatch" => Some(9),
             "undo" => Some(10),
             "redo" => Some(11),
-            "pin" => Some(12),
-            "copy" => Some(13),
-            "save_as" => Some(14),
-            "save" => Some(15),
-            "cancel" | "close" => Some(16),
+            "record" => Some(12),
+            "pin" => Some(13),
+            "copy" => Some(14),
+            "save_as" => Some(15),
+            "save" => Some(16),
+            "cancel" | "close" => Some(17),
             _ => None,
         };
         if let Some(b) = bit {
@@ -375,6 +376,31 @@ fn parse_hidden_buttons(val: &str) -> u32 {
         }
     }
     mask
+}
+
+/// Formats an auto-generated filename `rustshot_YYYYMMDD_HHMMSS.<ext>` without `core::fmt`.
+#[must_use]
+pub fn format_timestamp_filename_ext(
+    year: u16,
+    month: u8,
+    day: u8,
+    hour: u8,
+    min: u8,
+    sec: u8,
+    ext: &str,
+) -> String {
+    let mut s = String::with_capacity(28 + ext.len());
+    s.push_str("rustshot_");
+    push_digits(&mut s, year as u32, 4);
+    push_digits(&mut s, month as u32, 2);
+    push_digits(&mut s, day as u32, 2);
+    s.push('_');
+    push_digits(&mut s, hour as u32, 2);
+    push_digits(&mut s, min as u32, 2);
+    push_digits(&mut s, sec as u32, 2);
+    s.push('.');
+    s.push_str(ext);
+    s
 }
 
 /// Formats an auto-generated filename `rustshot_YYYYMMDD_HHMMSS.png` without `core::fmt`.
@@ -387,17 +413,7 @@ pub fn format_timestamp_filename(
     min: u8,
     sec: u8,
 ) -> String {
-    let mut s = String::with_capacity(28);
-    s.push_str("rustshot_");
-    push_digits(&mut s, year as u32, 4);
-    push_digits(&mut s, month as u32, 2);
-    push_digits(&mut s, day as u32, 2);
-    s.push('_');
-    push_digits(&mut s, hour as u32, 2);
-    push_digits(&mut s, min as u32, 2);
-    push_digits(&mut s, sec as u32, 2);
-    s.push_str(".png");
-    s
+    format_timestamp_filename_ext(year, month, day, hour, min, sec, "png")
 }
 
 fn push_digits(out: &mut String, val: u32, width: usize) {
@@ -472,7 +488,7 @@ hide_buttons = pin, blur, cancel
         assert!(cfg.accept_on_select);
         assert_eq!(cfg.save_dir, "C:\\Captures");
         assert_eq!(cfg.imgur_client_id, "abc123");
-        assert_eq!(cfg.hidden_buttons_mask, (1 << 12) | (1 << 7) | (1 << 16));
+        assert_eq!(cfg.hidden_buttons_mask, (1 << 13) | (1 << 7) | (1 << 17));
 
         // Roundtrip serialization preserves mode, language, and hotkeys.
         let mut custom = AppConfig::default();

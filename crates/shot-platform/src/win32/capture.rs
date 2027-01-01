@@ -614,8 +614,8 @@ unsafe fn capture_dxgi_output(
     result
 }
 
-/// GDI `BitBlt` fallback capturing `target` in virtual desktop coordinates.
-fn capture_bitblt(target: Rect) -> Result<RawImage, i32> {
+/// GDI `BitBlt` capture for any virtual desktop rectangle `target` (fast path & recording).
+pub(crate) fn capture_bitblt(target: Rect) -> Result<RawImage, i32> {
     let total_pixels = (target.w as usize)
         .checked_mul(target.h as usize)
         .ok_or(err::ERR_ALLOC_FAILED)?;

@@ -30,16 +30,17 @@ pub enum ToolbarButton {
     // Group 2: History (28x28 px)
     Undo = 10,
     Redo = 11,
-    // Group 3: Export & Close (28x28 px + 68x28 px Save CTA)
-    Pin = 12,
-    Copy = 13,
-    SaveAs = 14,
-    Save = 15,
-    Cancel = 16,
+    // Group 3: Export, Record & Close (28x28 px + 68x28 px Save CTA)
+    Record = 12,
+    Pin = 13,
+    Copy = 14,
+    SaveAs = 15,
+    Save = 16,
+    Cancel = 17,
 }
 
 impl ToolbarButton {
-    pub const ALL: [Self; 17] = [
+    pub const ALL: [Self; 18] = [
         Self::Pencil,
         Self::Line,
         Self::Arrow,
@@ -52,6 +53,7 @@ impl ToolbarButton {
         Self::ColorSwatch,
         Self::Undo,
         Self::Redo,
+        Self::Record,
         Self::Pin,
         Self::Copy,
         Self::SaveAs,
@@ -82,6 +84,7 @@ impl ToolbarButton {
             Self::SaveAs => Some(OverlayAction::SaveAs(selection)),
             Self::Copy => Some(OverlayAction::Copy(selection)),
             Self::Pin => Some(OverlayAction::Pin(selection)),
+            Self::Record => Some(OverlayAction::Record(selection)),
             Self::Cancel => Some(OverlayAction::Cancel),
             _ => None,
         }
@@ -103,6 +106,7 @@ impl ToolbarButton {
             (Language::En, Self::ColorSwatch) => "Color Picker (Click / Right-click)",
             (Language::En, Self::Undo) => "Undo (Ctrl+Z)",
             (Language::En, Self::Redo) => "Redo (Ctrl+Shift+Z)",
+            (Language::En, Self::Record) => "Record Region (GIF)",
             (Language::En, Self::Pin) => "Pin Window (Ctrl+P)",
             (Language::En, Self::Copy) => "Copy (Ctrl+C)",
             (Language::En, Self::SaveAs) => "Save As (Ctrl+Shift+S)",
@@ -121,6 +125,7 @@ impl ToolbarButton {
             (Language::Vi, Self::ColorSwatch) => "Chọn màu (Bấm / Chuột phải)",
             (Language::Vi, Self::Undo) => "Hoàn tác (Ctrl+Z)",
             (Language::Vi, Self::Redo) => "Làm lại (Ctrl+Shift+Z)",
+            (Language::Vi, Self::Record) => "Quay màn hình (GIF)",
             (Language::Vi, Self::Pin) => "Ghim ảnh (Ctrl+P)",
             (Language::Vi, Self::Copy) => "Sao chép (Ctrl+C)",
             (Language::Vi, Self::SaveAs) => "Lưu thành (Ctrl+Shift+S)",
@@ -1370,6 +1375,11 @@ fn draw_icon_clipped(
         ToolbarButton::Redo => {
             c.arc(6.4, 9.7, 3.2, 90.0, 270.0, color);
             c.segs(&REDO, color);
+        }
+        ToolbarButton::Record => {
+            // 1.5px Linear outer ring + crisp red recording dot (#EF4444).
+            c.circle(8.0, 8.0, 5.8, color);
+            c.disc(8.0, 8.0, 3.1, 0xFFEF_4444);
         }
         ToolbarButton::Pin => c.segs(&PIN, color),
         ToolbarButton::Copy => {

@@ -69,6 +69,16 @@ pub trait PlatformBackend {
     fn run_mode_picker(&self, _cfg: &mut AppConfig) -> Result<Option<DefaultCaptureMode>, i32> {
         Err(shot_core::err::ERR_UNSUPPORTED)
     }
+
+    /// Runs click-through border + Mini Control Bar recording session and saves GIF to `output_path`.
+    fn run_recording_session(
+        &mut self,
+        _region_virtual: Rect,
+        _output_path: &str,
+        _fps: u32,
+    ) -> Result<bool, i32> {
+        Err(shot_core::err::ERR_UNSUPPORTED)
+    }
 }
 
 #[cfg(windows)]

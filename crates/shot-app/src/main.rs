@@ -7,7 +7,7 @@ mod pin;
 
 use cli::{parse_args, usage_bytes, CliOptions, Command, VERSION_BYTES};
 use shot_core::fmt_ascii::format_i32;
-use shot_core::ini::{format_timestamp_filename, AppConfig};
+use shot_core::ini::{format_timestamp_filename, format_timestamp_filename_ext, AppConfig};
 use shot_core::raster::bake_annotations_for_export;
 use shot_core::{AppState, DefaultCaptureMode, OverlayAction, OverlayConfig, RawImage, Rect};
 use shot_platform::io::{sleep_ms, write_file_bytes, write_stderr, write_stdout};
@@ -373,6 +373,28 @@ fn run() -> i32 {
                         return 1;
                     }
                     0
+                }
+                OverlayAction::Record(rect) => {
+                    let virt = Rect::new(
+                        bg.origin_x + rect.x,
+                        bg.origin_y + rect.y,
+                        rect.w,
+                        rect.h,
+                    );
+                    // Free frozen full-screen screenshot BEFORE recording starts.
+                    drop(bg);
+                    let out_path = opts.path.clone().unwrap_or_else(|| {
+                        let (y, mo, d, h, mi, s) = backend.local_timestamp();
+                        let name = format_timestamp_filename_ext(y, mo, d, h, mi, s, "gif");
+                        join_path(&cfg.save_dir, &name)
+                    });
+                    match backend.run_recording_session(virt, &out_path, 15) {
+                        Ok(_) => 0,
+                        Err(code) => {
+                            write_err_code(b"error: recording failed: ", code);
+                            1
+                        }
+                    }
                 }
                 OverlayAction::Upload(rect) => {
                     let png = if state.store.is_empty() {

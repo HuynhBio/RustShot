@@ -23,6 +23,7 @@ pub enum OverlayAction {
     SaveAs(Rect),
     Copy(Rect),
     Pin(Rect),
+    Record(Rect),
     Upload(Rect),
     OpenExternal(Rect),
 }
