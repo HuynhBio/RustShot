@@ -502,7 +502,7 @@ fn capture_cinnamon_select_window() -> Result<RawImage, i32> {
     }
 }
 
-/// Live RAII Muffin/Mutter `ScreenCast` D-Bus session streaming a cropped region over PipeWire.
+/// Live RAII Muffin/Mutter `ScreenCast` D-Bus session streaming over PipeWire.
 /// Calls `Session.Stop()` automatically on `Drop` — zero white flash, zero OS dialog.
 pub struct ScreenCastSession {
     dbus: DynLib,
@@ -511,6 +511,36 @@ pub struct ScreenCastSession {
     session_iface: &'static [u8],
     session_path: Vec<u8>,
     pub node_id: u32,
+    /// `true` when `RecordArea` already cropped to `region`; `false` when `RecordMonitor`
+    /// streams the full monitor and the caller should crop to `region`.
+    pub area_cropped: bool,
+}
+
+/// Finds the first connected DRM connector name (e.g. `"Virtual-1"`, `"DP-1"`, `"eDP-1"`)
+/// from `/sys/class/drm/card*-*/status` for `RecordMonitor(connector, ...)`.
+fn find_connected_drm_connector() -> Option<Vec<u8>> {
+    let entries = std::fs::read_dir("/sys/class/drm").ok()?;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        let Some(dash) = name_str.find('-') else {
+            continue;
+        };
+        if !name_str[..dash].starts_with("card") {
+            continue;
+        }
+        let status_path = entry.path().join("status");
+        if let Ok(status) = std::fs::read_to_string(status_path) {
+            if status.trim() == "connected" {
+                let mut conn_name = name_str[dash + 1..].as_bytes().to_vec();
+                conn_name.push(0);
+                return Some(conn_name);
+            }
+        }
+    }
+    None
 }
 
 impl ScreenCastSession {
@@ -639,85 +669,186 @@ impl ScreenCastSession {
                 err_free(&mut derr);
                 conn_flush(conn);
 
-                // 3. RecordArea(x, y, w, h, {"cursor-mode": u32(1)}) -> stream_path
-                let rmsg = msg_new_call(
-                    dest.as_ptr().cast::<c_char>(),
-                    session_path.as_ptr().cast::<c_char>(),
-                    sess_iface.as_ptr().cast::<c_char>(),
-                    b"RecordArea\0".as_ptr().cast::<c_char>(),
-                );
-                if rmsg.is_null() {
-                    bus_remove_match(conn, match_rule.as_ptr().cast::<c_char>(), ptr::null_mut());
-                    continue;
-                }
-                let mut r_it = DBusIterBuf([0; 16]);
-                iter_init_append(rmsg, &mut r_it);
-                let x_v: i32 = region.x;
-                let y_v: i32 = region.y;
-                let w_v: i32 = region.w as i32;
-                let h_v: i32 = region.h as i32;
-                let _ = iter_append_basic(&mut r_it, DBUS_TYPE_INT32, (&x_v as *const i32).cast::<c_void>());
-                let _ = iter_append_basic(&mut r_it, DBUS_TYPE_INT32, (&y_v as *const i32).cast::<c_void>());
-                let _ = iter_append_basic(&mut r_it, DBUS_TYPE_INT32, (&w_v as *const i32).cast::<c_void>());
-                let _ = iter_append_basic(&mut r_it, DBUS_TYPE_INT32, (&h_v as *const i32).cast::<c_void>());
-                let mut props_it = DBusIterBuf([0; 16]);
-                if iter_open_container(
-                    &mut r_it,
-                    DBUS_TYPE_ARRAY,
-                    b"{sv}\0".as_ptr().cast::<c_char>(),
-                    &mut props_it,
-                ) != 0
-                {
-                    let mut ent_it = DBusIterBuf([0; 16]);
-                    if iter_open_container(&mut props_it, DBUS_TYPE_DICT_ENTRY, ptr::null(), &mut ent_it) != 0 {
-                        let kptr: *const c_char = b"cursor-mode\0".as_ptr().cast::<c_char>();
-                        let _ = iter_append_basic(
-                            &mut ent_it,
-                            DBUS_TYPE_STRING,
-                            (&kptr as *const *const c_char).cast::<c_void>(),
-                        );
-                        let mut v_it = DBusIterBuf([0; 16]);
-                        if iter_open_container(
-                            &mut ent_it,
-                            DBUS_TYPE_VARIANT,
-                            b"u\0".as_ptr().cast::<c_char>(),
-                            &mut v_it,
-                        ) != 0
-                        {
-                            let embedded_cursor: u32 = 1;
-                            let _ = iter_append_basic(
-                                &mut v_it,
-                                DBUS_TYPE_UINT32,
-                                (&embedded_cursor as *const u32).cast::<c_void>(),
-                            );
-                            let _ = iter_close_container(&mut ent_it, &mut v_it);
-                        }
-                        let _ = iter_close_container(&mut props_it, &mut ent_it);
-                    }
-                    let _ = iter_close_container(&mut r_it, &mut props_it);
-                }
+                // 3. Try `RecordArea` (GNOME Mutter v4+) first; fall back to `RecordMonitor`
+                //    (Cinnamon Muffin ScreenCast v3) with `""` then detected DRM connector name.
+                let mut stream_path = Vec::new();
+                let mut area_cropped = false;
 
-                err_init(&mut derr);
-                let rreply = conn_send_block(conn, rmsg, 2000, &mut derr);
-                msg_unref(rmsg);
-                if rreply.is_null() || err_is_set(&derr) != 0 {
+                // 3a. RecordArea(x, y, w, h, {"cursor-mode": u32(1)})
+                if let Some(rmsg) = {
+                    let m = msg_new_call(
+                        dest.as_ptr().cast::<c_char>(),
+                        session_path.as_ptr().cast::<c_char>(),
+                        sess_iface.as_ptr().cast::<c_char>(),
+                        b"RecordArea\0".as_ptr().cast::<c_char>(),
+                    );
+                    if m.is_null() { None } else { Some(m) }
+                } {
+                    let mut r_it = DBusIterBuf([0; 16]);
+                    iter_init_append(rmsg, &mut r_it);
+                    let x_v: i32 = region.x;
+                    let y_v: i32 = region.y;
+                    let w_v: i32 = region.w as i32;
+                    let h_v: i32 = region.h as i32;
+                    let _ = iter_append_basic(&mut r_it, DBUS_TYPE_INT32, (&x_v as *const i32).cast::<c_void>());
+                    let _ = iter_append_basic(&mut r_it, DBUS_TYPE_INT32, (&y_v as *const i32).cast::<c_void>());
+                    let _ = iter_append_basic(&mut r_it, DBUS_TYPE_INT32, (&w_v as *const i32).cast::<c_void>());
+                    let _ = iter_append_basic(&mut r_it, DBUS_TYPE_INT32, (&h_v as *const i32).cast::<c_void>());
+                    let mut props_it = DBusIterBuf([0; 16]);
+                    if iter_open_container(
+                        &mut r_it,
+                        DBUS_TYPE_ARRAY,
+                        b"{sv}\0".as_ptr().cast::<c_char>(),
+                        &mut props_it,
+                    ) != 0
+                    {
+                        let mut ent_it = DBusIterBuf([0; 16]);
+                        if iter_open_container(&mut props_it, DBUS_TYPE_DICT_ENTRY, ptr::null(), &mut ent_it) != 0 {
+                            let kptr: *const c_char = b"cursor-mode\0".as_ptr().cast::<c_char>();
+                            let _ = iter_append_basic(
+                                &mut ent_it,
+                                DBUS_TYPE_STRING,
+                                (&kptr as *const *const c_char).cast::<c_void>(),
+                            );
+                            let mut v_it = DBusIterBuf([0; 16]);
+                            if iter_open_container(
+                                &mut ent_it,
+                                DBUS_TYPE_VARIANT,
+                                b"u\0".as_ptr().cast::<c_char>(),
+                                &mut v_it,
+                            ) != 0
+                            {
+                                let embedded_cursor: u32 = 1;
+                                let _ = iter_append_basic(
+                                    &mut v_it,
+                                    DBUS_TYPE_UINT32,
+                                    (&embedded_cursor as *const u32).cast::<c_void>(),
+                                );
+                                let _ = iter_close_container(&mut ent_it, &mut v_it);
+                            }
+                            let _ = iter_close_container(&mut props_it, &mut ent_it);
+                        }
+                        let _ = iter_close_container(&mut r_it, &mut props_it);
+                    }
+                    err_init(&mut derr);
+                    let rreply = conn_send_block(conn, rmsg, 2000, &mut derr);
+                    msg_unref(rmsg);
+                    if !rreply.is_null() && err_is_set(&derr) == 0 {
+                        let mut srit = DBusIterBuf([0; 16]);
+                        if iter_init(rreply, &mut srit) != 0
+                            && iter_get_type(&mut srit) == DBUS_TYPE_OBJECT_PATH
+                        {
+                            let mut p: *const c_char = ptr::null();
+                            iter_get_basic(&mut srit, (&mut p as *mut *const c_char).cast::<c_void>());
+                            stream_path.extend_from_slice(cstr_bytes(p));
+                            area_cropped = true;
+                        }
+                    }
                     err_free(&mut derr);
                     if !rreply.is_null() {
                         msg_unref(rreply);
                     }
+                }
+
+                // 3b. RecordMonitor(connector, {"cursor-mode": u32(1)}) fallback for Muffin v3.
+                if stream_path.is_empty() {
+                    let drm_conn = find_connected_drm_connector();
+                    let mut candidates: Vec<&[u8]> = Vec::new();
+                    if let Some(ref c) = drm_conn {
+                        candidates.push(c.as_slice());
+                    }
+                    candidates.push(b"\0");
+
+                    for &connector in &candidates {
+                        let mmsg = msg_new_call(
+                            dest.as_ptr().cast::<c_char>(),
+                            session_path.as_ptr().cast::<c_char>(),
+                            sess_iface.as_ptr().cast::<c_char>(),
+                            b"RecordMonitor\0".as_ptr().cast::<c_char>(),
+                        );
+                        if mmsg.is_null() {
+                            continue;
+                        }
+                        let mut m_it = DBusIterBuf([0; 16]);
+                        iter_init_append(mmsg, &mut m_it);
+                        let cptr: *const c_char = connector.as_ptr().cast::<c_char>();
+                        let _ = iter_append_basic(
+                            &mut m_it,
+                            DBUS_TYPE_STRING,
+                            (&cptr as *const *const c_char).cast::<c_void>(),
+                        );
+                        let mut props_it = DBusIterBuf([0; 16]);
+                        if iter_open_container(
+                            &mut m_it,
+                            DBUS_TYPE_ARRAY,
+                            b"{sv}\0".as_ptr().cast::<c_char>(),
+                            &mut props_it,
+                        ) != 0
+                        {
+                            let mut ent_it = DBusIterBuf([0; 16]);
+                            if iter_open_container(
+                                &mut props_it,
+                                DBUS_TYPE_DICT_ENTRY,
+                                ptr::null(),
+                                &mut ent_it,
+                            ) != 0
+                            {
+                                let kptr: *const c_char = b"cursor-mode\0".as_ptr().cast::<c_char>();
+                                let _ = iter_append_basic(
+                                    &mut ent_it,
+                                    DBUS_TYPE_STRING,
+                                    (&kptr as *const *const c_char).cast::<c_void>(),
+                                );
+                                let mut v_it = DBusIterBuf([0; 16]);
+                                if iter_open_container(
+                                    &mut ent_it,
+                                    DBUS_TYPE_VARIANT,
+                                    b"u\0".as_ptr().cast::<c_char>(),
+                                    &mut v_it,
+                                ) != 0
+                                {
+                                    let embedded_cursor: u32 = 1;
+                                    let _ = iter_append_basic(
+                                        &mut v_it,
+                                        DBUS_TYPE_UINT32,
+                                        (&embedded_cursor as *const u32).cast::<c_void>(),
+                                    );
+                                    let _ = iter_close_container(&mut ent_it, &mut v_it);
+                                }
+                                let _ = iter_close_container(&mut props_it, &mut ent_it);
+                            }
+                            let _ = iter_close_container(&mut m_it, &mut props_it);
+                        }
+                        err_init(&mut derr);
+                        let mreply = conn_send_block(conn, mmsg, 2000, &mut derr);
+                        msg_unref(mmsg);
+                        if !mreply.is_null() && err_is_set(&derr) == 0 {
+                            let mut srit = DBusIterBuf([0; 16]);
+                            if iter_init(mreply, &mut srit) != 0
+                                && iter_get_type(&mut srit) == DBUS_TYPE_OBJECT_PATH
+                            {
+                                let mut p: *const c_char = ptr::null();
+                                iter_get_basic(
+                                    &mut srit,
+                                    (&mut p as *mut *const c_char).cast::<c_void>(),
+                                );
+                                stream_path.extend_from_slice(cstr_bytes(p));
+                            }
+                        }
+                        err_free(&mut derr);
+                        if !mreply.is_null() {
+                            msg_unref(mreply);
+                        }
+                        if !stream_path.is_empty() {
+                            break;
+                        }
+                    }
+                }
+
+                if stream_path.is_empty() {
                     bus_remove_match(conn, match_rule.as_ptr().cast::<c_char>(), ptr::null_mut());
                     continue;
                 }
-                let mut stream_path = Vec::new();
-                let mut srit = DBusIterBuf([0; 16]);
-                if iter_init(rreply, &mut srit) != 0
-                    && iter_get_type(&mut srit) == DBUS_TYPE_OBJECT_PATH
-                {
-                    let mut p: *const c_char = ptr::null();
-                    iter_get_basic(&mut srit, (&mut p as *mut *const c_char).cast::<c_void>());
-                    stream_path.extend_from_slice(cstr_bytes(p));
-                }
-                msg_unref(rreply);
 
                 // 4. Session.Start()
                 let smsg = msg_new_call(
@@ -787,6 +918,7 @@ impl ScreenCastSession {
                         session_iface: sess_iface,
                         session_path,
                         node_id,
+                        area_cropped,
                     });
                 }
             }

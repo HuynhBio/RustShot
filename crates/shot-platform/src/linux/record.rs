@@ -201,10 +201,11 @@ struct PipeWireFrameReader {
 }
 
 impl PipeWireFrameReader {
-    fn try_open(region: Rect, _fps: u32) -> Option<Self> {
+    fn try_open(region: Rect, desktop: Rect) -> Option<Self> {
         let session = ScreenCastSession::open_area(region).ok()?;
+        let area_cropped = session.area_cropped;
         let mut fds = [0 as c_int; 2];
-        // SAFETY: Spawns `gst-launch-1.0 -q pipewiresrc path=<node_id> ! ... ! fdsink fd=1`
+        // SAFETY: Spawns `gst-launch-1.0 -q pipewiresrc path=<node_id> ... ! fdsink fd=1`
         // reading raw BGRA frames non-blockingly over stdout pipe.
         unsafe {
             if pipe(fds.as_mut_ptr()) != 0 {
@@ -239,23 +240,50 @@ impl PipeWireFrameReader {
                 }
                 caps_arg.push('\0');
 
-                let argv: [*const c_char; 15] = [
-                    b"gst-launch-1.0\0".as_ptr().cast::<c_char>(),
-                    b"-q\0".as_ptr().cast::<c_char>(),
-                    b"pipewiresrc\0".as_ptr().cast::<c_char>(),
-                    path_arg.as_ptr().cast::<c_char>(),
-                    b"do-timestamp=true\0".as_ptr().cast::<c_char>(),
-                    b"!\0".as_ptr().cast::<c_char>(),
-                    b"videoconvert\0".as_ptr().cast::<c_char>(),
-                    b"!\0".as_ptr().cast::<c_char>(),
-                    b"videoscale\0".as_ptr().cast::<c_char>(),
-                    b"!\0".as_ptr().cast::<c_char>(),
-                    caps_arg.as_ptr().cast::<c_char>(),
-                    b"!\0".as_ptr().cast::<c_char>(),
-                    b"fdsink\0".as_ptr().cast::<c_char>(),
-                    b"fd=1\0".as_ptr().cast::<c_char>(),
-                    ptr::null(),
-                ];
+                let left = region.x.max(0) as u64;
+                let top = region.y.max(0) as u64;
+                let right = (desktop.w as i32 - region.x - region.w as i32).max(0) as u64;
+                let bottom = (desktop.h as i32 - region.y - region.h as i32).max(0) as u64;
+
+                let mut l_arg = String::from("left=");
+                if let Ok(s) = core::str::from_utf8(format_u64(left, &mut nb)) { l_arg.push_str(s); }
+                l_arg.push('\0');
+                let mut t_arg = String::from("top=");
+                if let Ok(s) = core::str::from_utf8(format_u64(top, &mut nb)) { t_arg.push_str(s); }
+                t_arg.push('\0');
+                let mut r_arg = String::from("right=");
+                if let Ok(s) = core::str::from_utf8(format_u64(right, &mut nb)) { r_arg.push_str(s); }
+                r_arg.push('\0');
+                let mut b_arg = String::from("bottom=");
+                if let Ok(s) = core::str::from_utf8(format_u64(bottom, &mut nb)) { b_arg.push_str(s); }
+                b_arg.push('\0');
+
+                let mut argv: alloc::vec::Vec<*const c_char> = alloc::vec::Vec::with_capacity(24);
+                let mut push = |s: &[u8]| argv.push(s.as_ptr().cast::<c_char>());
+                push(b"gst-launch-1.0\0");
+                push(b"-q\0");
+                push(b"pipewiresrc\0");
+                push(path_arg.as_bytes());
+                push(b"do-timestamp=true\0");
+                if !area_cropped && (left > 0 || top > 0 || right > 0 || bottom > 0) {
+                    push(b"!\0");
+                    push(b"videocrop\0");
+                    push(l_arg.as_bytes());
+                    push(t_arg.as_bytes());
+                    push(r_arg.as_bytes());
+                    push(b_arg.as_bytes());
+                }
+                push(b"!\0");
+                push(b"videoconvert\0");
+                push(b"!\0");
+                push(b"videoscale\0");
+                push(b"!\0");
+                push(caps_arg.as_bytes());
+                push(b"!\0");
+                push(b"fdsink\0");
+                push(b"fd=1\0");
+                argv.push(ptr::null());
+
                 execvp(b"gst-launch-1.0\0".as_ptr().cast::<c_char>(), argv.as_ptr());
                 _exit(127);
             }
@@ -738,7 +766,8 @@ pub fn run_recording_session(
     let start_enc = |session: &mut RecordSessionState,
                      enc: &mut Option<LinuxEncoder>,
                      pw_reader: &mut Option<PipeWireFrameReader>,
-                     last_frame_elapsed_us: &mut u64| {
+                     last_frame_elapsed_us: &mut u64,
+                     desktop: Rect| {
         let want_fmt = session.format;
         let use_fps = if fps > 0 && want_fmt == RecordFormat::Mp4 {
             fps
@@ -758,7 +787,7 @@ pub fn run_recording_session(
         session.start_recording(monotonic_micros(), if actual == want_fmt { use_fps } else { 0 });
         *last_frame_elapsed_us = 0;
         *pw_reader = if on_wayland {
-            PipeWireFrameReader::try_open(region, session.target_fps)
+            PipeWireFrameReader::try_open(region, desktop)
         } else {
             None
         };
@@ -980,6 +1009,7 @@ pub fn run_recording_session(
                                             &mut enc,
                                             &mut pw_reader,
                                             &mut last_frame_elapsed_us,
+                                            desktop,
                                         );
                                     }
                                     needs_redraw = true;
@@ -1003,6 +1033,7 @@ pub fn run_recording_session(
                                             &mut enc,
                                             &mut pw_reader,
                                             &mut last_frame_elapsed_us,
+                                            desktop,
                                         );
                                     } else {
                                         session.toggle_pause(monotonic_micros());
@@ -1031,6 +1062,7 @@ pub fn run_recording_session(
                                 &mut enc,
                                 &mut pw_reader,
                                 &mut last_frame_elapsed_us,
+                                desktop,
                             );
                             needs_redraw = true;
                         }
