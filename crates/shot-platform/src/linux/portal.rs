@@ -585,22 +585,34 @@ pub fn capture_area_silent(region: Rect) -> Result<RawImage, i32> {
             let _ = iter_append_basic(&mut it, DBUS_TYPE_INT32, (&y_v as *const i32).cast::<c_void>());
             let _ = iter_append_basic(&mut it, DBUS_TYPE_INT32, (&w_v as *const i32).cast::<c_void>());
             let _ = iter_append_basic(&mut it, DBUS_TYPE_INT32, (&h_v as *const i32).cast::<c_void>());
-            let _ = iter_append_basic(
-                &mut it,
-                DBUS_TYPE_BOOLEAN,
-                (&false_v as *const u32).cast::<c_void>(),
-            );
-            let _ = iter_append_basic(
-                &mut it,
-                DBUS_TYPE_STRING,
-                (&fname_ptr as *const *const c_char).cast::<c_void>(),
-            );
             if is_cinnamon {
-                // Cinnamon `ScreenshotArea(i x, i y, i w, i h, b flash, s filename, b include_cursor)`
+                // Cinnamon `ScreenshotArea(i x, i y, i w, i h, b include_cursor, s filename, b flash)`
                 let _ = iter_append_basic(
                     &mut it,
                     DBUS_TYPE_BOOLEAN,
                     (&true_v as *const u32).cast::<c_void>(),
+                );
+                let _ = iter_append_basic(
+                    &mut it,
+                    DBUS_TYPE_STRING,
+                    (&fname_ptr as *const *const c_char).cast::<c_void>(),
+                );
+                let _ = iter_append_basic(
+                    &mut it,
+                    DBUS_TYPE_BOOLEAN,
+                    (&false_v as *const u32).cast::<c_void>(),
+                );
+            } else {
+                // GNOME `ScreenshotArea(i x, i y, i w, i h, b flash, s filename)`
+                let _ = iter_append_basic(
+                    &mut it,
+                    DBUS_TYPE_BOOLEAN,
+                    (&false_v as *const u32).cast::<c_void>(),
+                );
+                let _ = iter_append_basic(
+                    &mut it,
+                    DBUS_TYPE_STRING,
+                    (&fname_ptr as *const *const c_char).cast::<c_void>(),
                 );
             }
 
