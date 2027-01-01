@@ -382,6 +382,14 @@ pub fn capture_screen(screen_index: Option<usize>) -> Result<RawImage, i32> {
             0i32,
             output,
         );
+        if frame.is_null() {
+            proxy_destroy(mgr);
+            proxy_destroy(output);
+            proxy_destroy(shm);
+            proxy_destroy(registry);
+            disconnect(display);
+            return Err(err::ERR_CAPTURE_FAILED);
+        }
 
         let mut fstate = FrameState {
             got_buffer: false,
@@ -443,31 +451,39 @@ pub fn capture_screen(screen_index: Option<usize>) -> Result<RawImage, i32> {
                                 size as i32,
                             );
                             // wl_shm_pool::create_buffer (opcode 0)
-                            let buffer = marshal_flags(
-                                pool,
-                                0,
-                                wl_buffer_iface,
-                                1,
-                                0,
-                                ptr::null_mut::<c_void>(),
-                                0i32,
-                                fstate.width as i32,
-                                fstate.height as i32,
-                                fstate.stride as i32,
-                                fstate.format,
-                            );
-                            // zwlr_screencopy_frame_v1::copy (opcode 0)
-                            let _ = marshal_flags(frame, 0, ptr::null(), 1, 0, buffer);
+                            let buffer = if !pool.is_null() {
+                                marshal_flags(
+                                    pool,
+                                    0,
+                                    wl_buffer_iface,
+                                    1,
+                                    0,
+                                    ptr::null_mut::<c_void>(),
+                                    0i32,
+                                    fstate.width as i32,
+                                    fstate.height as i32,
+                                    fstate.stride as i32,
+                                    fstate.format,
+                                )
+                            } else {
+                                ptr::null_mut()
+                            };
+                            let img_res = if !buffer.is_null() {
+                                // zwlr_screencopy_frame_v1::copy (opcode 0)
+                                let _ = marshal_flags(frame, 0, ptr::null(), 1, 0, buffer);
 
-                            while !fstate.ready && !fstate.failed {
-                                if dispatch(display) < 0 {
-                                    fstate.failed = true;
-                                    break;
+                                while !fstate.ready && !fstate.failed {
+                                    if dispatch(display) < 0 {
+                                        fstate.failed = true;
+                                        break;
+                                    }
                                 }
-                            }
 
-                            let img_res = if fstate.ready && !fstate.failed {
-                                convert_shm_to_raw(mapped.cast::<u8>(), &fstate)
+                                if fstate.ready && !fstate.failed {
+                                    convert_shm_to_raw(mapped.cast::<u8>(), &fstate)
+                                } else {
+                                    Err(err::ERR_CAPTURE_FAILED)
+                                }
                             } else {
                                 Err(err::ERR_CAPTURE_FAILED)
                             };

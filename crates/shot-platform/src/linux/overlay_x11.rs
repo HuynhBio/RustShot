@@ -293,6 +293,7 @@ impl XShmStrip {
         }
 
         let mut shminfo: XShmSegmentInfo = core::mem::zeroed();
+        // Use 1024×128 (= SCRATCH_BUF_PIXELS) to stay within X11's 16-bit CARD16 width limit.
         let ximg = create_img(
             dpy,
             visual,
@@ -300,8 +301,8 @@ impl XShmStrip {
             ZPIXMAP,
             ptr::null_mut(),
             &mut shminfo,
-            SCRATCH_BUF_PIXELS as c_uint,
-            1,
+            1024,
+            (SCRATCH_BUF_PIXELS / 1024) as c_uint,
         );
         if ximg.is_null() {
             return None;

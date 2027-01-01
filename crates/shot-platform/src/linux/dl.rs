@@ -7,6 +7,9 @@ use shot_core::err;
 
 const RTLD_LAZY: c_int = 0x00001;
 const RTLD_LOCAL: c_int = 0x00000;
+/// Keep mapped on `dlclose`: X11 extensions (`libXext`, `libXrandr`) register `XESetCloseDisplay`
+/// hooks on `Display*` that `XCloseDisplay` invokes *after* extension wrappers drop.
+const RTLD_NODELETE: c_int = 0x01000;
 
 extern "C" {
     fn dlopen(filename: *const c_char, flags: c_int) -> *mut c_void;
@@ -26,8 +29,15 @@ impl DynLib {
             if name.last() != Some(&0) {
                 continue;
             }
-            // SAFETY: `name` is verified NUL-terminated.
-            let handle = unsafe { dlopen(name.as_ptr().cast::<c_char>(), RTLD_LAZY | RTLD_LOCAL) };
+            // SAFETY: `name` is verified NUL-terminated. `RTLD_NODELETE` prevents unmapping
+            // extension callbacks (e.g. `libXext` / `libXrandr` `XESetCloseDisplay` hooks)
+            // before `XCloseDisplay` runs.
+            let handle = unsafe {
+                dlopen(
+                    name.as_ptr().cast::<c_char>(),
+                    RTLD_LAZY | RTLD_LOCAL | RTLD_NODELETE,
+                )
+            };
             if !handle.is_null() {
                 return Ok(Self { handle });
             }
