@@ -4,8 +4,10 @@
 
 use alloc::boxed::Box;
 use alloc::vec;
+use alloc::vec::Vec;
 use core::ffi::{c_char, c_int, c_long, c_uint, c_ulong, c_void};
 use core::ptr;
+use std::sync::OnceLock;
 
 use shot_core::{FontFamily, TextGlyphEntry};
 
@@ -14,12 +16,78 @@ use super::dl::DynLib;
 const FT_LOAD_RENDER: i32 = 1 << 2;
 
 const SANS_FONTS: &[&[u8]] = &[
-    b"/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf\0",
-    b"/usr/share/fonts/TTF/DejaVuSans.ttf\0",
-    b"/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf\0",
-    b"/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf\0",
     b"/usr/share/fonts/noto/NotoSans-Regular.ttf\0",
+    b"/usr/share/fonts/noto/NotoSans[wdth,wght].ttf\0",
+    b"/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf\0",
+    b"/usr/share/fonts/TTF/DejaVuSans.ttf\0",
+    b"/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf\0",
+    b"/usr/share/fonts/liberation/LiberationSans-Regular.ttf\0",
+    b"/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf\0",
+    b"/usr/share/fonts/gnu-free/FreeSans.ttf\0",
+    b"/usr/share/fonts/cantarell/Cantarell-VF.otf\0",
+    b"/usr/share/fonts/adwaita-sans/AdwaitaSans-Regular.ttf\0",
 ];
+
+static DISCOVERED_FONT: OnceLock<Option<Vec<u8>>> = OnceLock::new();
+
+fn scan_fonts_dir(dir: &std::path::Path, depth: u8, best: &mut Option<(u8, Vec<u8>)>) {
+    if depth == 0 {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            scan_fonts_dir(&path, depth - 1, best);
+            if best.as_ref().is_some_and(|(score, _)| *score >= 3) {
+                return;
+            }
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        let lower = name.to_ascii_lowercase();
+        if !(lower.ends_with(".ttf") || lower.ends_with(".otf")) {
+            continue;
+        }
+        if lower.contains("emoji")
+            || lower.contains("symbol")
+            || lower.contains("math")
+            || lower.contains("icons")
+            || lower.contains("dingbat")
+        {
+            continue;
+        }
+        let score = if lower.contains("notosans") && !lower.contains("cjk") && !lower.contains("mono")
+        {
+            3
+        } else if lower.contains("sans") || lower.contains("dejavu") || lower.contains("liberation") {
+            2
+        } else {
+            1
+        };
+        if best.as_ref().is_none_or(|(cur, _)| score > *cur) {
+            if let Some(pstr) = path.to_str() {
+                let mut v = pstr.as_bytes().to_vec();
+                v.push(0);
+                *best = Some((score, v));
+            }
+        }
+    }
+}
+
+fn discovered_system_font() -> Option<&'static [u8]> {
+    DISCOVERED_FONT
+        .get_or_init(|| {
+            let mut best = None;
+            scan_fonts_dir(std::path::Path::new("/usr/share/fonts"), 4, &mut best);
+            best.map(|(_, path)| path)
+        })
+        .as_deref()
+}
 const SERIF_FONTS: &[&[u8]] = &[
     b"/usr/share/fonts/truetype/dejavu/DejaVuSerif.ttf\0",
     b"/usr/share/fonts/TTF/DejaVuSerif.ttf\0",
@@ -231,6 +299,11 @@ pub fn rasterize_text_entry(entry: &mut TextGlyphEntry) {
                 && !face.is_null()
             {
                 break;
+            }
+        }
+        if face.is_null() {
+            if let Some(dyn_path) = discovered_system_font() {
+                let _ = ft_new_face(lib, dyn_path.as_ptr().cast::<c_char>(), 0, &mut face);
             }
         }
         if face.is_null() {
