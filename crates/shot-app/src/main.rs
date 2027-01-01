@@ -6,6 +6,7 @@ mod cli;
 mod pin;
 
 use cli::{parse_args, usage_bytes, CliOptions, Command, VERSION_BYTES};
+use shot_core::filter::detect_window_rects;
 use shot_core::fmt_ascii::format_i32;
 use shot_core::ini::{format_timestamp_filename, AppConfig};
 use shot_core::raster::bake_annotations_for_export;
@@ -323,12 +324,15 @@ fn run() -> i32 {
                 }
             };
             let full_local = bg.full_rect();
-            let local_windows: Vec<Rect> = raw_windows
+            let mut local_windows: Vec<Rect> = raw_windows
                 .into_iter()
                 .filter_map(|r| {
                     Rect::new(r.x - bg.origin_x, r.y - bg.origin_y, r.w, r.h).intersect(full_local)
                 })
                 .collect();
+            if local_windows.is_empty() {
+                local_windows = detect_window_rects(&bg);
+            }
 
             let ovl_cfg = OverlayConfig {
                 accept_on_select: opts.accept_on_select || cfg.accept_on_select,
@@ -542,13 +546,16 @@ fn run() -> i32 {
                         }
                     };
                     let full_local = bg.full_rect();
-                    let local_windows: Vec<Rect> = raw_windows
+                    let mut local_windows: Vec<Rect> = raw_windows
                         .into_iter()
                         .filter_map(|r| {
                             Rect::new(r.x - bg.origin_x, r.y - bg.origin_y, r.w, r.h)
                                 .intersect(full_local)
                         })
                         .collect();
+                    if local_windows.is_empty() {
+                        local_windows = detect_window_rects(&bg);
+                    }
                     let ovl_cfg = OverlayConfig {
                         accept_on_select: true,
                         accept_as_copy: opts.clipboard,
