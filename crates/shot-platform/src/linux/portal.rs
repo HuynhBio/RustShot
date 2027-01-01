@@ -384,21 +384,26 @@ fn capture_cinnamon_select_window() -> Result<RawImage, i32> {
         let sel_reply = conn_send_block(conn, sel_msg, 30_000, &mut derr);
         msg_unref(sel_msg);
         if sel_reply.is_null() || err_is_set(&derr) != 0 {
-            let was_cancelled = err_is_set(&derr) != 0 && {
-                // `org.cinnamon.Screenshot.Cancelled` or timeout when user presses Esc.
-                let name_ptr = *( (&derr as *const DBusErrorBuf).cast::<*const c_char>() );
+            let service_missing = err_is_set(&derr) != 0 && {
+                let name_ptr = *((&derr as *const DBusErrorBuf).cast::<*const c_char>());
                 let name = cstr_bytes(name_ptr);
-                name.windows(6).any(|w| w.eq_ignore_ascii_case(b"cancel"))
+                name == b"org.freedesktop.DBus.Error.ServiceUnknown"
+                    || name == b"org.freedesktop.DBus.Error.NameHasNoOwner"
+                    || name == b"org.freedesktop.DBus.Error.UnknownObject"
+                    || name == b"org.freedesktop.DBus.Error.UnknownMethod"
+                    || name == b"org.freedesktop.DBus.Error.UnknownInterface"
             };
             err_free(&mut derr);
             if !sel_reply.is_null() {
                 msg_unref(sel_reply);
             }
             conn_unref(conn);
-            return Err(if was_cancelled {
-                err::ERR_CANCELLED
-            } else {
+            // If `org.cinnamon.Screenshot` exists and `SelectWindow` returned an error (e.g. Esc),
+            // treat it as user cancellation so RustShot exits cleanly instead of falling back.
+            return Err(if service_missing {
                 err::ERR_UNSUPPORTED
+            } else {
+                err::ERR_CANCELLED
             });
         }
 

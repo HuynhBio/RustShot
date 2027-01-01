@@ -614,6 +614,9 @@ type XGrabPointerFn = unsafe extern "C" fn(
     c_ulong,
 ) -> c_int;
 type XUngrabPointerFn = unsafe extern "C" fn(*mut c_void, c_ulong) -> c_int;
+type XGrabKeyboardFn =
+    unsafe extern "C" fn(*mut c_void, c_ulong, c_int, c_int, c_int, c_ulong) -> c_int;
+type XUngrabKeyboardFn = unsafe extern "C" fn(*mut c_void, c_ulong) -> c_int;
 type XCreateFontCursorFn = unsafe extern "C" fn(*mut c_void, c_uint) -> c_ulong;
 type XFreeCursorFn = unsafe extern "C" fn(*mut c_void, c_ulong) -> c_int;
 type XNextEventFn = unsafe extern "C" fn(*mut c_void, *mut X11PickEvent) -> c_int;
@@ -646,11 +649,11 @@ union X11PickEvent {
 }
 
 /// Interactive click-to-pick window selector for all X11 DEs/WMs (XFCE, i3, bspwm, MATE, etc.).
-/// Grabs the pointer with a crosshair cursor; left-click returns the clicked window's rect,
-/// right-click cancels (`ERR_CANCELLED`). Zero OS dialogs.
+/// Grabs pointer + keyboard with a crosshair cursor; left-click returns the clicked window's rect,
+/// right-click or any key (e.g. Esc) cancels (`ERR_CANCELLED`). Zero OS dialogs.
 pub fn pick_window_rect() -> Result<Rect, i32> {
     let x11 = DynLib::open_any(&[b"libX11.so.6\0", b"libX11.so\0"])?;
-    // SAFETY: Standard libX11 pointer grab + single event wait; ungrabs and frees cursor/display.
+    // SAFETY: Standard libX11 pointer+keyboard grab + event wait; ungrabs and frees cursor/display.
     unsafe {
         let x_open: XOpenDisplayFn = x11.symbol(b"XOpenDisplay\0")?;
         let x_close: XCloseDisplayFn = x11.symbol(b"XCloseDisplay\0")?;
@@ -659,6 +662,8 @@ pub fn pick_window_rect() -> Result<Rect, i32> {
         let x_translate: XTranslateCoordinatesFn = x11.symbol(b"XTranslateCoordinates\0")?;
         let x_grab_ptr: XGrabPointerFn = x11.symbol(b"XGrabPointer\0")?;
         let x_ungrab_ptr: XUngrabPointerFn = x11.symbol(b"XUngrabPointer\0")?;
+        let x_grab_kb: Option<XGrabKeyboardFn> = x11.symbol(b"XGrabKeyboard\0").ok();
+        let x_ungrab_kb: Option<XUngrabKeyboardFn> = x11.symbol(b"XUngrabKeyboard\0").ok();
         let x_create_cur: XCreateFontCursorFn = x11.symbol(b"XCreateFontCursor\0")?;
         let x_free_cur: XFreeCursorFn = x11.symbol(b"XFreeCursor\0")?;
         let x_next_ev: XNextEventFn = x11.symbol(b"XNextEvent\0")?;
@@ -669,7 +674,7 @@ pub fn pick_window_rect() -> Result<Rect, i32> {
         }
         let root = x_root(dpy);
         let cur = x_create_cur(dpy, 34); // XC_crosshair
-        // ButtonPressMask = 1 << 2, GrabModeSync/Async = 1 (Async)
+        // ButtonPressMask = 1 << 2, GrabModeAsync = 1
         let grabbed = x_grab_ptr(dpy, root, 0, 1 << 2, 1, 1, 0, cur, 0);
         if grabbed != 0 {
             if cur != 0 {
@@ -678,11 +683,18 @@ pub fn pick_window_rect() -> Result<Rect, i32> {
             x_close(dpy);
             return Err(err::ERR_CAPTURE_FAILED);
         }
+        if let Some(grab_kb) = x_grab_kb {
+            let _ = grab_kb(dpy, root, 0, 1, 1, 0);
+        }
 
         let mut picked: Result<Rect, i32> = Err(err::ERR_CANCELLED);
         loop {
             let mut ev: X11PickEvent = core::mem::zeroed();
             let _ = x_next_ev(dpy, &mut ev);
+            if ev.ev_type == 2 {
+                // KeyPress (Esc or any key cancels)
+                break;
+            }
             if ev.ev_type == 4 {
                 // ButtonPress
                 let b = ev.button;
@@ -695,6 +707,9 @@ pub fn pick_window_rect() -> Result<Rect, i32> {
             }
         }
 
+        if let Some(ungrab_kb) = x_ungrab_kb {
+            let _ = ungrab_kb(dpy, 0);
+        }
         let _ = x_ungrab_ptr(dpy, 0);
         if cur != 0 {
             let _ = x_free_cur(dpy, cur);
