@@ -49,6 +49,16 @@ pub trait PlatformBackend {
 
     /// Returns local wall-clock `(year, month, day, hour, minute, second)` for auto-naming.
     fn local_timestamp(&self) -> (u16, u8, u8, u8, u8, u8);
+
+    /// Enumerates visible top-level windows in top-to-bottom Z-order (virtual desktop coords).
+    fn enumerate_windows(&self) -> Vec<Rect> {
+        Vec::new()
+    }
+
+    /// Returns the bounding rect of the currently focused foreground window (virtual desktop coords).
+    fn active_window_rect(&self) -> Option<Rect> {
+        None
+    }
 }
 
 #[cfg(windows)]

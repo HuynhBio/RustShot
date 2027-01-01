@@ -8,6 +8,7 @@ pub enum Command {
     Gui,
     Full,
     Screen { index: usize },
+    Window,
     Help,
     Version,
 }
@@ -47,12 +48,13 @@ pub const VERSION_BYTES: &[u8] = b"RustShot 0.1.0\n";
 
 pub const USAGE_EN_BYTES: &[u8] = b"\
 RustShot 0.1.0
-Usage: RustShot [gui | full | screen [index]] [OPTIONS]
+Usage: RustShot [gui | full | screen [index] | window] [OPTIONS]
 
 Commands:
-  gui               Interactive capture overlay
+  gui               Interactive capture overlay (hover & click to snap a window)
   full              Capture entire virtual desktop (all monitors)
   screen [index]    Capture a single monitor by 0-based index (default: 0)
+  window            Capture the currently focused active window
 
 Options:
   -p, --path <file>     Save PNG to file path
@@ -68,12 +70,13 @@ Options:
 
 pub const USAGE_VI_BYTES: &[u8] = "\
 RustShot 0.1.0
-Cách dùng: RustShot [gui | full | screen [số]] [TÙY CHỌN]
+Cách dùng: RustShot [gui | full | screen [số] | window] [TÙY CHỌN]
 
 Lệnh:
-  gui               Mở cửa sổ chụp & chỉnh sửa tương tác
+  gui               Mở cửa sổ chụp & chỉnh sửa (rê chuột & bấm để chọn nhanh 1 cửa sổ)
   full              Chụp toàn bộ màn hình ảo (tất cả màn hình)
   screen [số]       Chụp 1 màn hình theo chỉ số từ 0 (mặc định: 0)
+  window            Chụp riêng cửa sổ đang hoạt động (active window)
 
 Tùy chọn:
   -p, --path <file>     Lưu ảnh PNG vào đường dẫn
@@ -134,6 +137,9 @@ pub fn parse_args<S: AsRef<str>>(args: &[S]) -> Result<CliOptions, CliError> {
                     }
                 }
                 command = Some(Command::Screen { index: idx });
+            }
+            "window" if command.is_none() => {
+                command = Some(Command::Window);
             }
             "-p" | "--path" => {
                 let val = args.get(i + 1).ok_or(CliError::MissingValue)?;
@@ -247,6 +253,11 @@ mod tests {
         assert_eq!(opts.language, Some(Language::Vi));
         assert_eq!(opts.path.as_deref(), Some("sel.png"));
         assert_eq!(parse_args(&["gui", "--lang", "jp"]), Err(CliError::InvalidLanguage));
+
+        let win_opts = parse_args(&["window", "-d", "500", "-c"]).unwrap();
+        assert_eq!(win_opts.command, Command::Window);
+        assert_eq!(win_opts.delay_ms, 500);
+        assert!(win_opts.clipboard);
     }
 }
 

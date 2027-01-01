@@ -249,6 +249,20 @@ impl PlatformBackend for LinuxBackend {
             )
         }
     }
+
+    fn enumerate_windows(&self) -> Vec<Rect> {
+        if has_env(b"DISPLAY\0") {
+            return x11::enumerate_windows();
+        }
+        Vec::new()
+    }
+
+    fn active_window_rect(&self) -> Option<Rect> {
+        if has_env(b"DISPLAY\0") {
+            return x11::active_window_rect();
+        }
+        None
+    }
 }
 
 /// Zero-`fmt` POSIX I/O and monotonic timing helpers.

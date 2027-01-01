@@ -1,5 +1,7 @@
 //! Platform-independent interactive overlay & annotation state machine (Phase 2 + Phase 3).
 
+use alloc::vec::Vec;
+
 use crate::annotation::{Annotation, AnnotationStore, FontFamily};
 use crate::compositor::{
     dimension_badge_rect, text_bold_btn_rect, text_color_btn_rect, text_font_pill_rect,
@@ -86,6 +88,7 @@ pub enum KeyCode {
     Right,
     Up,
     Down,
+    KeyA,
     KeyB,
     KeyC,
     KeyG,
@@ -147,7 +150,11 @@ impl ResizeHandle {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DragMode {
     Idle,
-    Creating { anchor_x: i32, anchor_y: i32 },
+    Creating {
+        anchor_x: i32,
+        anchor_y: i32,
+        window_snap: Option<Rect>,
+    },
     Moving { offset_x: i32, offset_y: i32 },
     Resizing { handle: ResizeHandle, origin: Rect },
     Drawing { tool: ToolKind },
@@ -183,6 +190,10 @@ pub struct AppState {
     pub dirty: DirtyRegion,
     pub hovered_button: Option<ToolbarButton>,
     pub cursor_pos: Option<(i32, i32)>,
+    /// Visible top-level window rects in local image coordinates (top-to-bottom Z-order).
+    pub window_rects: Vec<Rect>,
+    /// Window currently highlighted under the pointer before a selection is created.
+    pub hovered_window: Option<Rect>,
     drag: DragMode,
 }
 
@@ -211,6 +222,8 @@ impl Default for AppState {
             dirty: DirtyRegion::new(),
             hovered_button: None,
             cursor_pos: None,
+            window_rects: Vec::new(),
+            hovered_window: None,
             drag: DragMode::Idle,
         }
     }
@@ -228,6 +241,34 @@ impl AppState {
             config,
             dirty,
             ..Self::default()
+        }
+    }
+
+    /// Registers visible top-level window bounds (in local image coords, top-to-bottom Z-order)
+    /// for hover-to-select window capture.
+    pub fn set_window_rects(&mut self, rects: Vec<Rect>) {
+        self.window_rects = rects;
+    }
+
+    fn window_at(&self, x: i32, y: i32) -> Option<Rect> {
+        self.window_rects
+            .iter()
+            .copied()
+            .find(|r| x >= r.x && y >= r.y && x < r.x + r.w as i32 && y < r.y + r.h as i32)
+    }
+
+    fn mark_window_hover_dirty(&mut self, r: Option<Rect>, screen_w: u32, screen_h: u32) {
+        if let Some(wr) = r {
+            if !wr.is_empty() {
+                let padded = Rect::new(
+                    wr.x - 4,
+                    wr.y - 4,
+                    wr.w.saturating_add(8),
+                    wr.h.saturating_add(8),
+                );
+                self.dirty.mark(padded);
+                self.dirty.mark(dimension_badge_rect(wr, screen_w, screen_h));
+            }
         }
     }
 
@@ -835,14 +876,22 @@ impl AppState {
             }
         }
 
-        // 6. Start new drag selection.
+        // 6. Start new drag selection (or click-to-snap hovered window if released without dragging).
         let prev = self.selection;
+        let snap = if prev.is_none() {
+            self.hovered_window.or_else(|| self.window_at(x, y))
+        } else {
+            None
+        };
+        let old_hw = self.hovered_window.take();
+        self.mark_window_hover_dirty(old_hw, screen_w, screen_h);
         self.mark_selection_visuals(prev, screen_w, screen_h);
         self.hovered_button = None;
         self.selection = Some(Rect::new(x, y, 1, 1));
         self.drag = DragMode::Creating {
             anchor_x: x,
             anchor_y: y,
+            window_snap: snap,
         };
         self.mark_selection_visuals(self.selection, screen_w, screen_h);
         None
@@ -874,6 +923,15 @@ impl AppState {
 
         match self.drag {
             DragMode::Idle => {
+                if self.selection.is_none() {
+                    let new_hw = self.window_at(x, y);
+                    if new_hw != self.hovered_window {
+                        let old_hw = self.hovered_window;
+                        self.hovered_window = new_hw;
+                        self.mark_window_hover_dirty(old_hw, screen_w, screen_h);
+                        self.mark_window_hover_dirty(new_hw, screen_w, screen_h);
+                    }
+                }
                 let mask = self.config.hidden_buttons_mask;
                 let new_hover = self
                     .selection
@@ -906,13 +964,25 @@ impl AppState {
                     }
                 }
             }
-            DragMode::Creating { anchor_x, anchor_y } => {
+            DragMode::Creating {
+                anchor_x,
+                anchor_y,
+                window_snap,
+            } => {
                 let prev = self.selection;
                 let x1 = anchor_x.min(x);
                 let y1 = anchor_y.min(y);
                 let x2 = anchor_x.max(x);
                 let y2 = anchor_y.max(y);
                 let next = Rect::new(x1, y1, (x2 - x1 + 1) as u32, (y2 - y1 + 1) as u32);
+                if window_snap.is_some() && ((x - anchor_x).abs() >= 5 || (y - anchor_y).abs() >= 5)
+                {
+                    self.drag = DragMode::Creating {
+                        anchor_x,
+                        anchor_y,
+                        window_snap: None,
+                    };
+                }
                 if prev != Some(next) {
                     self.mark_selection_visuals(prev, screen_w, screen_h);
                     self.selection = Some(next);
@@ -1008,8 +1078,22 @@ impl AppState {
         screen_w: u32,
         screen_h: u32,
     ) -> Option<OverlayAction> {
+        let snap_window = match self.drag {
+            DragMode::Creating {
+                window_snap: Some(wr),
+                ..
+            } => Some(wr),
+            _ => None,
+        };
         let was_creating = self.is_creating();
         self.drag = DragMode::Idle;
+
+        if let Some(wr) = snap_window {
+            let prev = self.selection;
+            self.mark_selection_visuals(prev, screen_w, screen_h);
+            self.selection = Some(wr);
+            self.mark_selection_visuals(self.selection, screen_w, screen_h);
+        }
 
         if let Some(sel) = self.selection {
             if !sel.is_empty() {
@@ -1133,6 +1217,16 @@ impl AppState {
                     OverlayAction::Save(r)
                 }
             }),
+            KeyCode::KeyA if mods.ctrl => {
+                // Ctrl+A: select the entire virtual screen immediately.
+                let old_hw = self.hovered_window.take();
+                self.mark_window_hover_dirty(old_hw, screen_w, screen_h);
+                let prev = self.selection;
+                self.mark_selection_visuals(prev, screen_w, screen_h);
+                self.selection = Some(Rect::new(0, 0, screen_w, screen_h));
+                self.dirty.mark_full(screen_w, screen_h);
+                None
+            }
             KeyCode::KeyZ if mods.ctrl && mods.shift => {
                 self.perform_redo();
                 None
@@ -1513,5 +1607,35 @@ mod tests {
 
         st.active_tool = ToolKind::Select;
         assert_eq!(st.desired_cursor(), CursorKind::Move);
+    }
+
+    #[test]
+    fn hover_click_snaps_window_and_ctrl_a_selects_fullscreen() {
+        let mut st = AppState::with_config(OverlayConfig::default(), 1920, 1080);
+        let top_win = Rect::new(100, 100, 600, 400);
+        let back_win = Rect::new(50, 50, 900, 700);
+        st.set_window_rects(alloc::vec![top_win, back_win]);
+
+        // Hovering inside overlapping region highlights the topmost Z-order window.
+        st.handle_mouse_move(200, 200, 1920, 1080);
+        assert_eq!(st.hovered_window, Some(top_win));
+
+        // Clicking without dragging snaps selection cleanly to that window.
+        st.handle_mouse_down(200, 200, 1920, 1080);
+        st.handle_mouse_up(200, 200, 1920, 1080);
+        assert_eq!(st.selection, Some(top_win));
+        assert_eq!(st.hovered_window, None);
+
+        // Ctrl+A selects the entire screen.
+        st.handle_key_down(
+            KeyCode::KeyA,
+            Modifiers {
+                shift: false,
+                ctrl: true,
+            },
+            1920,
+            1080,
+        );
+        assert_eq!(st.selection, Some(Rect::new(0, 0, 1920, 1080)));
     }
 }

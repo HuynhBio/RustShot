@@ -10,7 +10,7 @@ use core::ptr;
 
 use shot_core::{err, MonitorInfo, RawImage, Rect};
 use windows_sys::core::GUID;
-use windows_sys::Win32::Foundation::{FreeLibrary, BOOL, LPARAM, RECT};
+use windows_sys::Win32::Foundation::{FreeLibrary, BOOL, HWND, LPARAM, RECT};
 use windows_sys::Win32::Graphics::Gdi::{
     BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject,
     EnumDisplayMonitors, GetDC, GetDIBits, GetMonitorInfoW, ReleaseDC, SelectObject, BITMAPINFO,
@@ -21,8 +21,9 @@ use windows_sys::Win32::UI::HiDpi::{
     SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    GetSystemMetrics, SetProcessDPIAware, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
-    SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+    EnumWindows, GetForegroundWindow, GetSystemMetrics, GetWindowRect, IsIconic, IsWindowVisible,
+    SetProcessDPIAware, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
+    SM_YVIRTUALSCREEN,
 };
 
 use super::com::{ComPtr, IUnknownVtbl};
@@ -700,5 +701,115 @@ fn capture_bitblt(target: Rect) -> Result<RawImage, i32> {
         Ok(RawImage::with_origin(
             target.x, target.y, target.w, target.h, pixels,
         ))
+    }
+}
+
+type DwmGetWindowAttributeFn =
+    unsafe extern "system" fn(HWND, u32, *mut c_void, u32) -> i32;
+
+const DWMWA_EXTENDED_FRAME_BOUNDS: u32 = 9;
+const DWMWA_CLOAKED: u32 = 14;
+
+unsafe fn query_window_rect(hwnd: HWND, dwm_get: Option<DwmGetWindowAttributeFn>) -> Option<Rect> {
+    if hwnd.is_null() || IsWindowVisible(hwnd) == 0 || IsIconic(hwnd) != 0 {
+        return None;
+    }
+    if let Some(dwm) = dwm_get {
+        let mut cloaked: u32 = 0;
+        if dwm(
+            hwnd,
+            DWMWA_CLOAKED,
+            (&mut cloaked as *mut u32).cast::<c_void>(),
+            core::mem::size_of::<u32>() as u32,
+        ) == 0
+            && cloaked != 0
+        {
+            return None;
+        }
+        let mut r: RECT = core::mem::zeroed();
+        if dwm(
+            hwnd,
+            DWMWA_EXTENDED_FRAME_BOUNDS,
+            (&mut r as *mut RECT).cast::<c_void>(),
+            core::mem::size_of::<RECT>() as u32,
+        ) == 0
+        {
+            let w = (r.right - r.left).max(0) as u32;
+            let h = (r.bottom - r.top).max(0) as u32;
+            if w >= 24 && h >= 24 {
+                return Some(Rect::new(r.left, r.top, w, h));
+            }
+            return None;
+        }
+    }
+    let mut r: RECT = core::mem::zeroed();
+    if GetWindowRect(hwnd, &mut r) == 0 {
+        return None;
+    }
+    let w = (r.right - r.left).max(0) as u32;
+    let h = (r.bottom - r.top).max(0) as u32;
+    if w >= 24 && h >= 24 {
+        Some(Rect::new(r.left, r.top, w, h))
+    } else {
+        None
+    }
+}
+
+/// Enumerates visible top-level Windows in top-to-bottom Z-order using DWM extended bounds.
+pub fn enumerate_windows() -> Vec<Rect> {
+    struct WinEnumCtx {
+        rects: Vec<Rect>,
+        dwm_get: Option<DwmGetWindowAttributeFn>,
+    }
+
+    unsafe extern "system" fn cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let ctx = &mut *(lparam as *mut WinEnumCtx);
+        if let Some(r) = query_window_rect(hwnd, ctx.dwm_get) {
+            ctx.rects.push(r);
+        }
+        1
+    }
+
+    // SAFETY: Dynamically loads `dwmapi.dll` (optional) for crisp frame bounds, then frees it.
+    unsafe {
+        let dwm_dll = LoadLibraryA(b"dwmapi.dll\0".as_ptr());
+        let dwm_get = if !dwm_dll.is_null() {
+            GetProcAddress(dwm_dll, b"DwmGetWindowAttribute\0".as_ptr())
+                .map(|f| core::mem::transmute::<_, DwmGetWindowAttributeFn>(f))
+        } else {
+            None
+        };
+        let mut ctx = WinEnumCtx {
+            rects: Vec::new(),
+            dwm_get,
+        };
+        EnumWindows(Some(cb), (&mut ctx as *mut WinEnumCtx) as LPARAM);
+        if !dwm_dll.is_null() {
+            FreeLibrary(dwm_dll);
+        }
+        ctx.rects
+    }
+}
+
+/// Returns the bounding rect of the currently active foreground window.
+pub fn active_window_rect() -> Option<Rect> {
+    // SAFETY: Queries foreground HWND and optional `dwmapi.dll` attribute safely.
+    unsafe {
+        let hwnd = GetForegroundWindow();
+        if hwnd.is_null() {
+            return None;
+        }
+        let dwm_dll = LoadLibraryA(b"dwmapi.dll\0".as_ptr());
+        let dwm_get = if !dwm_dll.is_null() {
+            GetProcAddress(dwm_dll, b"DwmGetWindowAttribute\0".as_ptr())
+                .map(|f| core::mem::transmute::<_, DwmGetWindowAttributeFn>(f))
+        } else {
+            None
+        };
+        let rect = query_window_rect(hwnd, dwm_get);
+        if !dwm_dll.is_null() {
+            FreeLibrary(dwm_dll);
+        }
+        rect
     }
 }

@@ -154,6 +154,14 @@ impl PlatformBackend for Win32Backend {
             st.second as u8,
         )
     }
+
+    fn enumerate_windows(&self) -> Vec<Rect> {
+        capture::enumerate_windows()
+    }
+
+    fn active_window_rect(&self) -> Option<Rect> {
+        capture::active_window_rect()
+    }
 }
 
 /// Zero-`fmt` Win32 I/O and monotonic timing helpers.

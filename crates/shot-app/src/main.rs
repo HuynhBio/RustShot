@@ -222,6 +222,8 @@ fn run() -> i32 {
     match opts.command {
         Command::Help | Command::Version => 0,
         Command::Gui => {
+            // Enumerate visible windows BEFORE opening the overlay so hover-to-select snaps cleanly.
+            let raw_windows = backend.enumerate_windows();
             let bg = match backend.capture_screen(None) {
                 Ok(i) => i,
                 Err(code) => {
@@ -229,6 +231,13 @@ fn run() -> i32 {
                     return 1;
                 }
             };
+            let full_local = bg.full_rect();
+            let local_windows: Vec<Rect> = raw_windows
+                .into_iter()
+                .filter_map(|r| {
+                    Rect::new(r.x - bg.origin_x, r.y - bg.origin_y, r.w, r.h).intersect(full_local)
+                })
+                .collect();
 
             let ovl_cfg = OverlayConfig {
                 accept_on_select: opts.accept_on_select || cfg.accept_on_select,
@@ -244,6 +253,7 @@ fn run() -> i32 {
                 language: active_lang,
             };
             let mut state = AppState::with_config(ovl_cfg, bg.width, bg.height);
+            state.set_window_rects(local_windows);
             state.active_color = cfg.default_color;
             state.thickness = cfg.default_thickness;
             state.text_font_size = cfg.default_font_size;
@@ -375,6 +385,23 @@ fn run() -> i32 {
                     0
                 }
             }
+        }
+        Command::Window => {
+            let active = backend.active_window_rect();
+            let img = match backend.capture_screen(None) {
+                Ok(i) => i,
+                Err(code) => {
+                    write_err_code(b"error: capture failed: ", code);
+                    return 1;
+                }
+            };
+            let full = img.full_rect();
+            let crop = active
+                .and_then(|r| {
+                    Rect::new(r.x - img.origin_x, r.y - img.origin_y, r.w, r.h).intersect(full)
+                })
+                .unwrap_or(full);
+            export_capture(&backend, img, crop, &opts, &cfg, false)
         }
         Command::Full | Command::Screen { .. } => {
             let screen_index = match opts.command {

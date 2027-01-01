@@ -96,9 +96,10 @@ pub fn composite_band(bg: &RawImage, state: &AppState, band: Rect, scratch: &mut
 
     let bg_stride = bg.width as usize;
     let sel = state.selection;
+    let lit = sel.or(state.hovered_window);
     let dim_alpha = state.config.dim_alpha;
 
-    // 1. Base pass: copy from single `bg` buffer, dimming everything outside `sel`.
+    // 1. Base pass: copy from single `bg` buffer, dimming everything outside `lit`.
     for row in 0..bh {
         let sy = band.y + row as i32;
         if sy < 0 || sy as u32 >= bg.height {
@@ -107,12 +108,12 @@ pub fn composite_band(bg: &RawImage, state: &AppState, band: Rect, scratch: &mut
         let src_row_off = (sy as usize) * bg_stride;
         let dst_row_off = row * bw;
 
-        let in_sel_y = match sel {
+        let in_lit_y = match lit {
             Some(s) => sy >= s.y && sy < s.y + s.h as i32,
             None => false,
         };
 
-        if !in_sel_y {
+        if !in_lit_y {
             for col in 0..bw {
                 let sx = band.x + col as i32;
                 if sx >= 0 && (sx as u32) < bg.width {
@@ -120,7 +121,7 @@ pub fn composite_band(bg: &RawImage, state: &AppState, band: Rect, scratch: &mut
                         dim_pixel_alpha(bg.pixels[src_row_off + sx as usize], dim_alpha);
                 }
             }
-        } else if let Some(s) = sel {
+        } else if let Some(s) = lit {
             let sx1 = s.x;
             let sx2 = s.x + s.w as i32;
             for col in 0..bw {
@@ -180,6 +181,26 @@ pub fn composite_band(bg: &RawImage, state: &AppState, band: Rect, scratch: &mut
                     );
                 }
             }
+        }
+    } else if let Some(hw) = state.hovered_window {
+        if !hw.is_empty() {
+            // Highlight hovered window with crisp 2px Rust Orange frame + dimension pill.
+            let t = 2u32;
+            fill_solid(scratch, band, Rect::new(hw.x, hw.y, hw.w, t), theme::ACCENT_ORANGE);
+            fill_solid(
+                scratch,
+                band,
+                Rect::new(hw.x, hw.y + hw.h as i32 - t as i32, hw.w, t),
+                theme::ACCENT_ORANGE,
+            );
+            fill_solid(scratch, band, Rect::new(hw.x, hw.y, t, hw.h), theme::ACCENT_ORANGE);
+            fill_solid(
+                scratch,
+                band,
+                Rect::new(hw.x + hw.w as i32 - t as i32, hw.y, t, hw.h),
+                theme::ACCENT_ORANGE,
+            );
+            draw_dimension_badge(scratch, band, hw, bg.width, bg.height);
         }
     }
 

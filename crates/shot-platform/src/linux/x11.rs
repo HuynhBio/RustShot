@@ -340,3 +340,150 @@ unsafe fn extract_ximage_bgra(ximg: &XImage, target: Rect) -> Result<RawImage, i
     ))
 }
 
+type XQueryTreeFn = unsafe extern "C" fn(
+    *mut c_void,
+    c_ulong,
+    *mut c_ulong,
+    *mut c_ulong,
+    *mut *mut c_ulong,
+    *mut c_uint,
+) -> c_int;
+type XTranslateCoordinatesFn = unsafe extern "C" fn(
+    *mut c_void,
+    c_ulong,
+    c_ulong,
+    c_int,
+    c_int,
+    *mut c_int,
+    *mut c_int,
+    *mut c_ulong,
+) -> c_int;
+type XGetInputFocusFn = unsafe extern "C" fn(*mut c_void, *mut c_ulong, *mut c_int) -> c_int;
+type XFreeFn = unsafe extern "C" fn(*mut c_void) -> c_int;
+
+const IS_VIEWABLE: c_int = 2;
+
+unsafe fn query_x11_window_rect(
+    dpy: *mut c_void,
+    root: c_ulong,
+    win: c_ulong,
+    get_attrs: XGetWindowAttributesFn,
+    translate: XTranslateCoordinatesFn,
+) -> Option<Rect> {
+    let mut attrs: XWindowAttributes = core::mem::zeroed();
+    if get_attrs(dpy, win, &mut attrs) == 0 || attrs.map_state != IS_VIEWABLE {
+        return None;
+    }
+    if attrs.width < 24 || attrs.height < 24 {
+        return None;
+    }
+    let mut rx: c_int = 0;
+    let mut ry: c_int = 0;
+    let mut child: c_ulong = 0;
+    if translate(dpy, win, root, 0, 0, &mut rx, &mut ry, &mut child) == 0 {
+        return None;
+    }
+    Some(Rect::new(rx, ry, attrs.width as u32, attrs.height as u32))
+}
+
+/// Enumerates viewable top-level X11 windows in top-to-bottom Z-order.
+pub fn enumerate_windows() -> Vec<Rect> {
+    let Ok(x11) = DynLib::open_any(&[b"libX11.so.6\0", b"libX11.so\0"]) else {
+        return Vec::new();
+    };
+    // SAFETY: Standard libX11 query sequence; frees returned window list and closes display.
+    unsafe {
+        let Ok(x_open): Result<XOpenDisplayFn, _> = x11.symbol(b"XOpenDisplay\0") else {
+            return Vec::new();
+        };
+        let Ok(x_close): Result<XCloseDisplayFn, _> = x11.symbol(b"XCloseDisplay\0") else {
+            return Vec::new();
+        };
+        let Ok(x_root): Result<XDefaultRootWindowFn, _> = x11.symbol(b"XDefaultRootWindow\0")
+        else {
+            return Vec::new();
+        };
+        let Ok(x_attrs): Result<XGetWindowAttributesFn, _> =
+            x11.symbol(b"XGetWindowAttributes\0")
+        else {
+            return Vec::new();
+        };
+        let Ok(x_tree): Result<XQueryTreeFn, _> = x11.symbol(b"XQueryTree\0") else {
+            return Vec::new();
+        };
+        let Ok(x_translate): Result<XTranslateCoordinatesFn, _> =
+            x11.symbol(b"XTranslateCoordinates\0")
+        else {
+            return Vec::new();
+        };
+        let Ok(x_free): Result<XFreeFn, _> = x11.symbol(b"XFree\0") else {
+            return Vec::new();
+        };
+
+        let dpy = x_open(ptr::null());
+        if dpy.is_null() {
+            return Vec::new();
+        }
+        let root = x_root(dpy);
+        let mut root_ret: c_ulong = 0;
+        let mut parent_ret: c_ulong = 0;
+        let mut children: *mut c_ulong = ptr::null_mut();
+        let mut nchildren: c_uint = 0;
+        let mut out = Vec::new();
+
+        if x_tree(
+            dpy,
+            root,
+            &mut root_ret,
+            &mut parent_ret,
+            &mut children,
+            &mut nchildren,
+        ) != 0
+            && !children.is_null()
+        {
+            let slice = core::slice::from_raw_parts(children, nchildren as usize);
+            // XQueryTree returns bottom-to-top; iterate in reverse for top-to-bottom Z-order.
+            for &win in slice.iter().rev() {
+                if let Some(r) = query_x11_window_rect(dpy, root, win, x_attrs, x_translate) {
+                    out.push(r);
+                }
+            }
+            let _ = x_free(children.cast::<c_void>());
+        }
+
+        x_close(dpy);
+        out
+    }
+}
+
+/// Returns the bounding rect of the currently focused X11 window (fallback: topmost window).
+pub fn active_window_rect() -> Option<Rect> {
+    let x11 = DynLib::open_any(&[b"libX11.so.6\0", b"libX11.so\0"]).ok()?;
+    // SAFETY: Standard libX11 input focus query with cleanup.
+    unsafe {
+        let x_open: XOpenDisplayFn = x11.symbol(b"XOpenDisplay\0").ok()?;
+        let x_close: XCloseDisplayFn = x11.symbol(b"XCloseDisplay\0").ok()?;
+        let x_root: XDefaultRootWindowFn = x11.symbol(b"XDefaultRootWindow\0").ok()?;
+        let x_attrs: XGetWindowAttributesFn = x11.symbol(b"XGetWindowAttributes\0").ok()?;
+        let x_translate: XTranslateCoordinatesFn =
+            x11.symbol(b"XTranslateCoordinates\0").ok()?;
+        let x_focus: XGetInputFocusFn = x11.symbol(b"XGetInputFocus\0").ok()?;
+
+        let dpy = x_open(ptr::null());
+        if dpy.is_null() {
+            return None;
+        }
+        let root = x_root(dpy);
+        let mut focus_win: c_ulong = 0;
+        let mut revert_to: c_int = 0;
+        let _ = x_focus(dpy, &mut focus_win, &mut revert_to);
+        let rect = if focus_win > 1 && focus_win != root {
+            query_x11_window_rect(dpy, root, focus_win, x_attrs, x_translate)
+        } else {
+            None
+        };
+        x_close(dpy);
+        rect.or_else(|| enumerate_windows().into_iter().next())
+    }
+}
+
