@@ -29,8 +29,9 @@ RustShot/
 ├── rust-toolchain.toml       # Ghim Rust Nightly + component `rust-src` ổn định
 ├── Cargo.toml                # Workspace root & profile `release` / `release-min`
 ├── scripts/
-│   ├── build.ps1             # Script kiểm tra phụ thuộc & build tự động cho Windows
-│   └── build.sh              # Script kiểm tra phụ thuộc & build tự động cho Linux
+│   ├── build.ps1              # Script kiểm tra phụ thuộc & build tự động cho Windows
+│   ├── build.sh               # Script kiểm tra phụ thuộc & build tự động cho Linux
+│   └── install-deps-linux.sh  # Script phát hiện distro & cài phụ thuộc Linux còn thiếu
 └── crates/
     ├── shot-core/            # `#![no_std]` + `alloc`, `#![forbid(unsafe_code)]`, 0 phụ thuộc OS
     │                         # (State, DirtyRect, SDF 2D rasterizer, Pixelate/Blur, Toolbar, GIF LZW, INI)
@@ -69,8 +70,13 @@ RustShot/
     - **X11:** Chụp trực tiếp qua `XShmGetImage` / `XGetImage`.
     - Truyền luồng sang `ffmpeg` (H.264 + âm thanh **PipeWire / PulseAudio** AAC); nếu thiếu `ffmpeg` sẽ tự động fallback mượt sang bộ mã hóa **GIF89a + LZW** tích hợp sẵn trong `shot-core`.
 
-### Tương thích Linux DE / WM (Wayland & X11)
-- **Chụp cửa sổ bấm 1 chạm (`RustShot window`):** Hỗ trợ đầy đủ không bật hộp thoại chụp ảnh hệ điều hành trên **Cinnamon** (`SelectWindow`), **KDE Plasma Wayland** (`spectacle -u -w -b -n`), **Hyprland / Sway** (`hyprctl` / `swaymsg`), **mọi DE/WM X11** (`XGrabPointer`), và tự nhận diện khung cửa sổ từ ảnh nền thuần `#![no_std]` (`detect_window_rects`) trên **GNOME Wayland**.
+### Tương thích Linux DE / WM (Native Wayland + Dự phòng XWayland/X11)
+- **Hỗ trợ Wayland thuần toàn diện (không cần XWayland) + tự động dự phòng XWayland/X11:**
+  - **Lớp phủ chụp ảnh (Overlay):** Thuần Wayland qua `zwlr_layer_shell_v1` (Hyprland, Sway, KDE Plasma 6, COSMIC, River, LabWC, Niri) và `xdg_shell` fullscreen (GNOME, Cinnamon), kèm `wp_viewporter` (HiDPI sắc nét) và nhập tiếng Việt UTF-8 qua `libxkbcommon.so.0`.
+  - **Clipboard thuần Wayland:** Hỗ trợ `ext_data_control_manager_v1` và `zwlr_data_control_manager_v1` (kèm tự động dự phòng XWayland/X11).
+  - **Chụp đa màn hình Wayland:** Tự động ghép tọa độ nhiều màn hình qua `zwlr_screencopy_manager_v1` + `zxdg_output_manager_v1`.
+  - **Giao diện nổi & Quay màn hình thuần Wayland:** Cửa sổ **Settings Bar**, **Mode Picker Bar**, **Pin Window** (hỗ trợ kéo thả + cuộn chuột phóng to/thu nhỏ qua `wp_viewporter`) và **Khung quay Click-Through** (`zwlr_layer_shell_v1` + `wl_surface::set_input_region` rỗng) đều chạy thuần Wayland với góc bo tròn trong suốt SDF premultiplied alpha (`WL_SHM_FORMAT_ARGB8888`), và tự động cắt góc bo tròn bằng X11 SHAPE (`XShapeCombineRectangles`) khi chạy trên X11/XWayland.
+- **Chụp cửa sổ bấm 1 chạm (`RustShot window`):** Hỗ trợ đầy đủ không bật hộp thoại chụp ảnh hệ điều hành trên **Cinnamon** (`SelectWindow`), **KDE Plasma Wayland** (`spectacle -u -w -b -n`), **Hyprland / Sway** (`hyprctl` / `swaymsg`), **mọi DE/WM X11** (`XGrabPointer`), và thuật toán nhận diện cửa sổ thuần `#![no_std]` (`detect_window_rects`) loại bỏ bóng đổ mềm & bám khít góc bo tròn trên **GNOME Wayland**.
 - **Thư mục lưu mặc định:** Khi `save_dir` trong `rustshot.ini` để trống, ảnh/video mặc định lưu vào **`~/Pictures`** (Linux) hoặc **`%USERPROFILE%\Pictures`** (Windows) và in rõ đường dẫn file ra `stdout`.
 
 ### Cài đặt gọn nhẹ & Đa ngôn ngữ

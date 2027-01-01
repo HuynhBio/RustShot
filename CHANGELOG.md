@@ -15,6 +15,10 @@ Phiên bản phát hành đầu tiên của **RustShot** — công cụ chụp m
   - Windows: DXGI Desktop Duplication (kèm fallback BitBlt) và xuất PNG qua WIC (`windowscodecs.dll`).
   - Linux: tải động (`dlopen`) Wayland (`zwlr_screencopy`, `org.cinnamon.Screenshot`, KDE `spectacle -f -b -n`, và `org.freedesktop.portal.Screenshot` qua `libdbus-1.so.3` + tự dọn file tạm portal), X11 (`XShmGetImage` / `XGetImage`) và `libpng` (mã hóa & giải mã BGRA).
   - Hỗ trợ chuẩn tọa độ âm trên đa màn hình và tỷ lệ HiDPI.
+- **Hỗ trợ Native Wayland toàn diện (tự động giữ XWayland/X11 làm dự phòng):**
+  - **Clipboard & Đa màn hình Wayland:** Hỗ trợ clipboard thuần Wayland qua `ext_data_control_manager_v1` / `zwlr_data_control_manager_v1` (tự động dự phòng XWayland) và chụp ghép nhiều màn hình qua `zwlr_screencopy_manager_v1` + `zxdg_output_manager_v1`.
+  - **Lớp phủ chụp ảnh (Overlay) thuần Wayland (`overlay_wayland.rs`):** Dùng `zwlr_layer_shell_v1` (wlroots/KDE/COSMIC) và `xdg_shell` fullscreen (GNOME/Cinnamon), hỗ trợ `wp_viewporter` HiDPI và nhập phím tiếng Việt UTF-8 qua `dlopen("libxkbcommon.so.0")`.
+  - **Toàn bộ cửa sổ UI nổi & Khung quay thuần Wayland (`ui_wayland.rs`):** Cửa sổ Cài đặt (`Settings Bar`), thanh chọn chế độ (`Mode Picker`), cửa sổ ghim ảnh (`Pin Window` + cuộn chuột zoom qua `wp_viewporter`), và khung viền quay click-through (`zwlr_layer_shell_v1` + `wl_surface::set_input_region` rỗng) + thanh điều khiển quay nổi.
 - **Đa chế độ chụp & Chụp riêng 1 cửa sổ đa DE/WM:**
   - Chọn vùng tương tác (`gui`), chụp toàn màn hình (`full` / `Ctrl+A`), chụp theo chỉ số màn hình (`screen [index]`), chụp riêng 1 cửa sổ (`window`).
   - Hỗ trợ bấm 1 chạm chọn cửa sổ không bật hộp thoại hệ thống trên Windows, Cinnamon (`SelectWindow` + `ScreenshotWindowById`), KDE Plasma Wayland (`spectacle -u -w -b -n`), Hyprland (`hyprctl clients -j`), Sway (`swaymsg -t get_tree`), mọi DE/WM X11 (`XGrabPointer` + `XGrabKeyboard`), và tự nhận diện khung cửa sổ thuần `#![no_std]` từ ảnh nền (`detect_window_rects`) cho GNOME Wayland.
@@ -64,9 +68,11 @@ Phiên bản phát hành đầu tiên của **RustShot** — công cụ chụp m
   - Sửa lỗi giải mã `libpng` (`PNG_FORMAT_BGRA = 0x13`), xóa ngay file ảnh fullscreen tạm do `xdg-desktop-portal-gnome` tạo ra, và đặt thư mục lưu mặc định sang `~/Pictures` / `%USERPROFILE%\Pictures` khi `save_dir` rỗng.
   - Bổ sung đường dẫn Noto variable font (`NotoSans[wdth,wght].ttf`) và tự động quét `/usr/share/fonts` trong `freetype.rs` để thanh Settings/Mode Bar hiển thị chữ sắc nét trên KDE/Arch/Debian.
   - Ngăn `XQueryTree` của XWayland làm nhiễu danh sách cửa sổ trên Wayland và xử lý chuẩn phím `Esc` hủy sạch khi chọn cửa sổ.
+  - **Sửa lỗi góc bo tròn trên Linux (Wayland & X11):** Áp dụng mặt nạ bo tròn SDF premultiplied alpha (`apply_rounded_window_mask_premul`) cho `WL_SHM_FORMAT_ARGB8888` trên Wayland và cắt bo góc bằng X11 SHAPE extension (`XShapeCombineRectangles` qua `libXext.so.6`) cho các cửa sổ nổi X11/XWayland.
+  - **Cải tiến nhận diện cửa sổ trên GNOME Wayland (`detect_window_rects`):** Chuyển sang quét bước nhảy sắc 1px ở mọi hàng/cột, xếp hạng theo `độ sắc × độ dài`, khớp hướng góc bo tròn 12–16px của GTK4/Libadwaita và tinh chỉnh thu gọn mép vào viền thật (`refine_rect`) để loại bỏ bóng đổ mềm 20–30px.
 
 ### Kiến trúc & Build (Build & Tooling)
 - Ghim phiên bản Rust Nightly ổn định trong `rust-toolchain.toml` (`nightly-2026-12-29` + `rust-src`) và bổ sung alias `cargo check-linux` trong `.cargo/config.toml`.
-- Bổ sung bộ script tự động kiểm tra phụ thuộc, xác minh chính sách Zero-Bloat, chạy unit test và build `release-min` cho cả Windows (`scripts/build.ps1`) và Linux (`scripts/build.sh`, cấp sẵn quyền thực thi `100755`, tự tìm `/sbin/ldconfig` trên Debian, kiểm tra `ffmpeg/libx264`, `libdbus-1`, `gst-launch-1.0 + pipewiresrc`, highlight cảnh báo màu ANSI kèm khung tóm tắt phụ thuộc còn thiếu).
+- Bổ sung bộ script tự động kiểm tra phụ thuộc, xác minh chính sách Zero-Bloat, chạy unit test và build `release-min` cho cả Windows (`scripts/build.ps1`), Linux (`scripts/build.sh`, cấp sẵn quyền thực thi `100755`, tự tìm `/sbin/ldconfig` trên Debian, kiểm tra `ffmpeg/libx264`, `libdbus-1`, `gst-launch-1.0 + pipewiresrc`, highlight cảnh báo màu ANSI kèm khung tóm tắt phụ thuộc còn thiếu) và script tự động phát hiện distro + cài đặt phụ thuộc còn thiếu trên Linux (`scripts/install-deps-linux.sh`, hỗ trợ apt/pacman/dnf/zypper/apk/xbps/eopkg/emerge Gentoo).
 - Bổ sung tài liệu hướng dẫn chi tiết bằng tiếng Việt ([README.md](README.md)).
 
