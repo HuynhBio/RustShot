@@ -236,10 +236,8 @@ File đầu ra (`release-min`): `target-min\x86_64-pc-windows-msvc\release-min\R
 #### Linux (Bash)
 
 ```bash
-# Cấp quyền chạy script (chỉ cần làm 1 lần)
-chmod +x scripts/build.sh
-
 # Build bản tối ưu dung lượng siêu nhẹ (profile release-min)
+# (scripts/build.sh đã được cấp sẵn quyền thực thi 755 trong Git)
 ./scripts/build.sh
 
 # Chỉ kiểm tra môi trường, thư viện dlopen và chính sách Zero-Bloat
