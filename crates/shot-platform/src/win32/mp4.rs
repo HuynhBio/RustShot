@@ -34,10 +34,20 @@ const MF_MT_FRAME_SIZE: GUID = GUID::from_u128(0x1652c33d_d6b2_4012_b834_7203084
 const MF_MT_FRAME_RATE: GUID = GUID::from_u128(0xc459a2e8_3d2c_4e44_b132_fee5156c7bb0);
 const MF_MT_PIXEL_ASPECT_RATIO: GUID = GUID::from_u128(0xc6376a1e_8d0a_4027_be45_6d9a0ad39bb6);
 const MF_MT_MPEG2_PROFILE: GUID = GUID::from_u128(0xad76a80b_2d5c_4e0b_b375_64e520137036);
+const MF_MT_AUDIO_NUM_CHANNELS: GUID = GUID::from_u128(0x37e48bf5_645e_4c5b_89de_ada9e29b696a);
+const MF_MT_AUDIO_SAMPLES_PER_SECOND: GUID =
+    GUID::from_u128(0x5faeeae7_0290_4c31_9e8a_c534f68d9dba);
+const MF_MT_AUDIO_AVG_BYTES_PER_SECOND: GUID =
+    GUID::from_u128(0x1aab75c8_cfef_451c_ab95_ac034b8e1731);
+const MF_MT_AUDIO_BLOCK_ALIGNMENT: GUID = GUID::from_u128(0x322de230_9eeb_43bd_ab7a_ff412251541d);
+const MF_MT_AUDIO_BITS_PER_SAMPLE: GUID = GUID::from_u128(0xf2deb57f_40fa_4764_aa33_ed4f2d1ff669);
 
 const MF_MEDIA_TYPE_VIDEO: GUID = GUID::from_u128(0x73646976_0000_0010_8000_00aa00389b71);
+const MF_MEDIA_TYPE_AUDIO: GUID = GUID::from_u128(0x73647561_0000_0010_8000_00aa00389b71);
 const MF_VIDEO_FORMAT_H264: GUID = GUID::from_u128(0x34363248_0000_0010_8000_00aa00389b71);
 const MF_VIDEO_FORMAT_NV12: GUID = GUID::from_u128(0x3231564e_0000_0010_8000_00aa00389b71);
+const MF_AUDIO_FORMAT_PCM: GUID = GUID::from_u128(0x00000001_0000_0010_8000_00aa00389b71);
+const MF_AUDIO_FORMAT_AAC: GUID = GUID::from_u128(0x00001610_0000_0010_8000_00aa00389b71);
 
 const MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS: GUID =
     GUID::from_u128(0xa634a91c_822b_41b9_a494_4de4643612b0);
@@ -140,6 +150,7 @@ impl Drop for DllGuard {
 pub struct MfMp4Writer {
     writer: ComPtr<IMFSinkWriterVtbl>,
     stream_index: u32,
+    audio_stream_index: Option<u32>,
     width: u32,
     height: u32,
     frame_duration_100ns: i64,
@@ -155,8 +166,8 @@ pub struct MfMp4Writer {
 }
 
 impl MfMp4Writer {
-    /// Creates a new hardware-accelerated H.264 `.mp4` writer for `region` (aligned to even W×H).
-    pub fn new(output_path: &str, region: Rect, fps: u32) -> Result<Self, i32> {
+    /// Creates a new hardware-accelerated H.264 `.mp4` writer (with optional 48kHz AAC audio).
+    pub fn new(output_path: &str, region: Rect, fps: u32, enable_audio: bool) -> Result<Self, i32> {
         let even = align_even_rect(region).ok_or(err::ERR_INVALID_ARG)?;
         let w = even.w;
         let h = even.h;
@@ -325,6 +336,105 @@ impl MfMp4Writer {
                 return Err(hr);
             }
 
+            // Optional AAC audio stream (48 kHz, stereo, 16-bit PCM input -> 128 kbps AAC output).
+            let mut audio_stream_index: Option<u32> = None;
+            if enable_audio {
+                let mut a_out_raw: *mut c_void = ptr::null_mut();
+                if create_media_type(&mut a_out_raw) >= 0 {
+                    if let Some(a_out) = ComPtr::<IMFAttributesVtbl>::from_raw(a_out_raw) {
+                        let mut a_in_raw: *mut c_void = ptr::null_mut();
+                        if create_media_type(&mut a_in_raw) >= 0 {
+                            if let Some(a_in) = ComPtr::<IMFAttributesVtbl>::from_raw(a_in_raw) {
+                                let out_ok = (a_out.vtbl().set_guid)(
+                                    a_out.as_raw(),
+                                    &MF_MT_MAJOR_TYPE,
+                                    &MF_MEDIA_TYPE_AUDIO,
+                                ) >= 0
+                                    && (a_out.vtbl().set_guid)(
+                                        a_out.as_raw(),
+                                        &MF_MT_SUBTYPE,
+                                        &MF_AUDIO_FORMAT_AAC,
+                                    ) >= 0
+                                    && (a_out.vtbl().set_uint32)(
+                                        a_out.as_raw(),
+                                        &MF_MT_AUDIO_BITS_PER_SAMPLE,
+                                        16,
+                                    ) >= 0
+                                    && (a_out.vtbl().set_uint32)(
+                                        a_out.as_raw(),
+                                        &MF_MT_AUDIO_SAMPLES_PER_SECOND,
+                                        48_000,
+                                    ) >= 0
+                                    && (a_out.vtbl().set_uint32)(
+                                        a_out.as_raw(),
+                                        &MF_MT_AUDIO_NUM_CHANNELS,
+                                        2,
+                                    ) >= 0
+                                    && (a_out.vtbl().set_uint32)(
+                                        a_out.as_raw(),
+                                        &MF_MT_AUDIO_AVG_BYTES_PER_SECOND,
+                                        16_000, // 128 kbps
+                                    ) >= 0;
+
+                                let in_ok = (a_in.vtbl().set_guid)(
+                                    a_in.as_raw(),
+                                    &MF_MT_MAJOR_TYPE,
+                                    &MF_MEDIA_TYPE_AUDIO,
+                                ) >= 0
+                                    && (a_in.vtbl().set_guid)(
+                                        a_in.as_raw(),
+                                        &MF_MT_SUBTYPE,
+                                        &MF_AUDIO_FORMAT_PCM,
+                                    ) >= 0
+                                    && (a_in.vtbl().set_uint32)(
+                                        a_in.as_raw(),
+                                        &MF_MT_AUDIO_BITS_PER_SAMPLE,
+                                        16,
+                                    ) >= 0
+                                    && (a_in.vtbl().set_uint32)(
+                                        a_in.as_raw(),
+                                        &MF_MT_AUDIO_SAMPLES_PER_SECOND,
+                                        48_000,
+                                    ) >= 0
+                                    && (a_in.vtbl().set_uint32)(
+                                        a_in.as_raw(),
+                                        &MF_MT_AUDIO_NUM_CHANNELS,
+                                        2,
+                                    ) >= 0
+                                    && (a_in.vtbl().set_uint32)(
+                                        a_in.as_raw(),
+                                        &MF_MT_AUDIO_BLOCK_ALIGNMENT,
+                                        4,
+                                    ) >= 0
+                                    && (a_in.vtbl().set_uint32)(
+                                        a_in.as_raw(),
+                                        &MF_MT_AUDIO_AVG_BYTES_PER_SECOND,
+                                        192_000,
+                                    ) >= 0;
+
+                                if out_ok && in_ok {
+                                    let mut a_idx: u32 = 0;
+                                    if (writer.vtbl().add_stream)(
+                                        writer.as_raw(),
+                                        a_out.as_raw(),
+                                        &mut a_idx,
+                                    ) >= 0
+                                        && (writer.vtbl().set_input_media_type)(
+                                            writer.as_raw(),
+                                            a_idx,
+                                            a_in.as_raw(),
+                                            ptr::null_mut(),
+                                        ) >= 0
+                                    {
+                                        audio_stream_index = Some(a_idx);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
             let hr = (writer.vtbl().begin_writing)(writer.as_raw());
             if hr < 0 {
                 return Err(hr);
@@ -339,6 +449,7 @@ impl MfMp4Writer {
             Ok(Self {
                 writer,
                 stream_index,
+                audio_stream_index,
                 width: w,
                 height: h,
                 frame_duration_100ns: 10_000_000i64 / (safe_fps as i64),
@@ -358,6 +469,78 @@ impl MfMp4Writer {
     #[inline]
     pub const fn frame_count(&self) -> u64 {
         self.frame_count
+    }
+
+    #[inline]
+    pub const fn has_audio_stream(&self) -> bool {
+        self.audio_stream_index.is_some()
+    }
+
+    /// Submits stereo 16-bit 48 kHz PCM audio samples with synchronized 100ns timestamp to AAC stream.
+    pub fn push_audio_pcm_i16(&mut self, samples: &[i16], timestamp_100ns: i64) -> Result<(), i32> {
+        let Some(a_idx) = self.audio_stream_index else {
+            return Ok(());
+        };
+        let stereo_frames = samples.len() / 2;
+        if stereo_frames == 0 {
+            return Ok(());
+        }
+        let byte_len_usize = stereo_frames
+            .checked_mul(4)
+            .ok_or(err::ERR_INVALID_ARG)?;
+        let byte_len = u32::try_from(byte_len_usize).map_err(|_| err::ERR_INVALID_ARG)?;
+        let duration_100ns = ((stereo_frames as i64).saturating_mul(10_000_000)) / 48_000;
+
+        // SAFETY: Allocates MF buffer + sample, copies PCM bytes, submits to `IMFSinkWriter`,
+        // and drops both COM objects immediately via `ComPtr`.
+        unsafe {
+            let mut buf_raw: *mut c_void = ptr::null_mut();
+            let hr = (self.create_buffer)(byte_len, &mut buf_raw);
+            if hr < 0 {
+                return Err(hr);
+            }
+            let buf = ComPtr::<IMFMediaBufferVtbl>::from_raw(buf_raw)
+                .ok_or(err::ERR_ENCODE_FAILED)?;
+
+            let mut dst: *mut u8 = ptr::null_mut();
+            let hr = (buf.vtbl().lock)(buf.as_raw(), &mut dst, ptr::null_mut(), ptr::null_mut());
+            if hr < 0 {
+                return Err(hr);
+            }
+            ptr::copy_nonoverlapping(samples.as_ptr().cast::<u8>(), dst, byte_len as usize);
+            let _ = (buf.vtbl().unlock)(buf.as_raw());
+            let hr = (buf.vtbl().set_current_length)(buf.as_raw(), byte_len);
+            if hr < 0 {
+                return Err(hr);
+            }
+
+            let mut sample_raw: *mut c_void = ptr::null_mut();
+            let hr = (self.create_sample)(&mut sample_raw);
+            if hr < 0 {
+                return Err(hr);
+            }
+            let sample =
+                ComPtr::<IMFSampleVtbl>::from_raw(sample_raw).ok_or(err::ERR_ENCODE_FAILED)?;
+
+            let hr = (sample.vtbl().add_buffer)(sample.as_raw(), buf.as_raw());
+            if hr < 0 {
+                return Err(hr);
+            }
+            let hr = (sample.vtbl().set_sample_time)(sample.as_raw(), timestamp_100ns);
+            if hr < 0 {
+                return Err(hr);
+            }
+            let hr = (sample.vtbl().set_sample_duration)(sample.as_raw(), duration_100ns);
+            if hr < 0 {
+                return Err(hr);
+            }
+
+            let hr = (self.writer.vtbl().write_sample)(self.writer.as_raw(), a_idx, sample.as_raw());
+            if hr < 0 {
+                return Err(hr);
+            }
+        }
+        Ok(())
     }
 
     /// Converts BGRA8888 (`width × height`) to NV12 and writes one hardware-encoded H.264 sample.
@@ -457,7 +640,7 @@ mod tests {
 
         // Pass ODD dimensions (65×49) to verify even-dimension alignment (64×48) end-to-end.
         let region = Rect::new(0, 0, 65, 49);
-        let mut writer = MfMp4Writer::new(&path_str, region, 30).expect("MF MP4 init failed");
+        let mut writer = MfMp4Writer::new(&path_str, region, 30, false).expect("MF MP4 init failed");
         let frame = vec![0xFFEA_580Cu32; 64 * 48];
         for i in 0..5i64 {
             writer
@@ -477,6 +660,34 @@ mod tests {
             data.windows(4).any(|w| w == b"moov"),
             "MP4 missing moov atom"
         );
+    }
+
+    #[test]
+    fn mf_mp4_encodes_video_plus_aac_audio_with_moov_atom() {
+        let mut path = std::env::temp_dir();
+        path.push("rustshot_mf_av_unit_test.mp4");
+        let path_str = path.to_string_lossy().into_owned();
+        let _ = std::fs::remove_file(&path);
+
+        let region = Rect::new(0, 0, 64, 48);
+        let mut writer = MfMp4Writer::new(&path_str, region, 30, true).expect("MF AV init failed");
+        assert!(writer.has_audio_stream(), "AAC audio stream was not attached");
+
+        let frame = vec![0xFF28_2C34u32; 64 * 48];
+        // 1600 stereo frames = 33.33 ms at 48 kHz (matches 30 FPS video frame duration).
+        let pcm = vec![0i16; 1600 * 2];
+        for i in 0..5i64 {
+            let pts = i * (10_000_000 / 30);
+            writer.push_frame_bgra(&frame, pts).expect("MF video sample failed");
+            writer.push_audio_pcm_i16(&pcm, pts).expect("MF audio sample failed");
+        }
+        writer.finish().expect("MF AV Finalize failed");
+
+        let data = std::fs::read(&path).expect("output av mp4 missing");
+        let _ = std::fs::remove_file(&path);
+        assert!(data.len() > 512, "AV MP4 output too small: {} bytes", data.len());
+        assert!(data.windows(4).any(|w| w == b"ftyp"));
+        assert!(data.windows(4).any(|w| w == b"moov"));
     }
 }
 

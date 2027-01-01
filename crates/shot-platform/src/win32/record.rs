@@ -37,6 +37,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP, WS_VISIBLE,
 };
 
+use super::audio::{WasapiAudioCapture, AUDIO_SAMPLE_RATE};
 use super::capture::capture_bitblt;
 use super::io::{monotonic_micros, write_file_bytes};
 use super::mp4::MfMp4Writer;
@@ -77,12 +78,18 @@ enum ActiveEncoder {
 }
 
 impl ActiveEncoder {
-    fn open(base_no_ext: &str, region: Rect, format: RecordFormat, fps: u32) -> Self {
+    fn open(
+        base_no_ext: &str,
+        region: Rect,
+        format: RecordFormat,
+        fps: u32,
+        enable_audio: bool,
+    ) -> Self {
         if format == RecordFormat::Mp4 {
             let mut mp4_path = String::with_capacity(base_no_ext.len() + 4);
             mp4_path.push_str(base_no_ext);
             mp4_path.push_str(".mp4");
-            if let Ok(writer) = MfMp4Writer::new(&mp4_path, region, fps) {
+            if let Ok(writer) = MfMp4Writer::new(&mp4_path, region, fps, enable_audio) {
                 return Self::Mp4 {
                     writer,
                     path: mp4_path,
@@ -95,6 +102,19 @@ impl ActiveEncoder {
         Self::Gif {
             writer: GifEncoder::new(region.w as u16, region.h as u16),
             path: gif_path,
+        }
+    }
+
+    fn has_audio_stream(&self) -> bool {
+        match self {
+            Self::Mp4 { writer, .. } => writer.has_audio_stream(),
+            Self::Gif { .. } => false,
+        }
+    }
+
+    fn push_audio(&mut self, samples: &[i16], pts_100ns: i64) {
+        if let Self::Mp4 { writer, .. } = self {
+            let _ = writer.push_audio_pcm_i16(samples, pts_100ns);
         }
     }
 
@@ -144,6 +164,8 @@ struct RecCtx {
     req_fps: u32,
     session: RecordSessionState,
     encoder: Option<ActiveEncoder>,
+    audio: Option<WasapiAudioCapture>,
+    audio_mix_buf: Vec<i16>,
     bar_buf: Vec<u32>,
 }
 
@@ -154,13 +176,20 @@ unsafe fn begin_recording(hwnd: HWND, ctx: &mut RecCtx) {
     } else {
         want_fmt.default_fps()
     };
-    let mut enc = ActiveEncoder::open(&ctx.base_no_ext, ctx.region, want_fmt, fps);
+    let audio = if want_fmt == RecordFormat::Mp4 && ctx.session.has_audio() {
+        WasapiAudioCapture::open(ctx.session.capture_system_audio, ctx.session.capture_mic)
+    } else {
+        None
+    };
+    let enable_audio = audio.is_some();
+    let mut enc = ActiveEncoder::open(&ctx.base_no_ext, ctx.region, want_fmt, fps, enable_audio);
     let actual_fmt = enc.actual_format();
     ctx.session.format = actual_fmt;
     ctx.session.start_recording(monotonic_micros(), if actual_fmt == want_fmt { fps } else { 0 });
     if let Ok(first) = capture_bitblt(ctx.region) {
         enc.push_frame(&first.pixels, 0, ctx.session.gif_delay_cs());
     }
+    ctx.audio = if actual_fmt == RecordFormat::Mp4 { audio } else { None };
     ctx.encoder = Some(enc);
     SetTimer(hwnd, TIMER_ID, ctx.session.frame_interval_ms(), None);
     InvalidateRect(hwnd, ptr::null(), 0);
@@ -328,8 +357,35 @@ unsafe extern "system" fn bar_wnd_proc(
                     if ctx.session.phase == RecordPhase::Idle {
                         InvalidateRect(hwnd, ptr::null(), 0);
                     } else {
+                        ctx.audio = None;
                         ctx.encoder = None;
                         begin_recording(hwnd, ctx);
+                    }
+                }
+                RecBarHit::ToggleSystemAudio => {
+                    if ctx.session.phase == RecordPhase::Idle {
+                        ctx.session.toggle_system_audio();
+                        InvalidateRect(hwnd, ptr::null(), 0);
+                    } else if ctx.encoder.as_ref().is_some_and(ActiveEncoder::has_audio_stream) {
+                        ctx.session.toggle_system_audio();
+                        ctx.audio = WasapiAudioCapture::open(
+                            ctx.session.capture_system_audio,
+                            ctx.session.capture_mic,
+                        );
+                        InvalidateRect(hwnd, ptr::null(), 0);
+                    }
+                }
+                RecBarHit::ToggleMic => {
+                    if ctx.session.phase == RecordPhase::Idle {
+                        ctx.session.toggle_mic();
+                        InvalidateRect(hwnd, ptr::null(), 0);
+                    } else if ctx.encoder.as_ref().is_some_and(ActiveEncoder::has_audio_stream) {
+                        ctx.session.toggle_mic();
+                        ctx.audio = WasapiAudioCapture::open(
+                            ctx.session.capture_system_audio,
+                            ctx.session.capture_mic,
+                        );
+                        InvalidateRect(hwnd, ptr::null(), 0);
                     }
                 }
                 RecBarHit::PauseResume => {
@@ -337,6 +393,9 @@ unsafe extern "system" fn bar_wnd_proc(
                         begin_recording(hwnd, ctx);
                     } else {
                         ctx.session.toggle_pause(monotonic_micros());
+                        if let Some(ref mut a) = ctx.audio {
+                            a.discard_all();
+                        }
                         InvalidateRect(hwnd, ptr::null(), 0);
                     }
                 }
@@ -350,12 +409,30 @@ unsafe extern "system" fn bar_wnd_proc(
         }
         WM_TIMER => {
             let now = monotonic_micros();
+            if ctx.session.phase == RecordPhase::Paused {
+                if let Some(ref mut a) = ctx.audio {
+                    a.discard_all();
+                }
+                return 0;
+            }
             if ctx.session.tick(now) {
                 if let Ok(frame) = capture_bitblt(ctx.region) {
                     let delay_cs = ctx.session.gif_delay_cs();
                     let elapsed_us = ctx.session.elapsed_us;
                     if let Some(ref mut enc) = ctx.encoder {
                         enc.push_frame(&frame.pixels, elapsed_us, delay_cs);
+                    }
+                }
+                // Drain & mix WASAPI loopback + mic audio on the exact same monotonic timeline.
+                if let Some(ref mut audio) = ctx.audio {
+                    let stereo_frames = audio.drain_mixed(&mut ctx.audio_mix_buf);
+                    if stereo_frames > 0 {
+                        let pts = ctx
+                            .session
+                            .next_audio_pts_100ns(stereo_frames as u64, AUDIO_SAMPLE_RATE);
+                        if let Some(ref mut enc) = ctx.encoder {
+                            enc.push_audio(&ctx.audio_mix_buf, pts);
+                        }
                     }
                 }
             }
@@ -394,13 +471,15 @@ pub fn run_recording_session(
         return Err(err::ERR_INVALID_ARG);
     }
 
-    // Start in `Idle` (Ready) so the user can choose `MP4` or `GIF` before starting capture.
+    // Start in `Idle` (Ready) so the user can choose `MP4`/`GIF` and audio before starting capture.
     let mut ctx = RecCtx {
         region,
         base_no_ext: String::from(output_base_no_ext),
         req_fps: fps,
         session: RecordSessionState::idle(initial_format),
         encoder: None,
+        audio: None,
+        audio_mix_buf: Vec::with_capacity(9600),
         bar_buf: vec![0xFF18_1A1Fu32; (REC_BAR_W as usize) * (REC_BAR_H as usize)],
     };
 
@@ -505,6 +584,8 @@ pub fn run_recording_session(
         }
     }
 
+    // Stop and release WASAPI audio endpoints BEFORE finalizing the MP4 container.
+    ctx.audio = None;
     match ctx.encoder.take() {
         Some(enc) => enc.finish(),
         None => Ok(None),

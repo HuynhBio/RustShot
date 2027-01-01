@@ -44,6 +44,9 @@ const XK_ESCAPE: c_ulong = 0xff1b;
 const XK_RETURN: c_ulong = 0xff0d;
 const XK_SPACE: c_ulong = 0x0020;
 const BORDER_PX: i32 = 2;
+const SIGPIPE: c_int = 13;
+const SIG_DFL: usize = 0;
+const SIG_IGN: usize = 1;
 
 #[repr(C)]
 struct PollFd {
@@ -171,10 +174,11 @@ extern "C" {
     fn write(fd: c_int, buf: *const c_void, count: usize) -> isize;
     fn close(fd: c_int) -> c_int;
     fn _exit(status: c_int) -> !;
-    fn execlp(file: *const c_char, arg0: *const c_char, ...) -> c_int;
+    fn execvp(file: *const c_char, argv: *const *const c_char) -> c_int;
+    fn signal(sig: c_int, handler: usize) -> usize;
 }
 
-/// RAII child-process pipe streaming raw BGRA frames to system `ffmpeg` for H.264 MP4 output.
+/// RAII child-process pipe streaming raw BGRA frames (plus optional PipeWire/PulseAudio) to `ffmpeg`.
 struct FfmpegPipe {
     pid: c_int,
     stdin_fd: c_int,
@@ -184,10 +188,19 @@ struct FfmpegPipe {
 }
 
 impl FfmpegPipe {
-    fn try_spawn(path: String, w: u32, h: u32, fps: u32) -> Option<Self> {
+    fn try_spawn(
+        path: String,
+        w: u32,
+        h: u32,
+        fps: u32,
+        want_sys_audio: bool,
+        want_mic: bool,
+    ) -> Option<Self> {
         let mut fds = [0 as c_int; 2];
-        // SAFETY: Standard POSIX pipe + fork + execlp("ffmpeg"); closes unused ends immediately.
+        // SAFETY: Standard POSIX pipe + fork + execvp("ffmpeg"); ignores SIGPIPE in parent so
+        // broken pipe returns EPIPE for graceful GIF fallback instead of terminating the process.
         unsafe {
+            let _ = signal(SIGPIPE, SIG_IGN);
             if pipe(fds.as_mut_ptr()) != 0 {
                 return None;
             }
@@ -198,6 +211,7 @@ impl FfmpegPipe {
                 return None;
             }
             if pid == 0 {
+                let _ = signal(SIGPIPE, SIG_DFL);
                 let _ = close(fds[1]);
                 let _ = dup2(fds[0], 0);
                 let _ = close(fds[0]);
@@ -223,36 +237,66 @@ impl FfmpegPipe {
                 out_arg.push_str(&path);
                 out_arg.push('\0');
 
-                let cmd = b"ffmpeg\0".as_ptr().cast::<c_char>();
-                execlp(
-                    cmd,
-                    cmd,
-                    b"-y\0".as_ptr().cast::<c_char>(),
-                    b"-loglevel\0".as_ptr().cast::<c_char>(),
-                    b"error\0".as_ptr().cast::<c_char>(),
-                    b"-f\0".as_ptr().cast::<c_char>(),
-                    b"rawvideo\0".as_ptr().cast::<c_char>(),
-                    b"-pix_fmt\0".as_ptr().cast::<c_char>(),
-                    b"bgra\0".as_ptr().cast::<c_char>(),
-                    b"-s\0".as_ptr().cast::<c_char>(),
-                    size_arg.as_ptr().cast::<c_char>(),
-                    b"-r\0".as_ptr().cast::<c_char>(),
-                    fps_arg.as_ptr().cast::<c_char>(),
-                    b"-i\0".as_ptr().cast::<c_char>(),
-                    b"pipe:0\0".as_ptr().cast::<c_char>(),
-                    b"-c:v\0".as_ptr().cast::<c_char>(),
-                    b"libx264\0".as_ptr().cast::<c_char>(),
-                    b"-preset\0".as_ptr().cast::<c_char>(),
-                    b"ultrafast\0".as_ptr().cast::<c_char>(),
-                    b"-tune\0".as_ptr().cast::<c_char>(),
-                    b"zerolatency\0".as_ptr().cast::<c_char>(),
-                    b"-pix_fmt\0".as_ptr().cast::<c_char>(),
-                    b"yuv420p\0".as_ptr().cast::<c_char>(),
-                    b"-movflags\0".as_ptr().cast::<c_char>(),
-                    b"+faststart\0".as_ptr().cast::<c_char>(),
-                    out_arg.as_ptr().cast::<c_char>(),
-                    ptr::null::<c_char>(),
-                );
+                let mut argv: alloc::vec::Vec<*const c_char> = alloc::vec::Vec::with_capacity(40);
+                let mut push = |s: &[u8]| argv.push(s.as_ptr().cast::<c_char>());
+                push(b"ffmpeg\0");
+                push(b"-y\0");
+                push(b"-loglevel\0");
+                push(b"error\0");
+                push(b"-f\0");
+                push(b"rawvideo\0");
+                push(b"-pix_fmt\0");
+                push(b"bgra\0");
+                push(b"-s\0");
+                push(size_arg.as_bytes());
+                push(b"-r\0");
+                push(fps_arg.as_bytes());
+                push(b"-i\0");
+                push(b"pipe:0\0");
+
+                // Optional PipeWire/PulseAudio inputs (`-f pulse`).
+                if want_sys_audio {
+                    push(b"-f\0");
+                    push(b"pulse\0");
+                    push(b"-i\0");
+                    push(b"@DEFAULT_MONITOR@\0");
+                }
+                if want_mic {
+                    push(b"-f\0");
+                    push(b"pulse\0");
+                    push(b"-i\0");
+                    push(b"default\0");
+                }
+                if want_sys_audio && want_mic {
+                    push(b"-filter_complex\0");
+                    push(b"[1:a][2:a]amix=inputs=2:duration=shortest[aout]\0");
+                    push(b"-map\0");
+                    push(b"0:v\0");
+                    push(b"-map\0");
+                    push(b"[aout]\0");
+                }
+                if want_sys_audio || want_mic {
+                    push(b"-c:a\0");
+                    push(b"aac\0");
+                    push(b"-b:a\0");
+                    push(b"128k\0");
+                    push(b"-shortest\0");
+                }
+
+                push(b"-c:v\0");
+                push(b"libx264\0");
+                push(b"-preset\0");
+                push(b"ultrafast\0");
+                push(b"-tune\0");
+                push(b"zerolatency\0");
+                push(b"-pix_fmt\0");
+                push(b"yuv420p\0");
+                push(b"-movflags\0");
+                push(b"+faststart\0");
+                push(out_arg.as_bytes());
+                argv.push(ptr::null());
+
+                execvp(b"ffmpeg\0".as_ptr().cast::<c_char>(), argv.as_ptr());
                 _exit(127);
             }
             let _ = close(fds[0]);
@@ -334,12 +378,21 @@ enum LinuxEncoder {
 }
 
 impl LinuxEncoder {
-    fn open(base_no_ext: &str, region: Rect, format: RecordFormat, fps: u32) -> Self {
+    fn open(
+        base_no_ext: &str,
+        region: Rect,
+        format: RecordFormat,
+        fps: u32,
+        want_sys: bool,
+        want_mic: bool,
+    ) -> Self {
         if format == RecordFormat::Mp4 {
             let mut mp4_path = String::with_capacity(base_no_ext.len() + 4);
             mp4_path.push_str(base_no_ext);
             mp4_path.push_str(".mp4");
-            if let Some(ff) = FfmpegPipe::try_spawn(mp4_path, region.w, region.h, fps) {
+            if let Some(ff) =
+                FfmpegPipe::try_spawn(mp4_path, region.w, region.h, fps, want_sys, want_mic)
+            {
                 return Self::Mp4(ff);
             }
         }
@@ -369,7 +422,7 @@ impl LinuxEncoder {
         };
         if fell_back {
             // Graceful fallback to built-in GIF if system `ffmpeg` is missing or exited with 127.
-            let mut gif = Self::open(base_no_ext, region, RecordFormat::Gif, 15);
+            let mut gif = Self::open(base_no_ext, region, RecordFormat::Gif, 15, false, false);
             if let Self::Gif { ref mut writer, .. } = gif {
                 writer.push_frame_bgra(pixels, delay_cs);
             }
@@ -474,7 +527,14 @@ pub fn run_recording_session(
         } else {
             want_fmt.default_fps()
         };
-        let mut e = LinuxEncoder::open(output_base_no_ext, region, want_fmt, use_fps);
+        let mut e = LinuxEncoder::open(
+            output_base_no_ext,
+            region,
+            want_fmt,
+            use_fps,
+            session.capture_system_audio,
+            session.capture_mic,
+        );
         let actual = e.actual_format();
         session.format = actual;
         session.start_recording(monotonic_micros(), if actual == want_fmt { use_fps } else { 0 });
@@ -651,6 +711,18 @@ pub fn run_recording_session(
                                         start_enc(&mut session, &mut enc);
                                     }
                                     needs_redraw = true;
+                                }
+                                RecBarHit::ToggleSystemAudio => {
+                                    if session.phase == RecordPhase::Idle {
+                                        session.toggle_system_audio();
+                                        needs_redraw = true;
+                                    }
+                                }
+                                RecBarHit::ToggleMic => {
+                                    if session.phase == RecordPhase::Idle {
+                                        session.toggle_mic();
+                                        needs_redraw = true;
+                                    }
                                 }
                                 RecBarHit::PauseResume => {
                                     if session.phase == RecordPhase::Idle {

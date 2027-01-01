@@ -1,5 +1,6 @@
 //! Windows `PlatformBackend` implementation and minimal Win32 I/O helpers.
 
+pub mod audio;
 pub mod capture;
 pub mod clipboard;
 mod com;

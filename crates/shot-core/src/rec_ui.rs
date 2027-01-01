@@ -9,7 +9,7 @@ use crate::toolbar::draw_ascii_5x7;
 use crate::{theme, Rect};
 
 /// Mini control bar logical dimensions at `dpi_scale = 1.0`.
-pub const REC_BAR_W: u32 = 212;
+pub const REC_BAR_W: u32 = 268;
 pub const REC_BAR_H: u32 = 34;
 
 const COL_REC_RED: u32 = 0xFFEF_4444;
@@ -137,40 +137,59 @@ pub enum RecordPhase {
     Finalizing,
 }
 
+/// Mixes `src` stereo 16-bit PCM samples into `dst` with saturating arithmetic (no clipping wrap).
+pub fn mix_pcm_i16_stereo(dst: &mut [i16], src: &[i16]) {
+    let n = dst.len().min(src.len());
+    for i in 0..n {
+        let sum = (dst[i] as i32) + (src[i] as i32);
+        dst[i] = sum.clamp(i16::MIN as i32, i16::MAX as i32) as i16;
+    }
+}
+
 /// Hit target inside the Floating Mini Control Bar.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RecBarHit {
     Drag,
     ToggleFormat,
+    ToggleSystemAudio,
+    ToggleMic,
     PauseResume,
     Stop,
 }
 
-/// Recording session state machine with monotonic microsecond frame pacing.
+/// Recording session state machine with monotonic microsecond frame pacing & A/V sync clock.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RecordSessionState {
     pub phase: RecordPhase,
     pub format: RecordFormat,
+    pub capture_system_audio: bool,
+    pub capture_mic: bool,
     pub target_fps: u32,
     pub elapsed_us: u64,
     pub last_tick_us: u64,
     pub next_frame_us: u64,
     pub frames_captured: u32,
+    pub audio_samples_written: u64,
+    pub last_audio_end_100ns: i64,
     pub hovered: Option<RecBarHit>,
 }
 
 impl RecordSessionState {
-    /// Creates a pre-record (`Idle`) session so the user can pick `MP4` or `GIF` before starting.
+    /// Creates a pre-record (`Idle`) session so the user can pick `MP4`/`GIF` and audio before starting.
     #[must_use]
     pub const fn idle(format: RecordFormat) -> Self {
         Self {
             phase: RecordPhase::Idle,
             format,
+            capture_system_audio: false,
+            capture_mic: false,
             target_fps: format.default_fps(),
             elapsed_us: 0,
             last_tick_us: 0,
             next_frame_us: 0,
             frames_captured: 0,
+            audio_samples_written: 0,
+            last_audio_end_100ns: 0,
             hovered: None,
         }
     }
@@ -188,6 +207,8 @@ impl RecordSessionState {
         self.last_tick_us = now_us;
         self.next_frame_us = now_us;
         self.frames_captured = 0;
+        self.audio_samples_written = 0;
+        self.last_audio_end_100ns = 0;
     }
 
     /// Creates a new recording session (starts immediately in `Recording` when `countdown_ms == 0`).
@@ -204,13 +225,60 @@ impl RecordSessionState {
         Self {
             phase,
             format,
+            capture_system_audio: false,
+            capture_mic: false,
             target_fps: safe_fps,
             elapsed_us: 0,
             last_tick_us: now_us,
             next_frame_us: now_us,
             frames_captured: 0,
+            audio_samples_written: 0,
+            last_audio_end_100ns: 0,
             hovered: None,
         }
+    }
+
+    /// Returns `true` if either System Audio or Microphone is enabled for MP4 capture.
+    #[inline]
+    #[must_use]
+    pub const fn has_audio(&self) -> bool {
+        self.capture_system_audio || self.capture_mic
+    }
+
+    /// Toggles System Audio loopback capture (muted by default).
+    pub fn toggle_system_audio(&mut self) {
+        if self.phase != RecordPhase::Finalizing {
+            self.capture_system_audio = !self.capture_system_audio;
+        }
+    }
+
+    /// Toggles Microphone capture (muted by default).
+    pub fn toggle_mic(&mut self) {
+        if self.phase != RecordPhase::Finalizing {
+            self.capture_mic = !self.capture_mic;
+        }
+    }
+
+    /// Computes strictly monotonic audio PTS (in 100ns units) anchored to the video `elapsed_us` timeline.
+    /// Automatically resyncs forward if silence or pause/resume causes drift `> 40 ms`, preventing A/V drift
+    /// while guaranteeing `IMFSinkWriter` never sees a backwards timestamp.
+    pub fn next_audio_pts_100ns(&mut self, stereo_frames: u64, sample_rate: u32) -> i64 {
+        let rate = sample_rate.max(1) as u128;
+        let video_pts_100ns = (self.elapsed_us as i64).saturating_mul(10);
+        let stream_pts_100ns =
+            ((self.audio_samples_written as u128 * 10_000_000u128) / rate) as i64;
+        let drift = (video_pts_100ns - stream_pts_100ns).abs();
+        let raw_pts = if drift > 400_000 {
+            self.audio_samples_written = ((self.elapsed_us as u128) * rate / 1_000_000u128) as u64;
+            video_pts_100ns
+        } else {
+            stream_pts_100ns
+        };
+        let pts = raw_pts.max(self.last_audio_end_100ns);
+        let dur_100ns = ((stereo_frames as u128 * 10_000_000u128) / rate) as i64;
+        self.last_audio_end_100ns = pts.saturating_add(dur_100ns);
+        self.audio_samples_written = self.audio_samples_written.saturating_add(stereo_frames);
+        pts
     }
 
     /// Frame interval in microseconds (`1_000_000 / target_fps`).
@@ -309,7 +377,7 @@ impl RecordSessionState {
         ]
     }
 
-    /// Hit-tests local coordinates `(x, y)` inside the `212×34` Mini Control Bar.
+    /// Hit-tests local coordinates `(x, y)` inside the `268×34` Mini Control Bar.
     #[must_use]
     pub const fn hit_test(x: i32, y: i32) -> RecBarHit {
         if y < 4 || y >= 30 {
@@ -317,9 +385,13 @@ impl RecordSessionState {
         }
         if x >= 88 && x < 128 {
             RecBarHit::ToggleFormat
-        } else if x >= 136 && x < 166 {
+        } else if x >= 134 && x < 160 {
+            RecBarHit::ToggleSystemAudio
+        } else if x >= 164 && x < 190 {
+            RecBarHit::ToggleMic
+        } else if x >= 196 && x < 226 {
             RecBarHit::PauseResume
-        } else if x >= 172 && x < 204 {
+        } else if x >= 232 && x < 262 {
             RecBarHit::Stop
         } else {
             RecBarHit::Drag
@@ -434,16 +506,76 @@ pub fn render_rec_bar(buf: &mut [u32], state: &RecordSessionState) {
         if is_idle { theme::WHITE } else { theme::ICON_DEFAULT },
     );
 
-    // 4. Start (when Idle) or Pause/Resume button (`x = 136..166, y = 5..29`).
+    // 4a. System Audio Loopback toggle (`x = 134..160, y = 5..29`, muted by default).
+    let sys_active = state.capture_system_audio && state.format == RecordFormat::Mp4;
+    let sys_bg = if sys_active {
+        theme::ACTIVE_TINT
+    } else if state.hovered == Some(RecBarHit::ToggleSystemAudio) {
+        COL_PILL_HOVER
+    } else {
+        COL_PILL_BG
+    };
+    let sys_col = if sys_active {
+        theme::ACCENT_ORANGE
+    } else if state.hovered == Some(RecBarHit::ToggleSystemAudio) {
+        theme::WHITE
+    } else {
+        0xFF9C_A3AF
+    };
+    draw_rounded_rect_fill_aa(buf, band, 134.0, 5.0, 26.0, 24.0, 6.0, sys_bg);
+    // Compact speaker cone icon at (147, 17).
+    draw_capsule_aa(buf, band, 141.0, 15.0, 141.0, 19.0, 0.75, sys_col);
+    draw_capsule_aa(buf, band, 141.0, 15.0, 144.0, 15.0, 0.75, sys_col);
+    draw_capsule_aa(buf, band, 141.0, 19.0, 144.0, 19.0, 0.75, sys_col);
+    draw_capsule_aa(buf, band, 144.0, 15.0, 148.0, 12.0, 0.75, sys_col);
+    draw_capsule_aa(buf, band, 144.0, 19.0, 148.0, 22.0, 0.75, sys_col);
+    draw_capsule_aa(buf, band, 148.0, 12.0, 148.0, 22.0, 0.75, sys_col);
+    if sys_active {
+        draw_capsule_aa(buf, band, 151.5, 14.5, 151.5, 19.5, 0.7, sys_col);
+        draw_capsule_aa(buf, band, 154.0, 13.0, 154.0, 21.0, 0.7, sys_col);
+    } else {
+        // Muted diagonal slash
+        draw_capsule_aa(buf, band, 140.0, 22.0, 154.0, 12.0, 0.75, COL_REC_RED_DIM);
+    }
+
+    // 4b. Microphone toggle (`x = 164..190, y = 5..29`, muted by default).
+    let mic_active = state.capture_mic && state.format == RecordFormat::Mp4;
+    let mic_bg = if mic_active {
+        theme::ACTIVE_TINT
+    } else if state.hovered == Some(RecBarHit::ToggleMic) {
+        COL_PILL_HOVER
+    } else {
+        COL_PILL_BG
+    };
+    let mic_col = if mic_active {
+        theme::ACCENT_ORANGE
+    } else if state.hovered == Some(RecBarHit::ToggleMic) {
+        theme::WHITE
+    } else {
+        0xFF9C_A3AF
+    };
+    draw_rounded_rect_fill_aa(buf, band, 164.0, 5.0, 26.0, 24.0, 6.0, mic_bg);
+    // Compact mic capsule + stand at (177, 17).
+    draw_rounded_rect_stroke_aa(buf, band, 174.5, 10.5, 5.0, 8.0, 2.5, 0.75, mic_col);
+    draw_capsule_aa(buf, band, 172.5, 17.0, 174.5, 20.0, 0.7, mic_col);
+    draw_capsule_aa(buf, band, 181.5, 17.0, 179.5, 20.0, 0.7, mic_col);
+    draw_capsule_aa(buf, band, 174.5, 20.0, 179.5, 20.0, 0.7, mic_col);
+    draw_capsule_aa(buf, band, 177.0, 20.0, 177.0, 23.0, 0.75, mic_col);
+    draw_capsule_aa(buf, band, 174.5, 23.0, 179.5, 23.0, 0.75, mic_col);
+    if !mic_active {
+        draw_capsule_aa(buf, band, 170.5, 22.0, 183.5, 12.0, 0.75, COL_REC_RED_DIM);
+    }
+
+    // 5. Start (when Idle) or Pause/Resume button (`x = 196..226, y = 5..29`).
     let pause_bg = if state.hovered == Some(RecBarHit::PauseResume) {
         if is_idle { theme::CLOSE_HOVER_BG } else { COL_PILL_HOVER }
     } else {
         COL_PILL_BG
     };
-    draw_rounded_rect_fill_aa(buf, band, 136.0, 5.0, 30.0, 24.0, 6.0, pause_bg);
+    draw_rounded_rect_fill_aa(buf, band, 196.0, 5.0, 30.0, 24.0, 6.0, pause_bg);
     if is_idle {
         // Prominent red Start Record dot.
-        draw_circle_fill_aa(buf, band, 151.0, 17.0, 5.2, COL_REC_RED);
+        draw_circle_fill_aa(buf, band, 211.0, 17.0, 5.2, COL_REC_RED);
     } else {
         let pcol = if state.hovered == Some(RecBarHit::PauseResume) {
             theme::WHITE
@@ -452,33 +584,33 @@ pub fn render_rec_bar(buf: &mut [u32], state: &RecordSessionState) {
         };
         if state.phase == RecordPhase::Paused {
             // Play triangle
-            draw_capsule_aa(buf, band, 147.0, 11.5, 147.0, 22.5, 0.9, pcol);
-            draw_capsule_aa(buf, band, 147.0, 11.5, 156.5, 17.0, 0.9, pcol);
-            draw_capsule_aa(buf, band, 147.0, 22.5, 156.5, 17.0, 0.9, pcol);
+            draw_capsule_aa(buf, band, 207.0, 11.5, 207.0, 22.5, 0.9, pcol);
+            draw_capsule_aa(buf, band, 207.0, 11.5, 216.5, 17.0, 0.9, pcol);
+            draw_capsule_aa(buf, band, 207.0, 22.5, 216.5, 17.0, 0.9, pcol);
         } else {
             // Two vertical pause bars
-            draw_capsule_aa(buf, band, 147.5, 11.5, 147.5, 22.5, 1.1, pcol);
-            draw_capsule_aa(buf, band, 154.5, 11.5, 154.5, 22.5, 1.1, pcol);
+            draw_capsule_aa(buf, band, 207.5, 11.5, 207.5, 22.5, 1.1, pcol);
+            draw_capsule_aa(buf, band, 214.5, 11.5, 214.5, 22.5, 1.1, pcol);
         }
     }
 
-    // 5. Cancel (`×` when Idle) or Stop (`■` when Recording) button (`x = 172..204, y = 5..29`).
+    // 6. Cancel (`×` when Idle) or Stop (`■` when Recording) button (`x = 232..262, y = 5..29`).
     let stop_bg = if state.hovered == Some(RecBarHit::Stop) {
         theme::CLOSE_HOVER_BG
     } else {
         COL_PILL_BG
     };
-    draw_rounded_rect_fill_aa(buf, band, 172.0, 5.0, 32.0, 24.0, 6.0, stop_bg);
+    draw_rounded_rect_fill_aa(buf, band, 232.0, 5.0, 30.0, 24.0, 6.0, stop_bg);
     if is_idle {
         let xcol = if state.hovered == Some(RecBarHit::Stop) {
             theme::CLOSE_HOVER_ICON
         } else {
             theme::ICON_DEFAULT
         };
-        draw_capsule_aa(buf, band, 184.0, 13.0, 192.0, 21.0, 0.85, xcol);
-        draw_capsule_aa(buf, band, 192.0, 13.0, 184.0, 21.0, 0.85, xcol);
+        draw_capsule_aa(buf, band, 243.0, 13.0, 251.0, 21.0, 0.85, xcol);
+        draw_capsule_aa(buf, band, 251.0, 13.0, 243.0, 21.0, 0.85, xcol);
     } else {
-        draw_rounded_rect_fill_aa(buf, band, 182.5, 11.5, 11.0, 11.0, 2.0, COL_REC_RED);
+        draw_rounded_rect_fill_aa(buf, band, 241.5, 11.5, 11.0, 11.0, 2.0, COL_REC_RED);
     }
 }
 
@@ -519,16 +651,30 @@ mod tests {
     #[test]
     fn rec_bar_hit_test_positioning_and_render() {
         assert_eq!(RecordSessionState::hit_test(105, 17), RecBarHit::ToggleFormat);
-        assert_eq!(RecordSessionState::hit_test(150, 17), RecBarHit::PauseResume);
-        assert_eq!(RecordSessionState::hit_test(188, 17), RecBarHit::Stop);
+        assert_eq!(RecordSessionState::hit_test(147, 17), RecBarHit::ToggleSystemAudio);
+        assert_eq!(RecordSessionState::hit_test(177, 17), RecBarHit::ToggleMic);
+        assert_eq!(RecordSessionState::hit_test(210, 17), RecBarHit::PauseResume);
+        assert_eq!(RecordSessionState::hit_test(247, 17), RecBarHit::Stop);
         assert_eq!(RecordSessionState::hit_test(40, 17), RecBarHit::Drag);
+
+        // Verify saturating PCM mixer & A/V sync PTS drift resync.
+        let mut a = [30_000i16, -30_000];
+        mix_pcm_i16_stereo(&mut a, &[10_000, -10_000]);
+        assert_eq!(a, [i16::MAX, i16::MIN]);
+
+        let mut st = RecordSessionState::new(RecordFormat::Mp4, 30, 0, 0);
+        assert!(!st.has_audio());
+        st.toggle_system_audio();
+        assert!(st.has_audio());
+        st.elapsed_us = 1_000_000; // 1.0s video elapsed -> snaps audio PTS to 10_000_000 (100ns)
+        assert_eq!(st.next_audio_pts_100ns(960, 48_000), 10_000_000);
+        assert_eq!(st.audio_samples_written, 48_960);
 
         let region = Rect::new(200, 200, 400, 300);
         let desktop = Rect::new(0, 0, 1920, 1080);
         let (_, by) = rec_bar_position(region, desktop);
         assert!(by >= region.y + region.h as i32);
 
-        let st = RecordSessionState::new(RecordFormat::Gif, 15, 0, 0);
         let mut buf = vec![0u32; (REC_BAR_W as usize) * (REC_BAR_H as usize)];
         render_rec_bar(&mut buf, &st);
         assert!(buf.iter().any(|&p| p == COL_REC_RED));
