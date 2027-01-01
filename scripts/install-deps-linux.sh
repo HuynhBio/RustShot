@@ -9,6 +9,7 @@
 #   - Alpine Linux (apk)
 #   - Void Linux (xbps-install)
 #   - Solus (eopkg)
+#   - Gentoo Linux (emerge / Portage)
 #
 # Usage:
 #   ./scripts/install-deps-linux.sh              # Detect missing deps & prompt to install
@@ -110,13 +111,15 @@ elif command -v xbps-install >/dev/null 2>&1; then
     PKG_MGR="xbps"
 elif command -v eopkg >/dev/null 2>&1; then
     PKG_MGR="eopkg"
+elif command -v emerge >/dev/null 2>&1; then
+    PKG_MGR="emerge"
 fi
 
 ok "Distro  : $DISTRO_NAME"
 if [[ -n "$PKG_MGR" ]]; then
     ok "Manager : $PKG_MGR"
 else
-    fail "Unsupported package manager (expected apt, pacman, dnf, zypper, apk, xbps, or eopkg)."
+    fail "Unsupported package manager (expected apt, pacman, dnf, zypper, apk, xbps, eopkg, or emerge)."
 fi
 
 # Helper: pick first available apt package name (handles Debian 13/Ubuntu 24.04 t64 transitions).
@@ -143,6 +146,7 @@ map_pkgs() {
         apk:cc)             echo "build-base" ;;
         xbps:cc)            echo "base-devel" ;;
         eopkg:cc)           echo "system.devel" ;;
+        emerge:cc)          echo "sys-devel/gcc" ;;
 
         # --- libpng16 ---
         apt:png)            apt_pick "libpng16-16t64" "libpng16-16" ;;
@@ -152,6 +156,7 @@ map_pkgs() {
         apk:png)            echo "libpng" ;;
         xbps:png)           echo "libpng" ;;
         eopkg:png)          echo "libpng" ;;
+        emerge:png)         echo "media-libs/libpng" ;;
 
         # --- libfreetype6 ---
         apt:freetype)       echo "libfreetype6" ;;
@@ -161,6 +166,7 @@ map_pkgs() {
         apk:freetype)       echo "freetype" ;;
         xbps:freetype)      echo "freetype" ;;
         eopkg:freetype)     echo "freetype2" ;;
+        emerge:freetype)    echo "media-libs/freetype" ;;
 
         # --- libX11 + libXext ---
         apt:x11)            echo "libx11-6 libxext6" ;;
@@ -170,6 +176,7 @@ map_pkgs() {
         apk:x11)            echo "libx11 libxext" ;;
         xbps:x11)           echo "libX11 libXext" ;;
         eopkg:x11)          echo "libx11 libxext" ;;
+        emerge:x11)         echo "x11-libs/libX11 x11-libs/libXext" ;;
 
         # --- libwayland-client ---
         apt:wayland)        echo "libwayland-client0" ;;
@@ -179,6 +186,7 @@ map_pkgs() {
         apk:wayland)        echo "wayland-libs-client" ;;
         xbps:wayland)       echo "wayland" ;;
         eopkg:wayland)      echo "wayland" ;;
+        emerge:wayland)     echo "dev-libs/wayland" ;;
 
         # --- libdbus-1 ---
         apt:dbus)           echo "libdbus-1-3" ;;
@@ -188,6 +196,7 @@ map_pkgs() {
         apk:dbus)           echo "dbus-libs" ;;
         xbps:dbus)          echo "dbus-libs" ;;
         eopkg:dbus)         echo "dbus" ;;
+        emerge:dbus)        echo "sys-apps/dbus" ;;
 
         # --- libcurl ---
         apt:curl)           apt_pick "libcurl4t64" "libcurl4" ;;
@@ -197,6 +206,7 @@ map_pkgs() {
         apk:curl)           echo "libcurl" ;;
         xbps:curl)          echo "libcurl" ;;
         eopkg:curl)         echo "curl" ;;
+        emerge:curl)        echo "net-misc/curl" ;;
 
         # --- ffmpeg (MP4 recording + audio) ---
         apt:ffmpeg)         echo "ffmpeg" ;;
@@ -206,6 +216,7 @@ map_pkgs() {
         apk:ffmpeg)         echo "ffmpeg" ;;
         xbps:ffmpeg)        echo "ffmpeg" ;;
         eopkg:ffmpeg)       echo "ffmpeg" ;;
+        emerge:ffmpeg)      echo "media-video/ffmpeg" ;;
 
         # --- GStreamer + PipeWire (Wayland ScreenCast recording) ---
         apt:gst-pw)         echo "gstreamer1.0-tools gstreamer1.0-plugins-base gstreamer1.0-plugins-good gstreamer1.0-pipewire" ;;
@@ -215,6 +226,7 @@ map_pkgs() {
         apk:gst-pw)         echo "gstreamer-tools gst-plugins-base gst-plugins-good pipewire-gst" ;;
         xbps:gst-pw)        echo "gstreamer1 gst-plugins-base1 gst-plugins-good1 gstreamer1-pipewire" ;;
         eopkg:gst-pw)       echo "gstreamer-1.0 gstreamer-1.0-plugins-base gstreamer-1.0-plugins-good pipewire" ;;
+        emerge:gst-pw)      echo "media-libs/gstreamer media-libs/gst-plugins-base media-libs/gst-plugins-good media-video/pipewire" ;;
 
         # --- Native Save As dialog helper (zenity) ---
         apt:dialog)         echo "zenity" ;;
@@ -224,6 +236,7 @@ map_pkgs() {
         apk:dialog)         echo "zenity" ;;
         xbps:dialog)        echo "zenity" ;;
         eopkg:dialog)       echo "zenity" ;;
+        emerge:dialog)      echo "gnome-extra/zenity" ;;
     esac
 }
 
@@ -456,6 +469,10 @@ if [[ "${#PKGS_TO_INSTALL[@]}" -gt 0 ]]; then
             ;;
         eopkg)
             $SUDO eopkg install -y "${PKGS_TO_INSTALL[@]}"
+            ;;
+        emerge)
+            printf "  %sGentoo USE hint:%s Ensure USE='x264' for media-video/ffmpeg and USE='gstreamer' for media-video/pipewire.\n" "$C_YELLOW" "$C_RESET"
+            $SUDO emerge --noreplace --ask=n "${PKGS_TO_INSTALL[@]}"
             ;;
     esac
     ok "System packages installed."

@@ -210,7 +210,7 @@ client_id=
    - Tùy chọn: `libcurl4` (tải lên Imgur).
 
 ```bash
-# Cách nhanh nhất: tự động phát hiện distro (Debian/Ubuntu/Arch/Manjaro/Fedora/openSUSE/Alpine/Void/Solus)
+# Cách nhanh nhất: tự động phát hiện distro (Debian/Ubuntu/Arch/Manjaro/Fedora/openSUSE/Alpine/Void/Solus/Gentoo)
 # và cài chỉ các phụ thuộc còn thiếu:
 ./scripts/install-deps-linux.sh          # Kiểm tra & hỏi xác nhận trước khi cài
 ./scripts/install-deps-linux.sh -y       # Tự động cài không cần hỏi
