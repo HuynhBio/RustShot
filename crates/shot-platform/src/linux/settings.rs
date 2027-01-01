@@ -6,6 +6,7 @@
 
 use alloc::string::String;
 use alloc::vec;
+use alloc::vec::Vec;
 use core::ffi::{c_char, c_int, c_long, c_short, c_uint, c_ulong, c_void};
 use core::ptr;
 
@@ -14,7 +15,7 @@ use shot_core::raster::blend_pixel;
 use shot_core::settings_bar::{
     render_settings_bar, BarVariant, SettingsBarState, SettingsHit, SettingsOutcome,
 };
-use shot_core::{err, AppConfig, DefaultCaptureMode, FontFamily};
+use shot_core::{err, AppConfig, DefaultCaptureMode, FontFamily, Language};
 
 use super::dl::DynLib;
 use super::freetype::rasterize_text_entry;
@@ -167,6 +168,70 @@ struct XImage {
 
 extern "C" {
     fn poll(fds: *mut PollFd, nfds: c_ulong, timeout: c_int) -> c_int;
+    fn fork() -> c_int;
+    fn waitpid(pid: c_int, status: *mut c_int, options: c_int) -> c_int;
+    fn pipe(fds: *mut c_int) -> c_int;
+    fn dup2(oldfd: c_int, newfd: c_int) -> c_int;
+    fn read(fd: c_int, buf: *mut c_void, count: usize) -> isize;
+    fn close(fd: c_int) -> c_int;
+    fn _exit(status: c_int) -> !;
+    fn execlp(file: *const c_char, arg0: *const c_char, ...) -> c_int;
+}
+
+fn pick_folder_linux(lang: Language) -> Option<String> {
+    let mut fds = [0 as c_int; 2];
+    // SAFETY: Standard POSIX pipe + fork + execlp("zenity").
+    unsafe {
+        if pipe(fds.as_mut_ptr()) != 0 {
+            return None;
+        }
+        let pid = fork();
+        if pid < 0 {
+            let _ = close(fds[0]);
+            let _ = close(fds[1]);
+            return None;
+        }
+        if pid == 0 {
+            let _ = close(fds[0]);
+            let _ = dup2(fds[1], 1);
+            let _ = close(fds[1]);
+            let title = match lang {
+                Language::Vi => b"--title=Chon thu muc luu anh mac dinh\0".as_ptr(),
+                Language::En => b"--title=Select Default Save Folder\0".as_ptr(),
+            };
+            let cmd = b"zenity\0".as_ptr().cast::<c_char>();
+            execlp(
+                cmd,
+                cmd,
+                b"--file-selection\0".as_ptr().cast::<c_char>(),
+                b"--directory\0".as_ptr().cast::<c_char>(),
+                title.cast::<c_char>(),
+                ptr::null::<c_char>(),
+            );
+            _exit(127);
+        }
+        let _ = close(fds[1]);
+        let mut out = Vec::new();
+        let mut buf = [0u8; 256];
+        loop {
+            let n = read(fds[0], buf.as_mut_ptr().cast::<c_void>(), buf.len());
+            if n <= 0 {
+                break;
+            }
+            out.extend_from_slice(&buf[..n as usize]);
+        }
+        let _ = close(fds[0]);
+        let mut status: c_int = 0;
+        let _ = waitpid(pid, &mut status, 0);
+        if ((status >> 8) & 0xFF) != 0 {
+            return None;
+        }
+        while matches!(out.last(), Some(b'\n' | b'\r')) {
+            out.pop();
+        }
+        let s = String::from_utf8(out).ok()?;
+        if s.is_empty() { None } else { Some(s) }
+    }
 }
 
 type XOpenDisplayFn = unsafe extern "C" fn(*const c_char) -> *mut c_void;
@@ -481,6 +546,14 @@ fn run_bar_dialog(cfg: &mut AppConfig, variant: BarVariant) -> Result<bool, i32>
                                         saved = false;
                                         running = false;
                                         break;
+                                    }
+                                    Some(SettingsOutcome::PickSaveDir) => {
+                                        let _ = x_ungrab_kb(dpy, 0);
+                                        if let Some(dir) = pick_folder_linux(cfg.language) {
+                                            cfg.save_dir = dir;
+                                        }
+                                        let _ = x_grab_kb(dpy, win, 1, 1, 1, 0);
+                                        needs_redraw = true;
                                     }
                                     None => needs_redraw = true,
                                 }

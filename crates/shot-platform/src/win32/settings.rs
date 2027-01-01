@@ -13,7 +13,7 @@ use core::ptr;
 use shot_core::settings_bar::{
     render_settings_bar, BarVariant, SettingsBarState, SettingsHit, SettingsOutcome,
 };
-use shot_core::{err, AppConfig, DefaultCaptureMode};
+use shot_core::{err, AppConfig, DefaultCaptureMode, Language};
 use windows_sys::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
     BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW, CreateRoundRectRgn,
@@ -39,6 +39,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 
 use super::capture::enumerate_monitors;
+use super::dialog::pick_folder_path;
 
 const SETTINGS_CLASS_W: &[u16] = &[
     b'R' as u16,
@@ -286,6 +287,16 @@ unsafe extern "system" fn bar_wnd_proc(
                 Some(SettingsOutcome::Cancel) => {
                     ctx.saved = false;
                     PostQuitMessage(0);
+                }
+                Some(SettingsOutcome::PickSaveDir) => {
+                    let title = match ctx.cfg.language {
+                        Language::Vi => "Chọn thư mục lưu ảnh mặc định",
+                        Language::En => "Select Default Save Folder",
+                    };
+                    if let Some(dir) = pick_folder_path(hwnd, title) {
+                        ctx.cfg.save_dir = dir;
+                    }
+                    InvalidateRect(hwnd, ptr::null(), 0);
                 }
                 None => {
                     InvalidateRect(hwnd, ptr::null(), 0);

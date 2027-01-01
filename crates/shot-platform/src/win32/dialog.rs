@@ -112,3 +112,85 @@ pub fn pick_save_as_path(default_name: &str, default_dir: &str) -> Result<Option
     }
 }
 
+const BIF_RETURNONLYFSDIRS: u32 = 0x0000_0001;
+const BIF_NEWDIALOGSTYLE: u32 = 0x0000_0040;
+
+#[repr(C)]
+struct BrowseInfoW {
+    hwnd_owner: HWND,
+    pidl_root: *const c_void,
+    psz_display_name: *mut u16,
+    lpsz_title: *const u16,
+    ul_flags: u32,
+    lpfn: *const c_void,
+    lparam: isize,
+    i_image: i32,
+}
+
+type ShBrowseForFolderWFn = unsafe extern "system" fn(*mut BrowseInfoW) -> *mut c_void;
+type ShGetPathFromIdListWFn = unsafe extern "system" fn(*const c_void, *mut u16) -> i32;
+type CoTaskMemFreeFn = unsafe extern "system" fn(*mut c_void);
+
+/// Opens the native Windows folder selection dialog via `shell32.dll` (`SHBrowseForFolderW`).
+pub fn pick_folder_path(hwnd_owner: HWND, title: &str) -> Option<String> {
+    // SAFETY: Dynamically loads `shell32.dll` and `ole32.dll`, frees returned PIDL and DLLs.
+    unsafe {
+        let shell = LoadLibraryA(b"shell32.dll\0".as_ptr());
+        if shell.is_null() {
+            return None;
+        }
+        let ole = LoadLibraryA(b"ole32.dll\0".as_ptr());
+
+        let result = (|| -> Option<String> {
+            let browse: ShBrowseForFolderWFn =
+                core::mem::transmute(GetProcAddress(shell, b"SHBrowseForFolderW\0".as_ptr())?);
+            let get_path: ShGetPathFromIdListWFn =
+                core::mem::transmute(GetProcAddress(shell, b"SHGetPathFromIDListW\0".as_ptr())?);
+            let co_free: Option<CoTaskMemFreeFn> = if !ole.is_null() {
+                GetProcAddress(ole, b"CoTaskMemFree\0".as_ptr())
+                    .map(|f| core::mem::transmute::<_, CoTaskMemFreeFn>(f))
+            } else {
+                None
+            };
+
+            let title_w = to_wide_nul(title);
+            let mut disp = vec![0u16; 260];
+            let mut bi = BrowseInfoW {
+                hwnd_owner,
+                pidl_root: ptr::null(),
+                psz_display_name: disp.as_mut_ptr(),
+                lpsz_title: title_w.as_ptr(),
+                ul_flags: BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE,
+                lpfn: ptr::null(),
+                lparam: 0,
+                i_image: 0,
+            };
+
+            let pidl = browse(&mut bi);
+            if pidl.is_null() {
+                return None;
+            }
+            let mut path_buf = vec![0u16; 1024];
+            let ok = get_path(pidl, path_buf.as_mut_ptr());
+            if let Some(free_fn) = co_free {
+                free_fn(pidl);
+            }
+            if ok == 0 {
+                return None;
+            }
+            let len = path_buf
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(path_buf.len());
+            let s = String::from_utf16(&path_buf[..len]).ok()?;
+            if s.is_empty() { None } else { Some(s) }
+        })();
+
+        if !ole.is_null() {
+            FreeLibrary(ole);
+        }
+        FreeLibrary(shell);
+        result
+    }
+}
+

@@ -12,7 +12,7 @@ use crate::raster::{
 use crate::{theme, Rect};
 
 /// Logical bar dimensions at `dpi_scale = 1.0`.
-pub const BAR_LOGICAL_W: u32 = 794;
+pub const BAR_LOGICAL_W: u32 = 924;
 pub const COMPACT_LOGICAL_W: u32 = 326;
 pub const BAR_LOGICAL_H: u32 = 52;
 
@@ -53,16 +53,18 @@ pub enum SettingsHit {
     ModeFullscreen,
     ModeWindow,
     Language,
+    SaveDir,
     Hotkey(HotkeySlot),
     Cancel,
     Save,
 }
 
-/// Result returned when an action closes the Settings Bar.
+/// Result returned when an action closes the Settings Bar or requests a native folder dialog.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SettingsOutcome {
     Save,
     Cancel,
+    PickSaveDir,
 }
 
 /// Text label descriptor for native GDI / FreeType rendering in `shot-platform`.
@@ -242,6 +244,10 @@ impl SettingsBarState {
                 };
                 None
             }
+            SettingsHit::SaveDir => {
+                self.listening = None;
+                Some(SettingsOutcome::PickSaveDir)
+            }
             SettingsHit::Hotkey(slot) => {
                 self.listening = if self.listening == Some(slot) {
                     None
@@ -319,9 +325,9 @@ impl SettingsBarState {
         s
     }
 
-    /// Returns the 6 text labels (Language, 3 Hotkey pills, Cancel, Save) in physical pixel coords.
+    /// Returns the text labels (Language, Save Folder, 3 Hotkeys, Cancel, Save) in physical pixels.
     #[must_use]
-    pub fn text_labels<'a>(&self, cfg: &'a AppConfig, dpi_scale: f32) -> [SettingsLabel<'a>; 6] {
+    pub fn text_labels<'a>(&self, cfg: &'a AppConfig, dpi_scale: f32) -> [SettingsLabel<'a>; 7] {
         let s = dpi_scale.clamp(1.0, 4.0);
         let to_rect = |x: f32, y: f32, w: f32, h: f32| {
             Rect::new(
@@ -348,6 +354,7 @@ impl SettingsBarState {
             Language::En => "Save",
             Language::Vi => "Lưu",
         };
+        let dir_str = short_dir_label(&cfg.save_dir, cfg.language);
 
         let hk_label = |slot: HotkeySlot, current: &'a str| -> (&'a str, u32) {
             if self.listening == Some(slot) {
@@ -394,6 +401,7 @@ impl SettingsBarState {
                 empty,
                 empty,
                 empty,
+                empty,
             ];
         }
 
@@ -406,35 +414,46 @@ impl SettingsBarState {
                 centered: true,
             },
             SettingsLabel {
-                rect: to_rect(277.0, 10.0, 77.0, 32.0),
+                rect: to_rect(267.0, 10.0, 86.0, 32.0),
+                text: dir_str,
+                color: if self.hovered == Some(SettingsHit::SaveDir) {
+                    theme::WHITE
+                } else {
+                    theme::ICON_DEFAULT
+                },
+                bold: false,
+                centered: false,
+            },
+            SettingsLabel {
+                rect: to_rect(407.0, 10.0, 77.0, 32.0),
                 text: r_txt,
                 color: r_col,
                 bold: false,
                 centered: false,
             },
             SettingsLabel {
-                rect: to_rect(393.0, 10.0, 95.0, 32.0),
+                rect: to_rect(523.0, 10.0, 95.0, 32.0),
                 text: f_txt,
                 color: f_col,
                 bold: false,
                 centered: false,
             },
             SettingsLabel {
-                rect: to_rect(527.0, 10.0, 93.0, 32.0),
+                rect: to_rect(657.0, 10.0, 93.0, 32.0),
                 text: w_txt,
                 color: w_col,
                 bold: false,
                 centered: false,
             },
             SettingsLabel {
-                rect: to_rect(647.0, 10.0, 66.0, 32.0),
+                rect: to_rect(777.0, 10.0, 66.0, 32.0),
                 text: cancel_str,
                 color: cancel_col,
                 bold: false,
                 centered: true,
             },
             SettingsLabel {
-                rect: to_rect(721.0, 10.0, 62.0, 32.0),
+                rect: to_rect(851.0, 10.0, 62.0, 32.0),
                 text: save_str,
                 color: theme::WHITE,
                 bold: true,
@@ -444,17 +463,33 @@ impl SettingsBarState {
     }
 }
 
+/// Returns the last path segment of `save_dir` (e.g. `"Captures"`), or `"Default"` / `"Mặc định"`.
+fn short_dir_label(path: &str, lang: Language) -> &str {
+    let trimmed = path.trim_end_matches(|c| c == '\\' || c == '/');
+    if trimmed.is_empty() {
+        return match lang {
+            Language::En => "Default",
+            Language::Vi => "Mặc định",
+        };
+    }
+    match trimmed.rfind(|c| c == '\\' || c == '/') {
+        Some(idx) if idx + 1 < trimmed.len() => &trimmed[idx + 1..],
+        _ => trimmed,
+    }
+}
+
 // Logical control rectangles `(x, y, w, h)` at `dpi_scale = 1.0`.
-const CONTROL_RECTS: [(SettingsHit, (f32, f32, f32, f32)); 9] = [
+const CONTROL_RECTS: [(SettingsHit, (f32, f32, f32, f32)); 10] = [
     (SettingsHit::ModeRegion, (59.0, 12.0, 30.0, 28.0)),
     (SettingsHit::ModeFullscreen, (91.0, 12.0, 30.0, 28.0)),
     (SettingsHit::ModeWindow, (123.0, 12.0, 30.0, 28.0)),
     (SettingsHit::Language, (163.0, 10.0, 68.0, 32.0)),
-    (SettingsHit::Hotkey(HotkeySlot::Region), (252.0, 10.0, 108.0, 32.0)),
-    (SettingsHit::Hotkey(HotkeySlot::Fullscreen), (368.0, 10.0, 126.0, 32.0)),
-    (SettingsHit::Hotkey(HotkeySlot::Window), (502.0, 10.0, 124.0, 32.0)),
-    (SettingsHit::Cancel, (647.0, 10.0, 66.0, 32.0)),
-    (SettingsHit::Save, (721.0, 10.0, 62.0, 32.0)),
+    (SettingsHit::SaveDir, (239.0, 10.0, 122.0, 32.0)),
+    (SettingsHit::Hotkey(HotkeySlot::Region), (382.0, 10.0, 108.0, 32.0)),
+    (SettingsHit::Hotkey(HotkeySlot::Fullscreen), (498.0, 10.0, 126.0, 32.0)),
+    (SettingsHit::Hotkey(HotkeySlot::Window), (632.0, 10.0, 124.0, 32.0)),
+    (SettingsHit::Cancel, (777.0, 10.0, 66.0, 32.0)),
+    (SettingsHit::Save, (851.0, 10.0, 62.0, 32.0)),
 ];
 
 // Compact 3-group Mode Bar rectangles (`326×52` logical px, `theme-gui.md`).
@@ -511,7 +546,7 @@ pub fn render_settings_bar(
     let divs: &[f32] = if is_compact {
         &[50.0, 178.0]
     } else {
-        &[46.0, 241.0, 636.0]
+        &[46.0, 371.0, 766.0]
     };
     for &div_x in divs {
         let dx = (div_x * s + 0.5) as i32;
@@ -610,11 +645,35 @@ pub fn render_settings_bar(
         draw_capsule_aa(buf, band, 214.0 * s, 24.5 * s, 217.5 * s, 28.0 * s, hw_chev, COL_ICON_MUTED);
         draw_capsule_aa(buf, band, 221.0 * s, 24.5 * s, 217.5 * s, 28.0 * s, hw_chev, COL_ICON_MUTED);
 
+        // Group 3b: Default Save Folder Pill (`122×32` at `(239, 10)`).
+        let dir_hover = state.hovered == Some(SettingsHit::SaveDir);
+        let dir_bg = if dir_hover { COL_PILL_HOVER } else { COL_PILL_BG };
+        draw_rounded_rect_fill_aa(buf, band, 239.0 * s, 10.0 * s, 122.0 * s, 32.0 * s, 8.0 * s, dir_bg);
+        draw_rounded_rect_stroke_aa(
+            buf,
+            band,
+            239.0 * s,
+            10.0 * s,
+            122.0 * s,
+            32.0 * s,
+            8.0 * s,
+            0.5 * s,
+            COL_BAR_BORDER,
+        );
+        draw_folder_icon(
+            buf,
+            band,
+            248.0 * s,
+            19.0 * s,
+            14.0 * s,
+            if dir_hover { theme::ACCENT_ORANGE } else { COL_ICON_MUTED },
+        );
+
         // Group 4: 3 Hotkey Capture Pills.
         let hotkeys = [
-            (HotkeySlot::Region, DefaultCaptureMode::Region, 252.0f32, 108.0f32),
-            (HotkeySlot::Fullscreen, DefaultCaptureMode::Fullscreen, 368.0, 126.0),
-            (HotkeySlot::Window, DefaultCaptureMode::Window, 502.0, 124.0),
+            (HotkeySlot::Region, DefaultCaptureMode::Region, 382.0f32, 108.0f32),
+            (HotkeySlot::Fullscreen, DefaultCaptureMode::Fullscreen, 498.0, 126.0),
+            (HotkeySlot::Window, DefaultCaptureMode::Window, 632.0, 124.0),
         ];
         for (slot, mode, px, pw) in hotkeys {
             let is_listen = state.listening == Some(slot);
@@ -656,7 +715,7 @@ pub fn render_settings_bar(
     let (cancel_x, ok_x, ok_w) = if is_compact {
         (192.0f32, 266.0f32, 48.0f32)
     } else {
-        (647.0, 721.0, 62.0)
+        (777.0, 851.0, 62.0)
     };
     let cancel_bg = if state.hovered == Some(SettingsHit::Cancel) {
         COL_CANCEL_HOVER
@@ -733,6 +792,32 @@ fn draw_brand_logo(buf: &mut [u32], band: Rect, cx: f32, cy: f32, r: f32) {
         );
     }
     draw_circle_fill_aa(buf, band, cx, cy, r * 0.18, theme::ACCENT_ORANGE);
+}
+
+/// Draws a Lucide-style folder icon (`14×14`) for the Default Save Directory pill.
+fn draw_folder_icon(buf: &mut [u32], band: Rect, ox: f32, oy: f32, size: f32, col: u32) {
+    let sc = size / 16.0;
+    let hw = 0.75 * sc;
+    const SEGS: [[u8; 4]; 6] = [
+        [20, 35, 65, 35],
+        [65, 35, 80, 52],
+        [80, 52, 140, 52],
+        [140, 52, 140, 128],
+        [140, 128, 20, 128],
+        [20, 128, 20, 35],
+    ];
+    for &[x0, y0, x1, y1] in &SEGS {
+        draw_capsule_aa(
+            buf,
+            band,
+            ox + (x0 as f32) * 0.1 * sc,
+            oy + (y0 as f32) * 0.1 * sc,
+            ox + (x1 as f32) * 0.1 * sc,
+            oy + (y1 as f32) * 0.1 * sc,
+            hw,
+            col,
+        );
+    }
 }
 
 /// Draws a globe icon for the Compact Language Pill.
@@ -859,8 +944,14 @@ mod tests {
         assert_eq!(st.handle_click(&mut cfg, 195, 26, 1.0), None);
         assert_eq!(cfg.language, Language::Vi);
 
+        // Click Save Folder pill -> returns PickSaveDir outcome
+        assert_eq!(
+            st.handle_click(&mut cfg, 280, 26, 1.0),
+            Some(SettingsOutcome::PickSaveDir)
+        );
+
         // Click Hotkey Window pill -> enters Listening, then records combo
-        assert_eq!(st.handle_click(&mut cfg, 540, 26, 1.0), None);
+        assert_eq!(st.handle_click(&mut cfg, 680, 26, 1.0), None);
         assert_eq!(st.listening, Some(HotkeySlot::Window));
         let combo = SettingsBarState::format_hotkey(true, false, true, "W");
         assert!(st.record_hotkey(&mut cfg, &combo));
@@ -868,14 +959,14 @@ mod tests {
         assert_eq!(st.listening, None);
 
         // Escape while listening cancels recording without closing
-        st.handle_click(&mut cfg, 300, 26, 1.0);
+        st.handle_click(&mut cfg, 420, 26, 1.0);
         assert_eq!(st.listening, Some(HotkeySlot::Region));
         assert_eq!(st.handle_escape(), None);
         assert_eq!(st.listening, None);
 
         // Click Save -> returns Save outcome
         assert_eq!(
-            st.handle_click(&mut cfg, 750, 26, 1.0),
+            st.handle_click(&mut cfg, 880, 26, 1.0),
             Some(SettingsOutcome::Save)
         );
     }
