@@ -16,10 +16,12 @@ use shot_core::rec_ui::{
     align_even_rect, rec_bar_position, render_rec_bar, RecBarHit, RecordFormat, RecordPhase,
     RecordSessionState, REC_BAR_H, REC_BAR_W,
 };
-use shot_core::{err, Rect};
+use shot_core::{err, RawImage, Rect};
 
 use super::dl::DynLib;
 use super::io::{monotonic_micros, write_file_bytes};
+use super::portal::capture_area_silent;
+use super::wayland;
 use super::x11::capture_region;
 
 const POLLIN: c_short = 0x0001;
@@ -166,6 +168,7 @@ struct XImage {
 }
 
 extern "C" {
+    fn getenv(name: *const c_char) -> *const c_char;
     fn poll(fds: *mut PollFd, nfds: c_ulong, timeout: c_int) -> c_int;
     fn fork() -> c_int;
     fn waitpid(pid: c_int, status: *mut c_int, options: c_int) -> c_int;
@@ -502,6 +505,68 @@ type XNextEventFn = unsafe extern "C" fn(*mut c_void, *mut XEvent) -> c_int;
 type XFlushFn = unsafe extern "C" fn(*mut c_void) -> c_int;
 type XLookupKeysymFn = unsafe extern "C" fn(*mut XKeyEvent, c_int) -> c_ulong;
 
+fn is_wayland_session() -> bool {
+    // SAFETY: NUL-terminated env var name.
+    let p = unsafe { getenv(b"WAYLAND_DISPLAY\0".as_ptr().cast::<c_char>()) };
+    !p.is_null() && unsafe { *p != 0 }
+}
+
+/// Ensures the captured frame matches exact `(w, h)` dimensions expected by `ffmpeg` / `GifEncoder`.
+fn fit_exact_size(img: RawImage, w: u32, h: u32) -> RawImage {
+    if img.width == w && img.height == h {
+        return img;
+    }
+    let mut out = vec![0xFF00_0000u32; (w as usize) * (h as usize)].into_boxed_slice();
+    let copy_w = img.width.min(w) as usize;
+    let copy_h = img.height.min(h) as usize;
+    let src_stride = img.width as usize;
+    let dst_stride = w as usize;
+    for y in 0..copy_h {
+        let s = y * src_stride;
+        let d = y * dst_stride;
+        out[d..d + copy_w].copy_from_slice(&img.pixels[s..s + copy_w]);
+    }
+    RawImage::new(w, h, out)
+}
+
+/// Crops `region` out of a full-screen `RawImage`.
+fn crop_from_full(full: &RawImage, region: Rect) -> RawImage {
+    let mut out = vec![0xFF00_0000u32; (region.w as usize) * (region.h as usize)].into_boxed_slice();
+    let fw = full.width as i32;
+    let fh = full.height as i32;
+    let rx0 = region.x - full.origin_x;
+    let ry0 = region.y - full.origin_y;
+    for dy in 0..region.h as i32 {
+        let sy = ry0 + dy;
+        if sy < 0 || sy >= fh {
+            continue;
+        }
+        let src_row = (sy as usize) * (full.width as usize);
+        let dst_row = (dy as usize) * (region.w as usize);
+        for dx in 0..region.w as i32 {
+            let sx = rx0 + dx;
+            if sx >= 0 && sx < fw {
+                out[dst_row + dx as usize] = full.pixels[src_row + sx as usize];
+            }
+        }
+    }
+    RawImage::new(region.w, region.h, out)
+}
+
+/// Captures one recording frame on both Wayland (Cinnamon/GNOME `ScreenshotArea`, wlroots
+/// `zwlr_screencopy`) and X11 (`XShmGetImage`).
+fn capture_record_frame(region: Rect, on_wayland: bool) -> Result<RawImage, i32> {
+    if on_wayland {
+        if let Ok(img) = capture_area_silent(region) {
+            return Ok(fit_exact_size(img, region.w, region.h));
+        }
+        if let Ok(full) = wayland::capture_screen(None) {
+            return Ok(crop_from_full(&full, region));
+        }
+    }
+    capture_region(region).map(|img| fit_exact_size(img, region.w, region.h))
+}
+
 /// Runs the click-through 4-strip recording border + Mini Control Bar and writes `.mp4` or `.gif`.
 pub fn run_recording_session(
     region: Rect,
@@ -515,6 +580,7 @@ pub fn run_recording_session(
     }
 
     let x11 = DynLib::open_any(&[b"libX11.so.6\0", b"libX11.so\0"])?;
+    let on_wayland = is_wayland_session();
 
     // Start in `Idle` (Ready) so the user can choose `MP4` or `GIF` before starting capture.
     let mut session = RecordSessionState::idle(initial_format);
@@ -538,7 +604,7 @@ pub fn run_recording_session(
         let actual = e.actual_format();
         session.format = actual;
         session.start_recording(monotonic_micros(), if actual == want_fmt { use_fps } else { 0 });
-        if let Ok(first) = capture_region(region) {
+        if let Ok(first) = capture_record_frame(region, on_wayland) {
             e.push_frame(&first.pixels, session.gif_delay_cs(), output_base_no_ext, region);
             session.format = e.actual_format();
         }
@@ -678,7 +744,9 @@ pub fn run_recording_session(
 
             let now = monotonic_micros();
             if session.tick(now) {
-                if let (Ok(frame), Some(ref mut e)) = (capture_region(region), &mut enc) {
+                if let (Ok(frame), Some(ref mut e)) =
+                    (capture_record_frame(region, on_wayland), &mut enc)
+                {
                     e.push_frame(&frame.pixels, session.gif_delay_cs(), output_base_no_ext, region);
                     session.format = e.actual_format();
                 }
