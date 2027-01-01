@@ -1,3 +1,5 @@
+#![cfg_attr(windows, windows_subsystem = "windows")]
+
 //! RustShot entry point (Phase 1–4: CLI, Overlay, Annotations, Clipboard, Pin, Imgur, INI).
 //!
 //! Avoids `std::fmt` / `println!` / `eprintln!` completely to keep binary size minimal.

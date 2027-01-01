@@ -192,16 +192,37 @@ impl PlatformBackend for Win32Backend {
 pub mod io {
     use alloc::vec::Vec;
     use core::ptr;
+    use core::sync::atomic::{AtomicBool, Ordering};
     use shot_core::err;
     use windows_sys::Win32::Foundation::{CloseHandle, GENERIC_WRITE, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::Storage::FileSystem::{
         CreateFileW, WriteFile, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ,
     };
-    use windows_sys::Win32::System::Console::{GetStdHandle, STD_ERROR_HANDLE, STD_OUTPUT_HANDLE};
+    use windows_sys::Win32::System::Console::{
+        AttachConsole, GetStdHandle, ATTACH_PARENT_PROCESS, STD_ERROR_HANDLE, STD_OUTPUT_HANDLE,
+    };
     use windows_sys::Win32::System::Performance::{
         QueryPerformanceCounter, QueryPerformanceFrequency,
     };
     use windows_sys::Win32::System::Threading::Sleep;
+
+    static CONSOLE_ATTACH_TRIED: AtomicBool = AtomicBool::new(false);
+
+    fn std_handle_or_attach(kind: u32) -> windows_sys::Win32::Foundation::HANDLE {
+        // SAFETY: Standard Win32 handle lookup; lazily attaches to parent console only when
+        // launched interactively from a terminal under `windows_subsystem = "windows"` without
+        // disturbing redirected pipes (`RustShot full -r > out.png`).
+        unsafe {
+            let h = GetStdHandle(kind);
+            if !h.is_null() && h != INVALID_HANDLE_VALUE {
+                return h;
+            }
+            if !CONSOLE_ATTACH_TRIED.swap(true, Ordering::Relaxed) {
+                let _ = AttachConsole(ATTACH_PARENT_PROCESS);
+            }
+            GetStdHandle(kind)
+        }
+    }
 
     fn write_handle_all(
         handle: windows_sys::Win32::Foundation::HANDLE,
@@ -224,14 +245,12 @@ pub mod io {
     }
 
     pub fn write_stdout(data: &[u8]) -> Result<(), i32> {
-        // SAFETY: Standard Win32 stdout handle lookup.
-        let handle = unsafe { GetStdHandle(STD_OUTPUT_HANDLE) };
+        let handle = std_handle_or_attach(STD_OUTPUT_HANDLE);
         write_handle_all(handle, data)
     }
 
     pub fn write_stderr(data: &[u8]) -> Result<(), i32> {
-        // SAFETY: Standard Win32 stderr handle lookup.
-        let handle = unsafe { GetStdHandle(STD_ERROR_HANDLE) };
+        let handle = std_handle_or_attach(STD_ERROR_HANDLE);
         write_handle_all(handle, data)
     }
 
