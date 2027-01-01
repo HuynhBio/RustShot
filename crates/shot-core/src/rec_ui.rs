@@ -17,13 +17,85 @@ const COL_REC_RED_DIM: u32 = 0x66EF_4444;
 const COL_PILL_BG: u32 = 0xFF23_262F;
 const COL_PILL_HOVER: u32 = 0xFF2E_323D;
 
-/// Output container format (Milestone 1A writes GIF; MP4 hardware encoding arrives in 1B).
+/// Rounds `rect` dimensions down to even numbers (`w & !1`, `h & !1`) required by H.264 / NV12.
+/// Returns `None` if either aligned dimension is `< 2`.
+#[inline]
+#[must_use]
+pub const fn align_even_rect(r: Rect) -> Option<Rect> {
+    let w = r.w & !1;
+    let h = r.h & !1;
+    if w < 2 || h < 2 {
+        None
+    } else {
+        Some(Rect::new(r.x, r.y, w, h))
+    }
+}
+
+/// Pure `#![no_std]` integer BT.601 conversion from BGRA8888 (`w × h`) to NV12 (`w * h * 3 / 2`).
+/// Caller must ensure `w` and `h` are even (`>= 2`), `bgra.len() >= w * h`, and `nv12.len() >= w * h * 3 / 2`.
+pub fn bgra_to_nv12(bgra: &[u32], w: usize, h: usize, nv12: &mut [u8]) {
+    let y_plane_len = w * h;
+    let uv_plane_len = y_plane_len / 2;
+    if w < 2 || h < 2 || (w & 1) != 0 || (h & 1) != 0 {
+        return;
+    }
+    if bgra.len() < y_plane_len || nv12.len() < y_plane_len + uv_plane_len {
+        return;
+    }
+
+    let (y_plane, uv_plane) = nv12.split_at_mut(y_plane_len);
+
+    // 1. Luma (Y) plane: Y = ((66*R + 129*G + 25*B + 128) >> 8) + 16
+    for i in 0..y_plane_len {
+        let px = bgra[i];
+        let b = (px & 0xFF) as i32;
+        let g = ((px >> 8) & 0xFF) as i32;
+        let r = ((px >> 16) & 0xFF) as i32;
+        let y = ((66 * r + 129 * g + 25 * b + 128) >> 8) + 16;
+        y_plane[i] = y.clamp(16, 235) as u8;
+    }
+
+    // 2. Chroma (interleaved UV) plane subsampled 2×2.
+    let half_h = h / 2;
+    let half_w = w / 2;
+    for cy in 0..half_h {
+        let r0 = (cy * 2) * w;
+        let r1 = r0 + w;
+        let uv_row = cy * w;
+        for cx in 0..half_w {
+            let x0 = cx * 2;
+            let p0 = bgra[r0 + x0];
+            let p1 = bgra[r0 + x0 + 1];
+            let p2 = bgra[r1 + x0];
+            let p3 = bgra[r1 + x0 + 1];
+
+            let b = (((p0 & 0xFF) + (p1 & 0xFF) + (p2 & 0xFF) + (p3 & 0xFF)) >> 2) as i32;
+            let g = ((((p0 >> 8) & 0xFF)
+                + ((p1 >> 8) & 0xFF)
+                + ((p2 >> 8) & 0xFF)
+                + ((p3 >> 8) & 0xFF))
+                >> 2) as i32;
+            let r = ((((p0 >> 16) & 0xFF)
+                + ((p1 >> 16) & 0xFF)
+                + ((p2 >> 16) & 0xFF)
+                + ((p3 >> 16) & 0xFF))
+                >> 2) as i32;
+
+            let u = ((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128;
+            let v = ((112 * r - 94 * g - 18 * b + 128) >> 8) + 128;
+            uv_plane[uv_row + x0] = u.clamp(16, 240) as u8;
+            uv_plane[uv_row + x0 + 1] = v.clamp(16, 240) as u8;
+        }
+    }
+}
+
+/// Output container format (`Mp4` hardware-accelerated in 1B; `Gif` built-in LZW in 1A).
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum RecordFormat {
     #[default]
-    Gif,
     Mp4,
+    Gif,
 }
 
 impl RecordFormat {
@@ -88,6 +160,36 @@ pub struct RecordSessionState {
 }
 
 impl RecordSessionState {
+    /// Creates a pre-record (`Idle`) session so the user can pick `MP4` or `GIF` before starting.
+    #[must_use]
+    pub const fn idle(format: RecordFormat) -> Self {
+        Self {
+            phase: RecordPhase::Idle,
+            format,
+            target_fps: format.default_fps(),
+            elapsed_us: 0,
+            last_tick_us: 0,
+            next_frame_us: 0,
+            frames_captured: 0,
+            hovered: None,
+        }
+    }
+
+    /// Transitions from `Idle` to `Recording` using the currently selected `format`'s default FPS.
+    pub fn start_recording(&mut self, now_us: u64, fps_override: u32) {
+        let fps = if fps_override == 0 {
+            self.format.default_fps()
+        } else {
+            fps_override
+        };
+        self.target_fps = if fps > 60 { 60 } else { fps };
+        self.phase = RecordPhase::Recording;
+        self.elapsed_us = 0;
+        self.last_tick_us = now_us;
+        self.next_frame_us = now_us;
+        self.frames_captured = 0;
+    }
+
     /// Creates a new recording session (starts immediately in `Recording` when `countdown_ms == 0`).
     #[must_use]
     pub const fn new(format: RecordFormat, fps: u32, now_us: u64, countdown_ms: u32) -> Self {
@@ -291,9 +393,11 @@ pub fn render_rec_bar(buf: &mut [u32], state: &RecordSessionState) {
         theme::SURFACE_BORDER,
     );
 
-    // 1. Blinking red indicator dot (`x = 17, y = 17, r = 4.2`).
+    // 1. Status indicator dot (`x = 17, y = 17, r = 4.2`) + `READY` / `MM:SS`.
+    let is_idle = state.phase == RecordPhase::Idle;
     let blink_on = (state.elapsed_us / 500_000) % 2 == 0;
     let dot_col = match state.phase {
+        RecordPhase::Idle => theme::ACCENT_ORANGE,
         RecordPhase::Recording if blink_on => COL_REC_RED,
         RecordPhase::Recording => COL_REC_RED_DIM,
         RecordPhase::Paused => 0xFFFF_CC00, // Amber when paused
@@ -301,51 +405,81 @@ pub fn render_rec_bar(buf: &mut [u32], state: &RecordSessionState) {
     };
     draw_circle_fill_aa(buf, band, 17.0, 17.0, 4.2, dot_col);
 
-    // 2. Crisp `MM:SS` timer (`x = 29..59, y = 13..20`).
-    let mmss = state.format_mm_ss();
-    draw_ascii_5x7(buf, band, 30, 13, &mmss, theme::WHITE);
+    if is_idle {
+        draw_ascii_5x7(buf, band, 30, 13, b"READY", theme::ICON_DEFAULT);
+    } else {
+        let mmss = state.format_mm_ss();
+        draw_ascii_5x7(buf, band, 30, 13, &mmss, theme::WHITE);
+    }
 
-    // 3. Format toggle pill (`GIF` / `MP4`, `x = 88..128, y = 5..29`).
+    // 3. Format toggle pill (`MP4` / `GIF`, `x = 88..128, y = 5..29`).
     let fmt_bg = if state.hovered == Some(RecBarHit::ToggleFormat) {
         COL_PILL_HOVER
     } else {
         COL_PILL_BG
     };
+    let fmt_border = if is_idle {
+        theme::ACCENT_ORANGE
+    } else {
+        theme::SURFACE_BORDER
+    };
     draw_rounded_rect_fill_aa(buf, band, 88.0, 5.0, 40.0, 24.0, 6.0, fmt_bg);
-    draw_rounded_rect_stroke_aa(buf, band, 88.0, 5.0, 40.0, 24.0, 6.0, 0.5, theme::SURFACE_BORDER);
-    draw_ascii_5x7(buf, band, 99, 13, state.format.as_bytes(), theme::ICON_DEFAULT);
+    draw_rounded_rect_stroke_aa(buf, band, 88.0, 5.0, 40.0, 24.0, 6.0, 0.65, fmt_border);
+    draw_ascii_5x7(
+        buf,
+        band,
+        99,
+        13,
+        state.format.as_bytes(),
+        if is_idle { theme::WHITE } else { theme::ICON_DEFAULT },
+    );
 
-    // 4. Pause / Resume button (`x = 136..166, y = 5..29`).
+    // 4. Start (when Idle) or Pause/Resume button (`x = 136..166, y = 5..29`).
     let pause_bg = if state.hovered == Some(RecBarHit::PauseResume) {
-        COL_PILL_HOVER
+        if is_idle { theme::CLOSE_HOVER_BG } else { COL_PILL_HOVER }
     } else {
         COL_PILL_BG
     };
     draw_rounded_rect_fill_aa(buf, band, 136.0, 5.0, 30.0, 24.0, 6.0, pause_bg);
-    let pcol = if state.hovered == Some(RecBarHit::PauseResume) {
-        theme::WHITE
+    if is_idle {
+        // Prominent red Start Record dot.
+        draw_circle_fill_aa(buf, band, 151.0, 17.0, 5.2, COL_REC_RED);
     } else {
-        theme::ICON_DEFAULT
-    };
-    if state.phase == RecordPhase::Paused {
-        // Play triangle
-        draw_capsule_aa(buf, band, 147.0, 11.5, 147.0, 22.5, 0.9, pcol);
-        draw_capsule_aa(buf, band, 147.0, 11.5, 156.5, 17.0, 0.9, pcol);
-        draw_capsule_aa(buf, band, 147.0, 22.5, 156.5, 17.0, 0.9, pcol);
-    } else {
-        // Two vertical pause bars
-        draw_capsule_aa(buf, band, 147.5, 11.5, 147.5, 22.5, 1.1, pcol);
-        draw_capsule_aa(buf, band, 154.5, 11.5, 154.5, 22.5, 1.1, pcol);
+        let pcol = if state.hovered == Some(RecBarHit::PauseResume) {
+            theme::WHITE
+        } else {
+            theme::ICON_DEFAULT
+        };
+        if state.phase == RecordPhase::Paused {
+            // Play triangle
+            draw_capsule_aa(buf, band, 147.0, 11.5, 147.0, 22.5, 0.9, pcol);
+            draw_capsule_aa(buf, band, 147.0, 11.5, 156.5, 17.0, 0.9, pcol);
+            draw_capsule_aa(buf, band, 147.0, 22.5, 156.5, 17.0, 0.9, pcol);
+        } else {
+            // Two vertical pause bars
+            draw_capsule_aa(buf, band, 147.5, 11.5, 147.5, 22.5, 1.1, pcol);
+            draw_capsule_aa(buf, band, 154.5, 11.5, 154.5, 22.5, 1.1, pcol);
+        }
     }
 
-    // 5. Stop button (`x = 172..204, y = 5..29`, soft red hover + solid red square).
+    // 5. Cancel (`×` when Idle) or Stop (`■` when Recording) button (`x = 172..204, y = 5..29`).
     let stop_bg = if state.hovered == Some(RecBarHit::Stop) {
         theme::CLOSE_HOVER_BG
     } else {
         COL_PILL_BG
     };
     draw_rounded_rect_fill_aa(buf, band, 172.0, 5.0, 32.0, 24.0, 6.0, stop_bg);
-    draw_rounded_rect_fill_aa(buf, band, 182.5, 11.5, 11.0, 11.0, 2.0, COL_REC_RED);
+    if is_idle {
+        let xcol = if state.hovered == Some(RecBarHit::Stop) {
+            theme::CLOSE_HOVER_ICON
+        } else {
+            theme::ICON_DEFAULT
+        };
+        draw_capsule_aa(buf, band, 184.0, 13.0, 192.0, 21.0, 0.85, xcol);
+        draw_capsule_aa(buf, band, 192.0, 13.0, 184.0, 21.0, 0.85, xcol);
+    } else {
+        draw_rounded_rect_fill_aa(buf, band, 182.5, 11.5, 11.0, 11.0, 2.0, COL_REC_RED);
+    }
 }
 
 #[cfg(test)]
@@ -398,5 +532,35 @@ mod tests {
         let mut buf = vec![0u32; (REC_BAR_W as usize) * (REC_BAR_H as usize)];
         render_rec_bar(&mut buf, &st);
         assert!(buf.iter().any(|&p| p == COL_REC_RED));
+    }
+
+    #[test]
+    fn align_even_rect_handles_odd_and_tiny_dimensions() {
+        assert_eq!(
+            align_even_rect(Rect::new(11, -5, 1919, 1079)),
+            Some(Rect::new(11, -5, 1918, 1078))
+        );
+        assert_eq!(
+            align_even_rect(Rect::new(0, 0, 1920, 1080)),
+            Some(Rect::new(0, 0, 1920, 1080))
+        );
+        assert_eq!(align_even_rect(Rect::new(0, 0, 1, 100)), None);
+        assert_eq!(align_even_rect(Rect::new(0, 0, 100, 1)), None);
+    }
+
+    #[test]
+    fn bgra_to_nv12_converts_black_white_and_primary_colors() {
+        // 4×2 pure white -> Y=235, U=128, V=128
+        let white = vec![0xFFFF_FFFFu32; 4 * 2];
+        let mut nv12 = vec![0u8; 4 * 2 * 3 / 2];
+        bgra_to_nv12(&white, 4, 2, &mut nv12);
+        assert!(nv12[..8].iter().all(|&y| y == 235));
+        assert!(nv12[8..].iter().all(|&uv| uv == 128));
+
+        // 4×2 pure black -> Y=16, U=128, V=128
+        let black = vec![0xFF00_0000u32; 4 * 2];
+        bgra_to_nv12(&black, 4, 2, &mut nv12);
+        assert!(nv12[..8].iter().all(|&y| y == 16));
+        assert!(nv12[8..].iter().all(|&uv| uv == 128));
     }
 }

@@ -7,8 +7,9 @@ mod pin;
 
 use cli::{parse_args, usage_bytes, CliOptions, Command, VERSION_BYTES};
 use shot_core::fmt_ascii::format_i32;
-use shot_core::ini::{format_timestamp_filename, format_timestamp_filename_ext, AppConfig};
+use shot_core::ini::{format_timestamp_filename, AppConfig};
 use shot_core::raster::bake_annotations_for_export;
+use shot_core::rec_ui::RecordFormat;
 use shot_core::{AppState, DefaultCaptureMode, OverlayAction, OverlayConfig, RawImage, Rect};
 use shot_platform::io::{sleep_ms, write_file_bytes, write_stderr, write_stdout};
 use shot_platform::{create_backend, init_dpi_awareness, PlatformBackend};
@@ -383,13 +384,35 @@ fn run() -> i32 {
                     );
                     // Free frozen full-screen screenshot BEFORE recording starts.
                     drop(bg);
-                    let out_path = opts.path.clone().unwrap_or_else(|| {
+                    let (base_no_ext, init_fmt) = if let Some(ref p) = opts.path {
+                        if let Some(stem) = p.strip_suffix(".gif").or_else(|| p.strip_suffix(".GIF")) {
+                            (String::from(stem), RecordFormat::Gif)
+                        } else if let Some(stem) = p.strip_suffix(".mp4").or_else(|| p.strip_suffix(".MP4")) {
+                            (String::from(stem), RecordFormat::Mp4)
+                        } else {
+                            (p.clone(), RecordFormat::Mp4)
+                        }
+                    } else {
                         let (y, mo, d, h, mi, s) = backend.local_timestamp();
-                        let name = format_timestamp_filename_ext(y, mo, d, h, mi, s, "gif");
-                        join_path(&cfg.save_dir, &name)
-                    });
-                    match backend.run_recording_session(virt, &out_path, 15) {
-                        Ok(_) => 0,
+                        let name_png = format_timestamp_filename(y, mo, d, h, mi, s);
+                        let stem = name_png.strip_suffix(".png").unwrap_or(&name_png);
+                        (join_path(&cfg.save_dir, stem), RecordFormat::Mp4)
+                    };
+                    match backend.run_recording_session(
+                        virt,
+                        &base_no_ext,
+                        init_fmt,
+                        init_fmt.default_fps(),
+                    ) {
+                        Ok(Some(saved_path)) => {
+                            if opts.clipboard {
+                                let _ = backend.copy_text_to_clipboard(&saved_path);
+                            }
+                            let _ = write_stdout(saved_path.as_bytes());
+                            let _ = write_stdout(b"\n");
+                            0
+                        }
+                        Ok(None) => 0,
                         Err(code) => {
                             write_err_code(b"error: recording failed: ", code);
                             1

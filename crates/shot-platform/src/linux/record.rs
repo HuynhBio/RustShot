@@ -5,14 +5,16 @@
 //!   100% click-through and the border never appears in the recorded GIF.
 //! - Renders the `212×34` Mini Control Bar outside the capture bounds with `poll()` frame pacing.
 
+use alloc::string::String;
 use alloc::vec;
 use core::ffi::{c_char, c_int, c_long, c_short, c_uint, c_ulong, c_void};
 use core::ptr;
 
+use shot_core::fmt_ascii::format_u64;
 use shot_core::gif::GifEncoder;
 use shot_core::rec_ui::{
-    rec_bar_position, render_rec_bar, RecBarHit, RecordFormat, RecordPhase, RecordSessionState,
-    REC_BAR_H, REC_BAR_W,
+    align_even_rect, rec_bar_position, render_rec_bar, RecBarHit, RecordFormat, RecordPhase,
+    RecordSessionState, REC_BAR_H, REC_BAR_W,
 };
 use shot_core::{err, Rect};
 
@@ -39,6 +41,8 @@ const EV_MOTION_NOTIFY: c_int = 6;
 const EV_EXPOSE: c_int = 12;
 
 const XK_ESCAPE: c_ulong = 0xff1b;
+const XK_RETURN: c_ulong = 0xff0d;
+const XK_SPACE: c_ulong = 0x0020;
 const BORDER_PX: i32 = 2;
 
 #[repr(C)]
@@ -160,6 +164,232 @@ struct XImage {
 
 extern "C" {
     fn poll(fds: *mut PollFd, nfds: c_ulong, timeout: c_int) -> c_int;
+    fn fork() -> c_int;
+    fn waitpid(pid: c_int, status: *mut c_int, options: c_int) -> c_int;
+    fn pipe(fds: *mut c_int) -> c_int;
+    fn dup2(oldfd: c_int, newfd: c_int) -> c_int;
+    fn write(fd: c_int, buf: *const c_void, count: usize) -> isize;
+    fn close(fd: c_int) -> c_int;
+    fn _exit(status: c_int) -> !;
+    fn execlp(file: *const c_char, arg0: *const c_char, ...) -> c_int;
+}
+
+/// RAII child-process pipe streaming raw BGRA frames to system `ffmpeg` for H.264 MP4 output.
+struct FfmpegPipe {
+    pid: c_int,
+    stdin_fd: c_int,
+    path: String,
+    frames: u64,
+    failed: bool,
+}
+
+impl FfmpegPipe {
+    fn try_spawn(path: String, w: u32, h: u32, fps: u32) -> Option<Self> {
+        let mut fds = [0 as c_int; 2];
+        // SAFETY: Standard POSIX pipe + fork + execlp("ffmpeg"); closes unused ends immediately.
+        unsafe {
+            if pipe(fds.as_mut_ptr()) != 0 {
+                return None;
+            }
+            let pid = fork();
+            if pid < 0 {
+                let _ = close(fds[0]);
+                let _ = close(fds[1]);
+                return None;
+            }
+            if pid == 0 {
+                let _ = close(fds[1]);
+                let _ = dup2(fds[0], 0);
+                let _ = close(fds[0]);
+
+                let mut sb = [0u8; 20];
+                let mut size_arg = String::with_capacity(16);
+                if let Ok(sw) = core::str::from_utf8(format_u64(w as u64, &mut sb)) {
+                    size_arg.push_str(sw);
+                }
+                size_arg.push('x');
+                if let Ok(sh) = core::str::from_utf8(format_u64(h as u64, &mut sb)) {
+                    size_arg.push_str(sh);
+                }
+                size_arg.push('\0');
+
+                let mut fps_arg = String::with_capacity(8);
+                if let Ok(sf) = core::str::from_utf8(format_u64(fps as u64, &mut sb)) {
+                    fps_arg.push_str(sf);
+                }
+                fps_arg.push('\0');
+
+                let mut out_arg = String::with_capacity(path.len() + 1);
+                out_arg.push_str(&path);
+                out_arg.push('\0');
+
+                let cmd = b"ffmpeg\0".as_ptr().cast::<c_char>();
+                execlp(
+                    cmd,
+                    cmd,
+                    b"-y\0".as_ptr().cast::<c_char>(),
+                    b"-loglevel\0".as_ptr().cast::<c_char>(),
+                    b"error\0".as_ptr().cast::<c_char>(),
+                    b"-f\0".as_ptr().cast::<c_char>(),
+                    b"rawvideo\0".as_ptr().cast::<c_char>(),
+                    b"-pix_fmt\0".as_ptr().cast::<c_char>(),
+                    b"bgra\0".as_ptr().cast::<c_char>(),
+                    b"-s\0".as_ptr().cast::<c_char>(),
+                    size_arg.as_ptr().cast::<c_char>(),
+                    b"-r\0".as_ptr().cast::<c_char>(),
+                    fps_arg.as_ptr().cast::<c_char>(),
+                    b"-i\0".as_ptr().cast::<c_char>(),
+                    b"pipe:0\0".as_ptr().cast::<c_char>(),
+                    b"-c:v\0".as_ptr().cast::<c_char>(),
+                    b"libx264\0".as_ptr().cast::<c_char>(),
+                    b"-preset\0".as_ptr().cast::<c_char>(),
+                    b"ultrafast\0".as_ptr().cast::<c_char>(),
+                    b"-tune\0".as_ptr().cast::<c_char>(),
+                    b"zerolatency\0".as_ptr().cast::<c_char>(),
+                    b"-pix_fmt\0".as_ptr().cast::<c_char>(),
+                    b"yuv420p\0".as_ptr().cast::<c_char>(),
+                    b"-movflags\0".as_ptr().cast::<c_char>(),
+                    b"+faststart\0".as_ptr().cast::<c_char>(),
+                    out_arg.as_ptr().cast::<c_char>(),
+                    ptr::null::<c_char>(),
+                );
+                _exit(127);
+            }
+            let _ = close(fds[0]);
+            Some(Self {
+                pid,
+                stdin_fd: fds[1],
+                path,
+                frames: 0,
+                failed: false,
+            })
+        }
+    }
+
+    fn push_frame(&mut self, pixels: &[u32]) -> bool {
+        if self.failed || self.stdin_fd < 0 {
+            return false;
+        }
+        let byte_len = pixels.len() * 4;
+        let base = pixels.as_ptr().cast::<u8>();
+        let mut written = 0usize;
+        // SAFETY: Writes valid contiguous pixel bytes into ffmpeg stdin pipe.
+        unsafe {
+            while written < byte_len {
+                let n = write(
+                    self.stdin_fd,
+                    base.add(written).cast::<c_void>(),
+                    byte_len - written,
+                );
+                if n <= 0 {
+                    self.failed = true;
+                    return false;
+                }
+                written += n as usize;
+            }
+        }
+        self.frames += 1;
+        true
+    }
+
+    fn finish(mut self) -> Result<Option<String>, i32> {
+        let ok = self.close_and_wait();
+        if ok && self.frames > 0 && !self.failed {
+            Ok(Some(core::mem::take(&mut self.path)))
+        } else {
+            Ok(None)
+        }
+    }
+
+    fn close_and_wait(&mut self) -> bool {
+        if self.stdin_fd >= 0 {
+            // SAFETY: Closes write end so ffmpeg receives EOF and writes MP4 moov atom.
+            unsafe {
+                let _ = close(self.stdin_fd);
+            }
+            self.stdin_fd = -1;
+        }
+        if self.pid > 0 {
+            let mut status: c_int = 0;
+            // SAFETY: Reaps child process to prevent zombies.
+            unsafe {
+                let _ = waitpid(self.pid, &mut status, 0);
+            }
+            self.pid = 0;
+            return ((status >> 8) & 0xFF) == 0;
+        }
+        false
+    }
+}
+
+impl Drop for FfmpegPipe {
+    fn drop(&mut self) {
+        let _ = self.close_and_wait();
+    }
+}
+
+enum LinuxEncoder {
+    Mp4(FfmpegPipe),
+    Gif { writer: GifEncoder, path: String },
+}
+
+impl LinuxEncoder {
+    fn open(base_no_ext: &str, region: Rect, format: RecordFormat, fps: u32) -> Self {
+        if format == RecordFormat::Mp4 {
+            let mut mp4_path = String::with_capacity(base_no_ext.len() + 4);
+            mp4_path.push_str(base_no_ext);
+            mp4_path.push_str(".mp4");
+            if let Some(ff) = FfmpegPipe::try_spawn(mp4_path, region.w, region.h, fps) {
+                return Self::Mp4(ff);
+            }
+        }
+        let mut gif_path = String::with_capacity(base_no_ext.len() + 4);
+        gif_path.push_str(base_no_ext);
+        gif_path.push_str(".gif");
+        Self::Gif {
+            writer: GifEncoder::new(region.w as u16, region.h as u16),
+            path: gif_path,
+        }
+    }
+
+    fn actual_format(&self) -> RecordFormat {
+        match self {
+            Self::Mp4(_) => RecordFormat::Mp4,
+            Self::Gif { .. } => RecordFormat::Gif,
+        }
+    }
+
+    fn push_frame(&mut self, pixels: &[u32], delay_cs: u16, base_no_ext: &str, region: Rect) {
+        let fell_back = match self {
+            Self::Mp4(ff) => !ff.push_frame(pixels),
+            Self::Gif { writer, .. } => {
+                writer.push_frame_bgra(pixels, delay_cs);
+                false
+            }
+        };
+        if fell_back {
+            // Graceful fallback to built-in GIF if system `ffmpeg` is missing or exited with 127.
+            let mut gif = Self::open(base_no_ext, region, RecordFormat::Gif, 15);
+            if let Self::Gif { ref mut writer, .. } = gif {
+                writer.push_frame_bgra(pixels, delay_cs);
+            }
+            *self = gif;
+        }
+    }
+
+    fn finish(self) -> Result<Option<String>, i32> {
+        match self {
+            Self::Mp4(ff) => ff.finish(),
+            Self::Gif { writer, path } => {
+                if writer.frame_count() == 0 {
+                    return Ok(None);
+                }
+                let bytes = writer.finish();
+                write_file_bytes(&path, &bytes)?;
+                Ok(Some(path))
+            }
+        }
+    }
 }
 
 type XOpenDisplayFn = unsafe extern "C" fn(*const c_char) -> *mut c_void;
@@ -219,20 +449,41 @@ type XNextEventFn = unsafe extern "C" fn(*mut c_void, *mut XEvent) -> c_int;
 type XFlushFn = unsafe extern "C" fn(*mut c_void) -> c_int;
 type XLookupKeysymFn = unsafe extern "C" fn(*mut XKeyEvent, c_int) -> c_ulong;
 
-/// Runs the click-through 4-strip recording border + Mini Control Bar and writes a `.gif` file.
-pub fn run_recording_session(region: Rect, output_path: &str, fps: u32) -> Result<bool, i32> {
-    if region.is_empty() || region.w > u16::MAX as u32 || region.h > u16::MAX as u32 {
+/// Runs the click-through 4-strip recording border + Mini Control Bar and writes `.mp4` or `.gif`.
+pub fn run_recording_session(
+    region: Rect,
+    output_base_no_ext: &str,
+    initial_format: RecordFormat,
+    fps: u32,
+) -> Result<Option<String>, i32> {
+    let region = align_even_rect(region).ok_or(err::ERR_INVALID_ARG)?;
+    if region.w > u16::MAX as u32 || region.h > u16::MAX as u32 {
         return Err(err::ERR_INVALID_ARG);
     }
 
     let x11 = DynLib::open_any(&[b"libX11.so.6\0", b"libX11.so\0"])?;
 
-    let mut session = RecordSessionState::new(RecordFormat::Gif, fps, monotonic_micros(), 0);
-    let mut gif = GifEncoder::new(region.w as u16, region.h as u16);
+    // Start in `Idle` (Ready) so the user can choose `MP4` or `GIF` before starting capture.
+    let mut session = RecordSessionState::idle(initial_format);
+    let mut enc: Option<LinuxEncoder> = None;
 
-    if let Ok(first) = capture_region(region) {
-        gif.push_frame_bgra(&first.pixels, session.gif_delay_cs());
-    }
+    let start_enc = |session: &mut RecordSessionState, enc: &mut Option<LinuxEncoder>| {
+        let want_fmt = session.format;
+        let use_fps = if fps > 0 && want_fmt == RecordFormat::Mp4 {
+            fps
+        } else {
+            want_fmt.default_fps()
+        };
+        let mut e = LinuxEncoder::open(output_base_no_ext, region, want_fmt, use_fps);
+        let actual = e.actual_format();
+        session.format = actual;
+        session.start_recording(monotonic_micros(), if actual == want_fmt { use_fps } else { 0 });
+        if let Ok(first) = capture_region(region) {
+            e.push_frame(&first.pixels, session.gif_delay_cs(), output_base_no_ext, region);
+            session.format = e.actual_format();
+        }
+        *enc = Some(e);
+    };
 
     // SAFETY: Standard libX11 window & event loop lifecycle; all windows/GC/display freed on exit.
     unsafe {
@@ -367,8 +618,9 @@ pub fn run_recording_session(region: Rect, output_path: &str, fps: u32) -> Resul
 
             let now = monotonic_micros();
             if session.tick(now) {
-                if let Ok(frame) = capture_region(region) {
-                    gif.push_frame_bgra(&frame.pixels, session.gif_delay_cs());
+                if let (Ok(frame), Some(ref mut e)) = (capture_region(region), &mut enc) {
+                    e.push_frame(&frame.pixels, session.gif_delay_cs(), output_base_no_ext, region);
+                    session.format = e.actual_format();
                 }
                 needs_redraw = true;
             }
@@ -394,10 +646,18 @@ pub fn run_recording_session(region: Rect, output_path: &str, fps: u32) -> Resul
                                 RecBarHit::Drag => dragging = Some((b.x, b.y)),
                                 RecBarHit::ToggleFormat => {
                                     session.toggle_format();
+                                    if session.phase != RecordPhase::Idle {
+                                        enc = None;
+                                        start_enc(&mut session, &mut enc);
+                                    }
                                     needs_redraw = true;
                                 }
                                 RecBarHit::PauseResume => {
-                                    session.toggle_pause(monotonic_micros());
+                                    if session.phase == RecordPhase::Idle {
+                                        start_enc(&mut session, &mut enc);
+                                    } else {
+                                        session.toggle_pause(monotonic_micros());
+                                    }
                                     needs_redraw = true;
                                 }
                                 RecBarHit::Stop => {
@@ -410,9 +670,15 @@ pub fn run_recording_session(region: Rect, output_path: &str, fps: u32) -> Resul
                     EV_BUTTON_RELEASE => dragging = None,
                     EV_KEY_PRESS => {
                         let mut k = ev.key;
-                        if x_lookup_ks(&mut k, 0) == XK_ESCAPE {
+                        let sym = x_lookup_ks(&mut k, 0);
+                        if sym == XK_ESCAPE {
                             session.request_stop();
                             break;
+                        } else if session.phase == RecordPhase::Idle
+                            && (sym == XK_RETURN || sym == XK_SPACE)
+                        {
+                            start_enc(&mut session, &mut enc);
+                            needs_redraw = true;
                         }
                     }
                     _ => {}
@@ -432,11 +698,9 @@ pub fn run_recording_session(region: Rect, output_path: &str, fps: u32) -> Resul
         let _ = x_close(dpy);
     }
 
-    if gif.frame_count() == 0 {
-        return Ok(false);
+    match enc {
+        Some(e) => e.finish(),
+        None => Ok(None),
     }
-    let bytes = gif.finish();
-    write_file_bytes(output_path, &bytes)?;
-    Ok(true)
 }
 

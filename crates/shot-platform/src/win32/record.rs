@@ -6,6 +6,7 @@
 //! - Renders the `212×34` Mini Control Bar outside the capture bounds (`MM:SS`, `GIF/MP4`, Pause, Stop).
 //! - Event-driven `GetMessageW` + `SetTimer` capture loop feeding `shot_core::gif::GifEncoder`.
 
+use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::ffi::c_void;
@@ -13,8 +14,8 @@ use core::ptr;
 
 use shot_core::gif::GifEncoder;
 use shot_core::rec_ui::{
-    rec_bar_position, render_rec_bar, RecBarHit, RecordFormat, RecordPhase, RecordSessionState,
-    REC_BAR_H, REC_BAR_W,
+    align_even_rect, rec_bar_position, render_rec_bar, RecBarHit, RecordFormat, RecordPhase,
+    RecordSessionState, REC_BAR_H, REC_BAR_W,
 };
 use shot_core::{err, Rect};
 use windows_sys::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
@@ -24,7 +25,7 @@ use windows_sys::Win32::Graphics::Gdi::{
     DIB_RGB_COLORS, PAINTSTRUCT,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE;
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{VK_ESCAPE, VK_RETURN, VK_SPACE};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
     GetSystemMetrics, GetWindowLongPtrW, GetWindowRect, KillTimer, LoadCursorW, PostQuitMessage,
@@ -38,6 +39,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 
 use super::capture::capture_bitblt;
 use super::io::{monotonic_micros, write_file_bytes};
+use super::mp4::MfMp4Writer;
 
 const BORDER_CLASS_W: &[u16] = &[
     b'R' as u16,
@@ -69,11 +71,99 @@ const TIMER_ID: usize = 1;
 const HTCLIENT: LRESULT = 1;
 const HTCAPTION: LRESULT = 2;
 
+enum ActiveEncoder {
+    Mp4 { writer: MfMp4Writer, path: String },
+    Gif { writer: GifEncoder, path: String },
+}
+
+impl ActiveEncoder {
+    fn open(base_no_ext: &str, region: Rect, format: RecordFormat, fps: u32) -> Self {
+        if format == RecordFormat::Mp4 {
+            let mut mp4_path = String::with_capacity(base_no_ext.len() + 4);
+            mp4_path.push_str(base_no_ext);
+            mp4_path.push_str(".mp4");
+            if let Ok(writer) = MfMp4Writer::new(&mp4_path, region, fps) {
+                return Self::Mp4 {
+                    writer,
+                    path: mp4_path,
+                };
+            }
+        }
+        let mut gif_path = String::with_capacity(base_no_ext.len() + 4);
+        gif_path.push_str(base_no_ext);
+        gif_path.push_str(".gif");
+        Self::Gif {
+            writer: GifEncoder::new(region.w as u16, region.h as u16),
+            path: gif_path,
+        }
+    }
+
+    fn actual_format(&self) -> RecordFormat {
+        match self {
+            Self::Mp4 { .. } => RecordFormat::Mp4,
+            Self::Gif { .. } => RecordFormat::Gif,
+        }
+    }
+
+    fn push_frame(&mut self, pixels: &[u32], elapsed_us: u64, delay_cs: u16) {
+        match self {
+            Self::Mp4 { writer, .. } => {
+                let ts_100ns = (elapsed_us as i64).saturating_mul(10);
+                let _ = writer.push_frame_bgra(pixels, ts_100ns);
+            }
+            Self::Gif { writer, .. } => {
+                writer.push_frame_bgra(pixels, delay_cs);
+            }
+        }
+    }
+
+    fn finish(self) -> Result<Option<String>, i32> {
+        match self {
+            Self::Mp4 { writer, path } => {
+                if writer.frame_count() == 0 {
+                    return Ok(None);
+                }
+                writer.finish()?;
+                Ok(Some(path))
+            }
+            Self::Gif { writer, path } => {
+                if writer.frame_count() == 0 {
+                    return Ok(None);
+                }
+                let bytes = writer.finish();
+                write_file_bytes(&path, &bytes)?;
+                Ok(Some(path))
+            }
+        }
+    }
+}
+
 struct RecCtx {
     region: Rect,
+    base_no_ext: String,
+    req_fps: u32,
     session: RecordSessionState,
-    gif: GifEncoder,
+    encoder: Option<ActiveEncoder>,
     bar_buf: Vec<u32>,
+}
+
+unsafe fn begin_recording(hwnd: HWND, ctx: &mut RecCtx) {
+    let want_fmt = ctx.session.format;
+    let fps = if ctx.req_fps > 0 && want_fmt == RecordFormat::Mp4 {
+        ctx.req_fps
+    } else {
+        want_fmt.default_fps()
+    };
+    let mut enc = ActiveEncoder::open(&ctx.base_no_ext, ctx.region, want_fmt, fps);
+    let actual_fmt = enc.actual_format();
+    ctx.session.format = actual_fmt;
+    ctx.session.start_recording(monotonic_micros(), if actual_fmt == want_fmt { fps } else { 0 });
+    if let Ok(first) = capture_bitblt(ctx.region) {
+        enc.push_frame(&first.pixels, 0, ctx.session.gif_delay_cs());
+    }
+    ctx.encoder = Some(enc);
+    SetTimer(hwnd, TIMER_ID, ctx.session.frame_interval_ms(), None);
+    InvalidateRect(hwnd, ptr::null(), 0);
 }
 
 struct RecWindowGuard {
@@ -235,11 +325,20 @@ unsafe extern "system" fn bar_wnd_proc(
             match RecordSessionState::hit_test(x, y) {
                 RecBarHit::ToggleFormat => {
                     ctx.session.toggle_format();
-                    InvalidateRect(hwnd, ptr::null(), 0);
+                    if ctx.session.phase == RecordPhase::Idle {
+                        InvalidateRect(hwnd, ptr::null(), 0);
+                    } else {
+                        ctx.encoder = None;
+                        begin_recording(hwnd, ctx);
+                    }
                 }
                 RecBarHit::PauseResume => {
-                    ctx.session.toggle_pause(monotonic_micros());
-                    InvalidateRect(hwnd, ptr::null(), 0);
+                    if ctx.session.phase == RecordPhase::Idle {
+                        begin_recording(hwnd, ctx);
+                    } else {
+                        ctx.session.toggle_pause(monotonic_micros());
+                        InvalidateRect(hwnd, ptr::null(), 0);
+                    }
                 }
                 RecBarHit::Stop => {
                     ctx.session.request_stop();
@@ -254,16 +353,22 @@ unsafe extern "system" fn bar_wnd_proc(
             if ctx.session.tick(now) {
                 if let Ok(frame) = capture_bitblt(ctx.region) {
                     let delay_cs = ctx.session.gif_delay_cs();
-                    ctx.gif.push_frame_bgra(&frame.pixels, delay_cs);
+                    let elapsed_us = ctx.session.elapsed_us;
+                    if let Some(ref mut enc) = ctx.encoder {
+                        enc.push_frame(&frame.pixels, elapsed_us, delay_cs);
+                    }
                 }
             }
             InvalidateRect(hwnd, ptr::null(), 0);
             0
         }
         WM_KEYDOWN => {
-            if (wparam as u16) == VK_ESCAPE {
+            let vk = wparam as u16;
+            if vk == VK_ESCAPE {
                 ctx.session.request_stop();
                 PostQuitMessage(0);
+            } else if ctx.session.phase == RecordPhase::Idle && (vk == VK_RETURN || vk == VK_SPACE) {
+                begin_recording(hwnd, ctx);
             }
             0
         }
@@ -276,25 +381,28 @@ unsafe extern "system" fn bar_wnd_proc(
     }
 }
 
-/// Runs the click-through recording border + Mini Control Bar and writes a `.gif` file on Stop.
-pub fn run_recording_session(region: Rect, output_path: &str, fps: u32) -> Result<bool, i32> {
-    if region.is_empty() || region.w > u16::MAX as u32 || region.h > u16::MAX as u32 {
+/// Runs the click-through recording border + Mini Control Bar and writes `.mp4` or `.gif`.
+pub fn run_recording_session(
+    region: Rect,
+    output_base_no_ext: &str,
+    initial_format: RecordFormat,
+    fps: u32,
+) -> Result<Option<String>, i32> {
+    // Enforce even width & height (`w & !1`, `h & !1`) for H.264 / NV12 compatibility.
+    let region = align_even_rect(region).ok_or(err::ERR_INVALID_ARG)?;
+    if region.w > u16::MAX as u32 || region.h > u16::MAX as u32 {
         return Err(err::ERR_INVALID_ARG);
     }
 
-    let now = monotonic_micros();
+    // Start in `Idle` (Ready) so the user can choose `MP4` or `GIF` before starting capture.
     let mut ctx = RecCtx {
         region,
-        session: RecordSessionState::new(RecordFormat::Gif, fps, now, 0),
-        gif: GifEncoder::new(region.w as u16, region.h as u16),
+        base_no_ext: String::from(output_base_no_ext),
+        req_fps: fps,
+        session: RecordSessionState::idle(initial_format),
+        encoder: None,
         bar_buf: vec![0xFF18_1A1Fu32; (REC_BAR_W as usize) * (REC_BAR_H as usize)],
     };
-
-    // Capture initial frame immediately so even a very short recording has >= 1 valid frame.
-    if let Ok(first) = capture_bitblt(region) {
-        let cs = ctx.session.gif_delay_cs();
-        ctx.gif.push_frame_bgra(&first.pixels, cs);
-    }
 
     // SAFETY: Standard Win32 window + timer lifecycle with guaranteed RAII `RecWindowGuard`.
     unsafe {
@@ -385,7 +493,7 @@ pub fn run_recording_session(region: Rect, output_path: &str, fps: u32) -> Resul
         }
 
         ShowWindow(hwnd_bar, SW_SHOWNOACTIVATE);
-        SetTimer(hwnd_bar, TIMER_ID, ctx.session.frame_interval_ms(), None);
+        InvalidateRect(hwnd_bar, ptr::null(), 0);
 
         let mut msg: MSG = core::mem::zeroed();
         while GetMessageW(&mut msg, ptr::null_mut(), 0, 0) > 0 {
@@ -397,11 +505,9 @@ pub fn run_recording_session(region: Rect, output_path: &str, fps: u32) -> Resul
         }
     }
 
-    if ctx.gif.frame_count() == 0 {
-        return Ok(false);
+    match ctx.encoder.take() {
+        Some(enc) => enc.finish(),
+        None => Ok(None),
     }
-    let bytes = ctx.gif.finish();
-    write_file_bytes(output_path, &bytes)?;
-    Ok(true)
 }
 

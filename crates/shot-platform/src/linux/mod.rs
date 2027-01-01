@@ -18,6 +18,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::ffi::{c_char, c_int, c_long};
 use core::ptr;
+use shot_core::rec_ui::RecordFormat;
 use shot_core::{err, AppConfig, AppState, DefaultCaptureMode, OverlayAction, RawImage, Rect};
 
 use crate::PlatformBackend;
@@ -277,10 +278,11 @@ impl PlatformBackend for LinuxBackend {
     fn run_recording_session(
         &mut self,
         region_virtual: Rect,
-        output_path: &str,
+        output_base_no_ext: &str,
+        initial_format: RecordFormat,
         fps: u32,
-    ) -> Result<bool, i32> {
-        record::run_recording_session(region_virtual, output_path, fps)
+    ) -> Result<Option<String>, i32> {
+        record::run_recording_session(region_virtual, output_base_no_ext, initial_format, fps)
     }
 }
 

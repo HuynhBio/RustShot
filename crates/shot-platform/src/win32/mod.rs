@@ -5,6 +5,7 @@ pub mod clipboard;
 mod com;
 pub mod dialog;
 pub mod http;
+pub mod mp4;
 pub mod pin;
 pub mod record;
 pub mod settings;
@@ -15,6 +16,7 @@ pub mod window;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::ptr;
+use shot_core::rec_ui::RecordFormat;
 use shot_core::{err, AppConfig, AppState, DefaultCaptureMode, OverlayAction, RawImage, Rect};
 use windows_sys::Win32::Foundation::{FreeLibrary, HWND};
 use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryA};
@@ -176,10 +178,11 @@ impl PlatformBackend for Win32Backend {
     fn run_recording_session(
         &mut self,
         region_virtual: Rect,
-        output_path: &str,
+        output_base_no_ext: &str,
+        initial_format: RecordFormat,
         fps: u32,
-    ) -> Result<bool, i32> {
-        record::run_recording_session(region_virtual, output_path, fps)
+    ) -> Result<Option<String>, i32> {
+        record::run_recording_session(region_virtual, output_base_no_ext, initial_format, fps)
     }
 }
 

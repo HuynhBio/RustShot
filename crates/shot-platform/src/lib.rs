@@ -7,6 +7,7 @@ extern crate alloc;
 
 use alloc::string::String;
 use alloc::vec::Vec;
+use shot_core::rec_ui::RecordFormat;
 use shot_core::{AppConfig, AppState, DefaultCaptureMode, OverlayAction, RawImage, Rect};
 
 #[cfg(windows)]
@@ -70,13 +71,15 @@ pub trait PlatformBackend {
         Err(shot_core::err::ERR_UNSUPPORTED)
     }
 
-    /// Runs click-through border + Mini Control Bar recording session and saves GIF to `output_path`.
+    /// Runs click-through border + Mini Control Bar recording session (MP4 or GIF).
+    /// Returns `Ok(Some(saved_path))` on save, or `Ok(None)` if no frames were recorded.
     fn run_recording_session(
         &mut self,
         _region_virtual: Rect,
-        _output_path: &str,
+        _output_base_no_ext: &str,
+        _initial_format: RecordFormat,
         _fps: u32,
-    ) -> Result<bool, i32> {
+    ) -> Result<Option<String>, i32> {
         Err(shot_core::err::ERR_UNSUPPORTED)
     }
 }
