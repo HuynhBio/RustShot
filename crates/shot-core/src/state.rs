@@ -8,7 +8,9 @@ use crate::compositor::{
 use crate::dirty::DirtyRegion;
 use crate::ini::Language;
 use crate::raster::snap_angle_45;
-use crate::toolbar::{self, ToolbarButton, WHEEL_COLORS};
+use crate::toolbar::{
+    self, ColorPickerHit, ToolbarButton, COLOR_POPUP_H, COLOR_POPUP_W, WHEEL_COLORS,
+};
 use crate::{RawImage, Rect, ToolKind};
 
 /// Result returned by the interactive overlay window.
@@ -132,6 +134,8 @@ enum DragMode {
     Moving { offset_x: i32, offset_y: i32 },
     Resizing { handle: ResizeHandle, origin: Rect },
     Drawing { tool: ToolKind },
+    ColorSv,
+    ColorHue,
 }
 
 const CORNER_HIT_RADIUS: i32 = 8; // 16x16 px hitbox for L-brackets
@@ -144,6 +148,9 @@ pub struct AppState {
     pub active_tool: ToolKind,
     pub store: AnnotationStore,
     pub active_color: u32,
+    pub color_hue: u16,
+    pub color_sat: u8,
+    pub color_val: u8,
     pub thickness: u8,
     pub text_font_size: u16,
     pub text_font_family: FontFamily,
@@ -163,11 +170,15 @@ pub struct AppState {
 
 impl Default for AppState {
     fn default() -> Self {
+        let (h, s, v) = toolbar::rgb_to_hsv(WHEEL_COLORS[0]);
         Self {
             selection: None,
             active_tool: ToolKind::Select,
             store: AnnotationStore::new(),
             active_color: WHEEL_COLORS[0],
+            color_hue: h,
+            color_sat: s,
+            color_val: v,
             thickness: 3,
             text_font_size: 24,
             text_font_family: FontFamily::Sans,
@@ -259,9 +270,28 @@ impl AppState {
         None
     }
 
-    /// Updates `active_color`, updates any live Text being edited, and invalidates toolbar swatch.
+    /// Updates `active_color` (and syncs HSV), updates live Text, and invalidates toolbar & picker.
     pub fn set_active_color(&mut self, color: u32, screen_w: u32, screen_h: u32) {
         let solid = color | 0xFF00_0000;
+        let (h, s, v) = toolbar::rgb_to_hsv(solid);
+        if s > 0 {
+            self.color_hue = h;
+        }
+        self.color_sat = s;
+        self.color_val = v;
+        self.apply_active_color_visuals(solid, screen_w, screen_h);
+    }
+
+    /// Updates `active_color` directly from HSV sliders without losing hue on grayscale values.
+    pub fn set_active_hsv(&mut self, h: u16, s: u8, v: u8, screen_w: u32, screen_h: u32) {
+        self.color_hue = h % 360;
+        self.color_sat = s;
+        self.color_val = v;
+        let solid = toolbar::hsv_to_rgb(self.color_hue, s, v);
+        self.apply_active_color_visuals(solid, screen_w, screen_h);
+    }
+
+    fn apply_active_color_visuals(&mut self, solid: u32, screen_w: u32, screen_h: u32) {
         self.active_color = solid;
         if let Some(tid) = self.editing_text_id {
             if self.store.set_text_color(tid, solid) {
@@ -273,6 +303,9 @@ impl AppState {
                 self.dirty
                     .mark(toolbar::toolbar_visual_rect(sel, screen_w, screen_h));
             }
+        }
+        if let Some((cx, cy)) = self.color_wheel_pos {
+            self.dirty.mark(toolbar::color_wheel_rect(cx, cy));
         }
     }
 
@@ -307,8 +340,10 @@ impl AppState {
             self.dirty.mark(toolbar::color_wheel_rect(ox, oy));
             return None;
         }
-        let cx = x.clamp(64, (screen_w as i32 - 64).max(64));
-        let cy = y.clamp(64, (screen_h as i32 - 64).max(64));
+        let half_w = COLOR_POPUP_W / 2 + 6;
+        let half_h = COLOR_POPUP_H / 2 + 6;
+        let cx = x.clamp(half_w, (screen_w as i32 - half_w).max(half_w));
+        let cy = y.clamp(half_h, (screen_h as i32 - half_h).max(half_h));
         self.color_wheel_pos = Some((cx, cy));
         self.dirty.mark(toolbar::color_wheel_rect(cx, cy));
         None
@@ -398,13 +433,31 @@ impl AppState {
         let x = x.clamp(0, (screen_w as i32 - 1).max(0));
         let y = y.clamp(0, (screen_h as i32 - 1).max(0));
 
-        // 1. Active Color Wheel takes priority.
+        // 1. Active HSV Color Picker popup takes priority.
         if let Some((cx, cy)) = self.color_wheel_pos {
-            if let Some(color) = toolbar::color_wheel_hit_test(cx, cy, x, y) {
-                self.set_active_color(color, screen_w, screen_h);
+            match toolbar::color_picker_hit_test(cx, cy, x, y) {
+                Some(ColorPickerHit::SvSquare { s, v }) => {
+                    self.set_active_hsv(self.color_hue, s, v, screen_w, screen_h);
+                    self.drag = DragMode::ColorSv;
+                }
+                Some(ColorPickerHit::HueSlider { h }) => {
+                    self.set_active_hsv(h, self.color_sat, self.color_val, screen_w, screen_h);
+                    self.drag = DragMode::ColorHue;
+                }
+                Some(ColorPickerHit::Preset(color)) => {
+                    self.set_active_color(color, screen_w, screen_h);
+                }
+                Some(ColorPickerHit::Eyedropper) => {
+                    self.color_wheel_pos = None;
+                    self.color_picker_active = true;
+                    self.dirty.mark(toolbar::color_wheel_rect(cx, cy));
+                }
+                Some(ColorPickerHit::Inside) => {}
+                None => {
+                    self.color_wheel_pos = None;
+                    self.dirty.mark(toolbar::color_wheel_rect(cx, cy));
+                }
             }
-            self.color_wheel_pos = None;
-            self.dirty.mark(toolbar::color_wheel_rect(cx, cy));
             return None;
         }
 
@@ -420,10 +473,11 @@ impl AppState {
                     let i_rect = text_italic_btn_rect(pill);
                     let c_rect = text_color_btn_rect(pill);
                     if x >= c_rect.x && x < c_rect.x + c_rect.w as i32 {
-                        let wy = if pill.y >= 132 {
-                            pill.y - 68
+                        let off = COLOR_POPUP_H / 2 + 10;
+                        let wy = if pill.y >= COLOR_POPUP_H + 16 {
+                            pill.y - off
                         } else {
-                            pill.y + pill.h as i32 + 68
+                            pill.y + pill.h as i32 + off
                         };
                         let _ = self.handle_right_click(
                             c_rect.x + (c_rect.w as i32) / 2,
@@ -455,14 +509,15 @@ impl AppState {
                     self.config.hidden_buttons_mask,
                 ) {
                     if btn == ToolbarButton::ColorSwatch {
-                        // Keep live Text editing open and pop Color Wheel cleanly above/below the bar.
+                        // Keep live Text editing open and pop HSV Color Picker cleanly above/below the bar.
                         let bar = toolbar::toolbar_rect(sel, screen_w, screen_h);
                         let br = toolbar::button_rect(bar, ToolbarButton::ColorSwatch);
                         let wx = br.x + (br.w as i32) / 2;
-                        let wy = if bar.y >= 132 {
-                            bar.y - 68
+                        let off = COLOR_POPUP_H / 2 + 10;
+                        let wy = if bar.y >= COLOR_POPUP_H + 16 {
+                            bar.y - off
                         } else {
-                            bar.y + bar.h as i32 + 68
+                            bar.y + bar.h as i32 + off
                         };
                         let _ = self.handle_right_click(wx, wy, screen_w, screen_h);
                         return None;
@@ -729,6 +784,18 @@ impl AppState {
                 if let Some(new_ann) = self.store.active().last().copied() {
                     self.dirty.mark(old_bounds);
                     self.dirty.mark(self.store.bounds(&new_ann));
+                }
+            }
+            DragMode::ColorSv => {
+                if let Some((cx, cy)) = self.color_wheel_pos {
+                    let (s, v) = toolbar::color_picker_sv_from_pos(cx, cy, x, y);
+                    self.set_active_hsv(self.color_hue, s, v, screen_w, screen_h);
+                }
+            }
+            DragMode::ColorHue => {
+                if let Some((_, cy)) = self.color_wheel_pos {
+                    let h = toolbar::color_picker_hue_from_pos(cy, y);
+                    self.set_active_hsv(h, self.color_sat, self.color_val, screen_w, screen_h);
                 }
             }
         }
@@ -1191,11 +1258,18 @@ mod tests {
         let sw = toolbar::button_rect(bar, ToolbarButton::ColorSwatch);
         st.handle_mouse_down(sw.x + 5, sw.y + 5, 1280, 720);
         assert_eq!(st.editing_text_id, Some(tid));
-        let (wx, wy) = st.color_wheel_pos.expect("color wheel should open");
+        let (wx, wy) = st.color_wheel_pos.expect("color picker should open");
+        let bx = wx - COLOR_POPUP_W / 2;
+        let by = wy - COLOR_POPUP_H / 2;
 
-        // Pick Yellow (index 2: offset (36, -21)) -> updates active_color AND live Text annotation.
-        st.handle_mouse_down(wx + 36, wy - 21, 1280, 720);
-        assert_eq!(st.active_color, WHEEL_COLORS[2]);
+        // Drag Hue slider to green (~120°) and pick full saturation/value in SV square -> custom color!
+        st.handle_mouse_down(bx + 190, by + 48, 1280, 720);
+        st.handle_mouse_move(bx + 190, by + 48, 1280, 720);
+        st.handle_mouse_up(bx + 190, by + 48, 1280, 720);
+        st.handle_mouse_down(bx + 175, by + 10, 1280, 720);
+        st.handle_mouse_up(bx + 175, by + 10, 1280, 720);
+        let picked = st.active_color;
+        assert_ne!(picked, WHEEL_COLORS[0]);
         assert_eq!(st.editing_text_id, Some(tid));
         let text_ann = st
             .store
@@ -1204,12 +1278,14 @@ mod tests {
             .rev()
             .find(|a| a.kind == ToolKind::Text && a.extra_id == tid)
             .unwrap();
-        assert_eq!(text_ann.color, WHEEL_COLORS[2]);
+        assert_eq!(text_ann.color, picked);
 
-        // Highlight (Marker) and Pencil inherit the selected color.
+        // Close picker by clicking outside, then Highlight (Marker) inherits the custom color.
+        st.handle_mouse_down(5, 5, 1280, 720);
+        assert!(st.color_wheel_pos.is_none());
         st.active_tool = ToolKind::Marker;
         st.handle_mouse_down(100, 150, 1280, 720);
-        assert_eq!(st.store.active().last().unwrap().color, WHEEL_COLORS[2]);
+        assert_eq!(st.store.active().last().unwrap().color, picked);
 
         st.set_active_color(WHEEL_COLORS[3], 1280, 720); // Green
         st.active_tool = ToolKind::Pencil;

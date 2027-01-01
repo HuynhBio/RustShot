@@ -183,9 +183,18 @@ pub fn composite_band(bg: &RawImage, state: &AppState, band: Rect, scratch: &mut
         }
     }
 
-    // 4. Color Wheel popup (if open).
+    // 4. Interactive HSV Color Picker popup (if open).
     if let Some((cx, cy)) = state.color_wheel_pos {
-        toolbar::render_color_wheel_band(scratch, band, cx, cy, state.active_color);
+        toolbar::render_color_wheel_band(
+            scratch,
+            band,
+            cx,
+            cy,
+            state.active_color,
+            state.color_hue,
+            state.color_sat,
+            state.color_val,
+        );
     }
 }
 

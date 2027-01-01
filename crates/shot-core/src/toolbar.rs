@@ -170,7 +170,19 @@ impl ToolbarButton {
     }
 }
 
-/// 12-color palette displayed in the Color Wheel popup (ARGB8888).
+/// 8 quick-access preset swatches shown at the bottom of the interactive HSV Color Picker.
+pub const QUICK_COLORS: [u32; 8] = [
+    0xFFEA_580C, // Rust Orange
+    0xFFFF_3B30, // Red
+    0xFFFF_CC00, // Yellow
+    0xFF34_C759, // Green
+    0xFF38_BDF8, // Sky Blue
+    0xFFAF_52DE, // Purple
+    0xFFFF_FFFF, // White
+    0xFF11_1111, // Black
+];
+
+/// Full 12-color palette (kept for compatibility and defaults).
 pub const WHEEL_COLORS: [u32; 12] = [
     0xFFEA_580C, // Rust Orange (default)
     0xFFFF_3B30, // Red
@@ -186,23 +198,96 @@ pub const WHEEL_COLORS: [u32; 12] = [
     0xFF11_1111, // Black
 ];
 
-const WHEEL_OFFSETS: [(i32, i32); 12] = [
-    (0, -42),
-    (21, -36),
-    (36, -21),
-    (42, 0),
-    (36, 21),
-    (21, 36),
-    (0, 42),
-    (-21, 36),
-    (-36, 21),
-    (-42, 0),
-    (-36, -21),
-    (-21, -36),
-];
+pub const COLOR_POPUP_W: i32 = 212;
+pub const COLOR_POPUP_H: i32 = 186;
+const SV_OFF_X: i32 = 10;
+const SV_OFF_Y: i32 = 10;
+const SV_W: i32 = 166;
+const SV_H: i32 = 114;
+const HUE_OFF_X: i32 = 186;
+const HUE_W: i32 = 16;
+const EYE_OFF_X: i32 = 178;
+const EYE_OFF_Y: i32 = 130;
+const EYE_SIZE: i32 = 24;
+const PRESET_Y: i32 = 168;
+const PRESET_START_X: i32 = 22;
+const PRESET_STEP_X: i32 = 24;
+const PRESET_RADIUS: i32 = 8;
 
-const WHEEL_RADIUS: i32 = 58;
-const SWATCH_RADIUS: i32 = 10;
+/// Hit-test result for the interactive HSV Color Picker popup.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ColorPickerHit {
+    SvSquare { s: u8, v: u8 },
+    HueSlider { h: u16 },
+    Preset(u32),
+    Eyedropper,
+    Inside,
+}
+
+/// Pure integer HSV (`h: 0..360`, `s: 0..=255`, `v: 0..=255`) to opaque ARGB8888 conversion.
+#[must_use]
+pub const fn hsv_to_rgb(h: u16, s: u8, v: u8) -> u32 {
+    let h = h % 360;
+    let region = h / 60;
+    let rem = (h % 60) as u32;
+    let v32 = v as u32;
+    let s32 = s as u32;
+    let p = (v32 * (255 - s32)) / 255;
+    let q = (v32 * (255 - (s32 * rem) / 60)) / 255;
+    let t = (v32 * (255 - (s32 * (60 - rem)) / 60)) / 255;
+    let (r, g, b) = match region {
+        0 => (v32, t, p),
+        1 => (q, v32, p),
+        2 => (p, v32, t),
+        3 => (p, q, v32),
+        4 => (t, p, v32),
+        _ => (v32, p, q),
+    };
+    0xFF00_0000 | (r << 16) | (g << 8) | b
+}
+
+/// Pure integer RGB (`0xAARRGGBB`) to HSV (`h: 0..360`, `s: 0..=255`, `v: 0..=255`) conversion.
+#[must_use]
+pub const fn rgb_to_hsv(color: u32) -> (u16, u8, u8) {
+    let r = ((color >> 16) & 0xFF) as i32;
+    let g = ((color >> 8) & 0xFF) as i32;
+    let b = (color & 0xFF) as i32;
+    let max = if r >= g && r >= b {
+        r
+    } else if g >= b {
+        g
+    } else {
+        b
+    };
+    let min = if r <= g && r <= b {
+        r
+    } else if g <= b {
+        g
+    } else {
+        b
+    };
+    let delta = max - min;
+    let v = max as u8;
+    let s = if max == 0 {
+        0
+    } else {
+        ((delta * 255) / max) as u8
+    };
+    let h = if delta == 0 {
+        0
+    } else if max == r {
+        let mut d = (60 * (g - b)) / delta;
+        if d < 0 {
+            d += 360;
+        }
+        d as u16
+    } else if max == g {
+        ((60 * (b - r)) / delta + 120) as u16
+    } else {
+        ((60 * (r - g)) / delta + 240) as u16
+    };
+    (h % 360, s, v)
+}
 
 const BAR_HEIGHT: u32 = 40;
 const BAR_RADIUS: i32 = 10;
@@ -338,70 +423,212 @@ pub fn hit_test_masked(
     None
 }
 
-/// Bounding rectangle of the Color Wheel popup centered at `(cx, cy)`.
+/// Bounding rectangle of the interactive HSV Color Picker popup centered at `(cx, cy)`.
 #[must_use]
 pub fn color_wheel_rect(cx: i32, cy: i32) -> Rect {
     Rect::new(
-        cx - WHEEL_RADIUS - 2,
-        cy - WHEEL_RADIUS - 2,
-        ((WHEEL_RADIUS + 2) * 2 + 1) as u32,
-        ((WHEEL_RADIUS + 2) * 2 + 1) as u32,
+        cx - COLOR_POPUP_W / 2,
+        cy - COLOR_POPUP_H / 2,
+        COLOR_POPUP_W as u32,
+        (COLOR_POPUP_H + 3) as u32, // includes 2px soft shadow
     )
 }
 
-/// Hit-tests `(x, y)` against the 12 color wheel swatches centered at `(cx, cy)`.
+/// Computes `(s, v)` clamped inside the SV square for pointer `(x, y)`.
 #[must_use]
-pub fn color_wheel_hit_test(cx: i32, cy: i32, x: i32, y: i32) -> Option<u32> {
-    let r2 = (SWATCH_RADIUS + 2) * (SWATCH_RADIUS + 2);
-    for (i, &(ox, oy)) in WHEEL_OFFSETS.iter().enumerate() {
-        let dx = x - (cx + ox);
-        let dy = y - (cy + oy);
-        if dx * dx + dy * dy <= r2 {
-            return Some(WHEEL_COLORS[i]);
-        }
-    }
-    None
+pub fn color_picker_sv_from_pos(cx: i32, cy: i32, x: i32, y: i32) -> (u8, u8) {
+    let bx = cx - COLOR_POPUP_W / 2 + SV_OFF_X;
+    let by = cy - COLOR_POPUP_H / 2 + SV_OFF_Y;
+    let lx = (x - bx).clamp(0, SV_W - 1);
+    let ly = (y - by).clamp(0, SV_H - 1);
+    let s = ((lx * 255) / (SV_W - 1)) as u8;
+    let v = (255 - (ly * 255) / (SV_H - 1)) as u8;
+    (s, v)
 }
 
-/// Renders the anti-aliased Color Wheel popup clipped strictly to `band`.
+/// Computes `hue (0..360)` clamped inside the vertical Hue slider for pointer `y`.
+#[must_use]
+pub fn color_picker_hue_from_pos(cy: i32, y: i32) -> u16 {
+    let by = cy - COLOR_POPUP_H / 2 + SV_OFF_Y;
+    let ly = (y - by).clamp(0, SV_H - 1);
+    ((ly * 359) / (SV_H - 1)) as u16
+}
+
+/// Hit-tests `(x, y)` against the interactive HSV Color Picker popup centered at `(cx, cy)`.
+#[must_use]
+pub fn color_picker_hit_test(cx: i32, cy: i32, x: i32, y: i32) -> Option<ColorPickerHit> {
+    let bx = cx - COLOR_POPUP_W / 2;
+    let by = cy - COLOR_POPUP_H / 2;
+    if x < bx || y < by || x >= bx + COLOR_POPUP_W || y >= by + COLOR_POPUP_H {
+        return None;
+    }
+
+    // 1. SV Square
+    let sv_x = bx + SV_OFF_X;
+    let sv_y = by + SV_OFF_Y;
+    if x >= sv_x && y >= sv_y && x < sv_x + SV_W && y < sv_y + SV_H {
+        let (s, v) = color_picker_sv_from_pos(cx, cy, x, y);
+        return Some(ColorPickerHit::SvSquare { s, v });
+    }
+
+    // 2. Hue Slider (allow 3px horizontal grab tolerance)
+    let hx = bx + HUE_OFF_X;
+    if x >= hx - 3 && y >= sv_y && x < hx + HUE_W + 3 && y < sv_y + SV_H {
+        return Some(ColorPickerHit::HueSlider {
+            h: color_picker_hue_from_pos(cy, y),
+        });
+    }
+
+    // 3. Eyedropper button
+    let ex = bx + EYE_OFF_X;
+    let ey = by + EYE_OFF_Y;
+    if x >= ex && y >= ey && x < ex + EYE_SIZE && y < ey + EYE_SIZE {
+        return Some(ColorPickerHit::Eyedropper);
+    }
+
+    // 4. Quick preset circles
+    let r2 = (PRESET_RADIUS + 2) * (PRESET_RADIUS + 2);
+    for (i, &col) in QUICK_COLORS.iter().enumerate() {
+        let px = bx + PRESET_START_X + (i as i32) * PRESET_STEP_X;
+        let py = by + PRESET_Y;
+        let dx = x - px;
+        let dy = y - py;
+        if dx * dx + dy * dy <= r2 {
+            return Some(ColorPickerHit::Preset(col));
+        }
+    }
+
+    Some(ColorPickerHit::Inside)
+}
+
+/// Renders the interactive HSV Color Picker popup clipped strictly to `band`.
 pub fn render_color_wheel_band(
     scratch: &mut [u32],
     band: Rect,
     cx: i32,
     cy: i32,
     active_color: u32,
+    hue: u16,
+    sat: u8,
+    val: u8,
 ) {
-    if color_wheel_rect(cx, cy).intersect(band).is_none() {
+    let vis_outer = color_wheel_rect(cx, cy);
+    if vis_outer.intersect(band).is_none() {
         return;
     }
-    let fcx = cx as f32 + 0.5;
-    let fcy = cy as f32 + 0.5;
-    draw_circle_fill_aa(scratch, band, fcx, fcy, WHEEL_RADIUS as f32, theme::SURFACE_BG);
-    draw_circle_ring_aa(
-        scratch,
-        band,
-        fcx,
-        fcy,
-        WHEEL_RADIUS as f32,
-        0.75,
-        theme::SURFACE_BORDER,
-    );
-    draw_circle_fill_aa(scratch, band, fcx, fcy, 13.5, active_color | 0xFF00_0000);
-    draw_circle_ring_aa(scratch, band, fcx, fcy, 14.2, 0.7, theme::WHITE);
-    for (i, &(ox, oy)) in WHEEL_OFFSETS.iter().enumerate() {
-        let sx = (cx + ox) as f32 + 0.5;
-        let sy = (cy + oy) as f32 + 0.5;
-        let col = WHEEL_COLORS[i];
-        draw_circle_fill_aa(scratch, band, sx, sy, SWATCH_RADIUS as f32, col);
+
+    let bx = cx - COLOR_POPUP_W / 2;
+    let by = cy - COLOR_POPUP_H / 2;
+    let popup = Rect::new(bx, by, COLOR_POPUP_W as u32, COLOR_POPUP_H as u32);
+
+    // Drop shadow + dark translucent card + 1px border.
+    let shadow = Rect::new(bx + 2, by + 2, (COLOR_POPUP_W - 4) as u32, COLOR_POPUP_H as u32);
+    fill_rounded_rect_clipped(scratch, band, shadow, 10, theme::SHADOW_COLOR);
+    fill_rounded_rect_clipped(scratch, band, popup, 10, theme::SURFACE_BG);
+    stroke_rounded_rect_clipped(scratch, band, popup, 10, theme::SURFACE_BORDER);
+
+    let stride = band.w as usize;
+
+    // 1. SV Square (166 × 114 px)
+    let sv_rect = Rect::new(bx + SV_OFF_X, by + SV_OFF_Y, SV_W as u32, SV_H as u32);
+    if let Some(vis) = sv_rect.intersect(band) {
+        for y in vis.y..vis.y + vis.h as i32 {
+            let ly = y - sv_rect.y;
+            let v = (255 - (ly * 255) / (SV_H - 1)) as u8;
+            let row_off = ((y - band.y) as usize) * stride;
+            for x in vis.x..vis.x + vis.w as i32 {
+                let lx = x - sv_rect.x;
+                let s = ((lx * 255) / (SV_W - 1)) as u8;
+                scratch[row_off + (x - band.x) as usize] = hsv_to_rgb(hue, s, v);
+            }
+        }
+    }
+    stroke_rounded_rect_clipped(scratch, band, sv_rect, 2, theme::SURFACE_BORDER);
+
+    // SV selection crosshair ring
+    let cur_sx = sv_rect.x as f32 + ((sat as f32) * (SV_W - 1) as f32 / 255.0) + 0.5;
+    let cur_sy = sv_rect.y as f32 + (((255 - val) as f32) * (SV_H - 1) as f32 / 255.0) + 0.5;
+    draw_circle_ring_aa(scratch, band, cur_sx, cur_sy, 5.2, 0.9, 0xCC00_0000);
+    draw_circle_ring_aa(scratch, band, cur_sx, cur_sy, 4.2, 0.9, theme::WHITE);
+
+    // 2. Vertical Hue Slider (16 × 114 px)
+    let hue_rect = Rect::new(bx + HUE_OFF_X, by + SV_OFF_Y, HUE_W as u32, SV_H as u32);
+    if let Some(vis) = hue_rect.intersect(band) {
+        for y in vis.y..vis.y + vis.h as i32 {
+            let ly = y - hue_rect.y;
+            let h = ((ly * 359) / (SV_H - 1)) as u16;
+            let col = hsv_to_rgb(h, 255, 255);
+            let row_off = ((y - band.y) as usize) * stride;
+            for x in vis.x..vis.x + vis.w as i32 {
+                scratch[row_off + (x - band.x) as usize] = col;
+            }
+        }
+    }
+    stroke_rounded_rect_clipped(scratch, band, hue_rect, 2, theme::SURFACE_BORDER);
+
+    // Hue thumb bar
+    let hy = hue_rect.y + ((hue as i32) * (SV_H - 1)) / 359;
+    let thumb = Rect::new(hue_rect.x - 2, hy - 2, (HUE_W + 4) as u32, 5);
+    fill_rounded_rect_clipped(scratch, band, thumb, 2, theme::WHITE);
+    stroke_rounded_rect_clipped(scratch, band, thumb, 2, 0xCC00_0000);
+
+    // 3. Preview swatch + live #RRGGBB hex + Eyedropper button
+    let prev = Rect::new(bx + 10, by + 132, 26, 20);
+    fill_rounded_rect_clipped(scratch, band, prev, 4, active_color | 0xFF00_0000);
+    stroke_rounded_rect_clipped(scratch, band, prev, 4, theme::SURFACE_BORDER);
+
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let hex_buf = [
+        b'#',
+        HEX[((active_color >> 20) & 0xF) as usize],
+        HEX[((active_color >> 16) & 0xF) as usize],
+        HEX[((active_color >> 12) & 0xF) as usize],
+        HEX[((active_color >> 8) & 0xF) as usize],
+        HEX[((active_color >> 4) & 0xF) as usize],
+        HEX[(active_color & 0xF) as usize],
+    ];
+    draw_ascii_5x7(scratch, band, bx + 44, by + 139, &hex_buf, theme::WHITE);
+
+    // Eyedropper button (24×24)
+    let eye = Rect::new(bx + EYE_OFF_X, by + EYE_OFF_Y, EYE_SIZE as u32, EYE_SIZE as u32);
+    fill_rounded_rect_clipped(scratch, band, eye, 5, theme::BTN_HOVER_BG);
+    stroke_rounded_rect_clipped(scratch, band, eye, 5, theme::SURFACE_BORDER);
+    {
+        const EYE_SEGS: [[u8; 4]; 5] = [
+            [115, 25, 135, 45], // bulb
+            [95, 35, 125, 65],  // collar
+            [108, 48, 52, 104], // barrel top
+            [112, 52, 56, 108], // barrel bottom
+            [54, 106, 28, 132], // tip
+        ];
+        let mut c = IconCanvas::centered(scratch, band, eye, 14.0, 0.72);
+        c.segs(&EYE_SEGS, theme::ICON_DEFAULT);
+    }
+
+    // 4. 8 Quick-access preset swatches
+    for (i, &col) in QUICK_COLORS.iter().enumerate() {
+        let sx = (bx + PRESET_START_X + (i as i32) * PRESET_STEP_X) as f32 + 0.5;
+        let sy = (by + PRESET_Y) as f32 + 0.5;
+        draw_circle_fill_aa(scratch, band, sx, sy, PRESET_RADIUS as f32, col);
         if (col & 0x00FF_FFFF) == (active_color & 0x00FF_FFFF) {
             draw_circle_ring_aa(
                 scratch,
                 band,
                 sx,
                 sy,
-                (SWATCH_RADIUS + 2) as f32,
+                (PRESET_RADIUS + 2) as f32,
                 0.9,
                 theme::WHITE,
+            );
+        } else {
+            draw_circle_ring_aa(
+                scratch,
+                band,
+                sx,
+                sy,
+                PRESET_RADIUS as f32,
+                0.6,
+                theme::SURFACE_BORDER,
             );
         }
     }
@@ -591,6 +818,7 @@ pub(crate) fn glyph_5x7(ch: u8) -> [u8; 7] {
         b'(' => [0b00010, 0b00100, 0b01000, 0b01000, 0b01000, 0b00100, 0b00010],
         b')' => [0b01000, 0b00100, 0b00010, 0b00010, 0b00010, 0b00100, 0b01000],
         b'*' => [0b00000, 0b10001, 0b01010, 0b00100, 0b01010, 0b10001, 0b00000], // × multiplication sign
+        b'#' => [0b01010, 0b11111, 0b01010, 0b01010, 0b11111, 0b01010, 0b00000],
         _ => [0; 7],
     }
 }
@@ -1175,9 +1403,41 @@ mod tests {
     }
 
     #[test]
-    fn color_wheel_hit_test_selects_swatch() {
-        assert_eq!(color_wheel_hit_test(200, 200, 200, 158), Some(WHEEL_COLORS[0]));
-        assert_eq!(color_wheel_hit_test(200, 200, 200, 200), None);
+    fn color_picker_hsv_roundtrip_and_hit_test() {
+        // Pure red / green / blue roundtrip
+        assert_eq!(hsv_to_rgb(0, 255, 255), 0xFFFF_0000);
+        assert_eq!(hsv_to_rgb(120, 255, 255), 0xFF00_FF00);
+        assert_eq!(hsv_to_rgb(240, 255, 255), 0xFF00_00FF);
+        let (h, s, v) = rgb_to_hsv(0xFFEA_580C);
+        assert!((18..=24).contains(&h));
+        assert!(s > 230 && v > 220);
+
+        let cx = 200;
+        let cy = 200;
+        let bx = cx - COLOR_POPUP_W / 2;
+        let by = cy - COLOR_POPUP_H / 2;
+        // Inside SV square
+        assert!(matches!(
+            color_picker_hit_test(cx, cy, bx + SV_OFF_X + 20, by + SV_OFF_Y + 20),
+            Some(ColorPickerHit::SvSquare { .. })
+        ));
+        // Inside Hue slider
+        assert!(matches!(
+            color_picker_hit_test(cx, cy, bx + HUE_OFF_X + 4, by + SV_OFF_Y + 50),
+            Some(ColorPickerHit::HueSlider { .. })
+        ));
+        // Eyedropper button
+        assert_eq!(
+            color_picker_hit_test(cx, cy, bx + EYE_OFF_X + 8, by + EYE_OFF_Y + 8),
+            Some(ColorPickerHit::Eyedropper)
+        );
+        // First quick preset
+        assert_eq!(
+            color_picker_hit_test(cx, cy, bx + PRESET_START_X, by + PRESET_Y),
+            Some(ColorPickerHit::Preset(QUICK_COLORS[0]))
+        );
+        // Outside popup
+        assert_eq!(color_picker_hit_test(cx, cy, 0, 0), None);
     }
 
     #[test]
