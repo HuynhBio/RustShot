@@ -27,8 +27,8 @@ pub const DIVIDER: u32 = 0xFF2D_313A;
 pub const ICON_DEFAULT: u32 = 0xFFE5_E7EB;
 /// Hovered icon color (`#FFFFFF`).
 pub const ICON_HOVER: u32 = 0xFFFF_FFFF;
-/// Disabled icon color (`#E5E7EB` at 40% alpha).
-pub const ICON_DISABLED: u32 = 0x66E5_E7EB;
+/// Disabled icon color (`#E5E7EB` at 35% alpha).
+pub const ICON_DISABLED: u32 = 0x59E5_E7EB;
 /// Hover background for standard icon buttons (`#282C34`).
 pub const BTN_HOVER_BG: u32 = 0xFF28_2C34;
 /// Soft red hover background for Close button (`#EF4444` at 20% alpha).

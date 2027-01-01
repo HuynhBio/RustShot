@@ -513,6 +513,336 @@ fn render_one_band(scratch: &mut [u32], band: Rect, ann: &Annotation, store: &An
     }
 }
 
+// ---------------------------------------------------------------------------
+// Analytical SDF Anti-Aliased Primitives (`theme-icon.md` Spec, pure #![no_std])
+// ---------------------------------------------------------------------------
+
+#[inline]
+fn sqrt_f32(x: f32) -> f32 {
+    if x <= 0.0 {
+        return 0.0;
+    }
+    let mut y = f32::from_bits((x.to_bits() >> 1) + 0x1FC0_0000);
+    y = 0.5 * (y + x / y);
+    y = 0.5 * (y + x / y);
+    y = 0.5 * (y + x / y);
+    y
+}
+
+#[inline]
+fn floor_i32(v: f32) -> i32 {
+    let i = v as i32;
+    if (i as f32) > v {
+        i - 1
+    } else {
+        i
+    }
+}
+
+#[inline]
+fn ceil_i32(v: f32) -> i32 {
+    let i = v as i32;
+    if (i as f32) < v {
+        i + 1
+    } else {
+        i
+    }
+}
+
+#[inline]
+fn sin_cos_deg(deg: f32) -> (f32, f32) {
+    let mut d = deg % 360.0;
+    if d < -180.0 {
+        d += 360.0;
+    } else if d > 180.0 {
+        d -= 360.0;
+    }
+    let cos_sign = if d > 90.0 {
+        d = 180.0 - d;
+        -1.0
+    } else if d < -90.0 {
+        d = -180.0 - d;
+        -1.0
+    } else {
+        1.0
+    };
+    let r = d * (core::f32::consts::PI / 180.0);
+    let r2 = r * r;
+    let s = r * (1.0 - r2 * (1.0 / 6.0 - r2 * (1.0 / 120.0 - r2 * (1.0 / 5040.0))));
+    let c = cos_sign * (1.0 - r2 * (0.5 - r2 * (1.0 / 24.0 - r2 * (1.0 / 720.0))));
+    (s, c)
+}
+
+fn blend_cov(scratch: &mut [u32], band: Rect, x: i32, y: i32, color: u32, cov: f32) {
+    if cov <= 0.0 {
+        return;
+    }
+    let base_a = (color >> 24) & 0xFF;
+    let a = if cov >= 1.0 {
+        base_a
+    } else {
+        ((base_a as f32 * cov + 0.5) as u32).min(255)
+    };
+    if a == 0 {
+        return;
+    }
+    put_blend(scratch, band, x, y, (a << 24) | (color & 0x00FF_FFFF));
+}
+
+/// Draws an anti-aliased line segment with round caps using exact Euclidean capsule SDF.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_capsule_aa(
+    scratch: &mut [u32],
+    band: Rect,
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+    half_w: f32,
+    color: u32,
+) {
+    let pad = half_w + 1.5;
+    let min_x = floor_i32(x0.min(x1) - pad).max(band.x);
+    let max_x = ceil_i32(x0.max(x1) + pad).min(band.x + band.w as i32 - 1);
+    let min_y = floor_i32(y0.min(y1) - pad).max(band.y);
+    let max_y = ceil_i32(y0.max(y1) + pad).min(band.y + band.h as i32 - 1);
+    if min_x > max_x || min_y > max_y {
+        return;
+    }
+
+    let abx = x1 - x0;
+    let aby = y1 - y0;
+    let len2 = abx * abx + aby * aby;
+    let edge = half_w + 0.5;
+
+    for y in min_y..=max_y {
+        let py = y as f32 + 0.5 - y0;
+        for x in min_x..=max_x {
+            let px = x as f32 + 0.5 - x0;
+            let t = if len2 > 1e-6 {
+                ((px * abx + py * aby) / len2).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let dx = px - abx * t;
+            let dy = py - aby * t;
+            let dist = sqrt_f32(dx * dx + dy * dy);
+            let cov = (edge - dist).clamp(0.0, 1.0);
+            if cov > 0.0 {
+                blend_cov(scratch, band, x, y, color, cov);
+            }
+        }
+    }
+}
+
+/// Draws an anti-aliased circle ring (`stroke`) using analytical ring SDF.
+pub fn draw_circle_ring_aa(
+    scratch: &mut [u32],
+    band: Rect,
+    cx: f32,
+    cy: f32,
+    r: f32,
+    half_w: f32,
+    color: u32,
+) {
+    let pad = r + half_w + 1.5;
+    let min_x = floor_i32(cx - pad).max(band.x);
+    let max_x = ceil_i32(cx + pad).min(band.x + band.w as i32 - 1);
+    let min_y = floor_i32(cy - pad).max(band.y);
+    let max_y = ceil_i32(cy + pad).min(band.y + band.h as i32 - 1);
+    if min_x > max_x || min_y > max_y {
+        return;
+    }
+
+    let edge = half_w + 0.5;
+    for y in min_y..=max_y {
+        let dy = y as f32 + 0.5 - cy;
+        for x in min_x..=max_x {
+            let dx = x as f32 + 0.5 - cx;
+            let dist = (sqrt_f32(dx * dx + dy * dy) - r).abs();
+            let cov = (edge - dist).clamp(0.0, 1.0);
+            if cov > 0.0 {
+                blend_cov(scratch, band, x, y, color, cov);
+            }
+        }
+    }
+}
+
+/// Draws an anti-aliased filled disc using analytical circle SDF.
+pub fn draw_circle_fill_aa(
+    scratch: &mut [u32],
+    band: Rect,
+    cx: f32,
+    cy: f32,
+    r: f32,
+    color: u32,
+) {
+    let pad = r + 1.5;
+    let min_x = floor_i32(cx - pad).max(band.x);
+    let max_x = ceil_i32(cx + pad).min(band.x + band.w as i32 - 1);
+    let min_y = floor_i32(cy - pad).max(band.y);
+    let max_y = ceil_i32(cy + pad).min(band.y + band.h as i32 - 1);
+    if min_x > max_x || min_y > max_y {
+        return;
+    }
+
+    for y in min_y..=max_y {
+        let dy = y as f32 + 0.5 - cy;
+        for x in min_x..=max_x {
+            let dx = x as f32 + 0.5 - cx;
+            let cov = (r + 0.5 - sqrt_f32(dx * dx + dy * dy)).clamp(0.0, 1.0);
+            if cov > 0.0 {
+                blend_cov(scratch, band, x, y, color, cov);
+            }
+        }
+    }
+}
+
+/// Draws an anti-aliased circular arc with round caps from `start_deg` to `end_deg`
+/// (screen coordinates: 0° = +X right, 90° = +Y down, sweeping clockwise with `end_deg > start_deg`).
+#[allow(clippy::too_many_arguments)]
+pub fn draw_arc_aa(
+    scratch: &mut [u32],
+    band: Rect,
+    cx: f32,
+    cy: f32,
+    r: f32,
+    start_deg: f32,
+    end_deg: f32,
+    half_w: f32,
+    color: u32,
+) {
+    let sweep = end_deg - start_deg;
+    if sweep <= 0.0 {
+        return;
+    }
+    if sweep >= 360.0 {
+        draw_circle_ring_aa(scratch, band, cx, cy, r, half_w, color);
+        return;
+    }
+
+    let pad = r + half_w + 1.5;
+    let min_x = floor_i32(cx - pad).max(band.x);
+    let max_x = ceil_i32(cx + pad).min(band.x + band.w as i32 - 1);
+    let min_y = floor_i32(cy - pad).max(band.y);
+    let max_y = ceil_i32(cy + pad).min(band.y + band.h as i32 - 1);
+    if min_x > max_x || min_y > max_y {
+        return;
+    }
+
+    let (ss, sc) = sin_cos_deg(start_deg);
+    let (es, ec) = sin_cos_deg(end_deg);
+    let (ms, mc) = sin_cos_deg(0.5 * (start_deg + end_deg));
+    let (_, cos_half) = sin_cos_deg(0.5 * sweep);
+
+    let sx = r * sc;
+    let sy = r * ss;
+    let ex = r * ec;
+    let ey = r * es;
+    let edge = half_w + 0.5;
+
+    for y in min_y..=max_y {
+        let py = y as f32 + 0.5 - cy;
+        for x in min_x..=max_x {
+            let px = x as f32 + 0.5 - cx;
+            let len = sqrt_f32(px * px + py * py);
+            let dist = if px * mc + py * ms >= len * cos_half {
+                (len - r).abs()
+            } else {
+                let ds2 = (px - sx) * (px - sx) + (py - sy) * (py - sy);
+                let de2 = (px - ex) * (px - ex) + (py - ey) * (py - ey);
+                sqrt_f32(ds2.min(de2))
+            };
+            let cov = (edge - dist).clamp(0.0, 1.0);
+            if cov > 0.0 {
+                blend_cov(scratch, band, x, y, color, cov);
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_rounded_rect_aa_inner(
+    scratch: &mut [u32],
+    band: Rect,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    radius: f32,
+    half_w: f32,
+    color: u32,
+) {
+    if w <= 0.0 || h <= 0.0 {
+        return;
+    }
+    let r = radius.max(0.0).min(0.5 * w.min(h));
+    let is_stroke = half_w > 0.0;
+    let pad = if is_stroke { half_w + 1.5 } else { 1.0 };
+    let min_x = floor_i32(x - pad).max(band.x);
+    let max_x = ceil_i32(x + w + pad).min(band.x + band.w as i32 - 1);
+    let min_y = floor_i32(y - pad).max(band.y);
+    let max_y = ceil_i32(y + h + pad).min(band.y + band.h as i32 - 1);
+    if min_x > max_x || min_y > max_y {
+        return;
+    }
+
+    let cx = x + 0.5 * w;
+    let cy = y + 0.5 * h;
+    let bx = 0.5 * w - r;
+    let by = 0.5 * h - r;
+    let edge = half_w + 0.5;
+
+    for py_i in min_y..=max_y {
+        let qy = (py_i as f32 + 0.5 - cy).abs() - by;
+        let qy_pos = qy.max(0.0);
+        for px_i in min_x..=max_x {
+            let qx = (px_i as f32 + 0.5 - cx).abs() - bx;
+            let qx_pos = qx.max(0.0);
+            let sdf = sqrt_f32(qx_pos * qx_pos + qy_pos * qy_pos) + qx.max(qy).min(0.0) - r;
+            let cov = if is_stroke {
+                (edge - sdf.abs()).clamp(0.0, 1.0)
+            } else {
+                (0.5 - sdf).clamp(0.0, 1.0)
+            };
+            if cov > 0.0 {
+                blend_cov(scratch, band, px_i, py_i, color, cov);
+            }
+        }
+    }
+}
+
+/// Draws an anti-aliased rounded rectangle outline using analytical rounded-box SDF.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_rounded_rect_stroke_aa(
+    scratch: &mut [u32],
+    band: Rect,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    radius: f32,
+    half_w: f32,
+    color: u32,
+) {
+    draw_rounded_rect_aa_inner(scratch, band, x, y, w, h, radius, half_w.max(0.01), color);
+}
+
+/// Draws an anti-aliased filled rounded rectangle using analytical rounded-box SDF.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_rounded_rect_fill_aa(
+    scratch: &mut [u32],
+    band: Rect,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    radius: f32,
+    color: u32,
+) {
+    draw_rounded_rect_aa_inner(scratch, band, x, y, w, h, radius, 0.0, color);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -571,6 +901,25 @@ mod tests {
         assert!(buf[60 * 100 + 60] == 0xFFFF_0000 || buf[60 * 100 + 60] == 0xFFFF_FFFF);
         // Text bitmap painted solid blue.
         assert_eq!(buf[80 * 100 + 5], 0xFF00_00FF);
+    }
+
+    #[test]
+    fn sdf_aa_primitives_render_smooth_coverage_and_clip_safely() {
+        let band = Rect::new(0, 0, 32, 32);
+        let mut buf = vec![0xFF00_0000u32; 32 * 32];
+
+        draw_capsule_aa(&mut buf, band, 2.0, 2.0, 28.0, 28.0, 0.75, 0xFFFF_FFFF);
+        // Diagonal must produce intermediate anti-aliased gray shades, not only 0x00 and 0xFF.
+        assert!(buf.iter().any(|&p| {
+            let r = (p >> 16) & 0xFF;
+            r > 20 && r < 235
+        }));
+
+        // Arc, ring, and rounded rect must not panic even when extending outside `band`.
+        draw_circle_ring_aa(&mut buf, band, 16.0, 16.0, 10.0, 0.75, 0xFFEA_580C);
+        draw_arc_aa(&mut buf, band, 16.0, 16.0, 6.0, -90.0, 90.0, 0.75, 0xFFFF_FFFF);
+        draw_rounded_rect_stroke_aa(&mut buf, band, -4.0, -4.0, 20.0, 20.0, 3.0, 0.75, 0xFFFF_FFFF);
+        draw_rounded_rect_fill_aa(&mut buf, band, 20.0, 20.0, 16.0, 16.0, 2.0, 0x80FF_FFFF);
     }
 }
 

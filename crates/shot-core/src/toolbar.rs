@@ -3,6 +3,10 @@
 //! Pure `#![no_std]` integer math, zero bitmaps or font crates.
 
 use crate::ini::Language;
+use crate::raster::{
+    draw_arc_aa, draw_capsule_aa, draw_circle_fill_aa, draw_circle_ring_aa,
+    draw_rounded_rect_fill_aa, draw_rounded_rect_stroke_aa,
+};
 use crate::theme::{
     self, fill_circle_clipped, fill_rounded_rect_clipped, put_blend, stroke_rounded_rect_clipped,
 };
@@ -775,48 +779,192 @@ pub fn render_tooltip_band(
     }
 }
 
-fn fill_rect_simple(scratch: &mut [u32], band: Rect, rect: Rect, color: u32) {
-    let Some(vis) = rect.intersect(band) else {
-        return;
-    };
-    for y in vis.y..vis.y + vis.h as i32 {
-        for x in vis.x..vis.x + vis.w as i32 {
-            put_blend(scratch, band, x, y, color);
+/// Normalized 16×16 SDF vector icon canvas (`theme-icon.md` Spec).
+/// Uses compact fixed-point `u8` (tenths of a grid unit, `0..=160`) tables to keep binary size tiny.
+struct IconCanvas<'a> {
+    scratch: &'a mut [u32],
+    band: Rect,
+    ox: f32,
+    oy: f32,
+    scale: f32,
+    half_w: f32,
+}
+
+impl<'a> IconCanvas<'a> {
+    fn centered(scratch: &'a mut [u32], band: Rect, r: Rect, size: f32, half_w: f32) -> Self {
+        let scale = size / 16.0;
+        Self {
+            scratch,
+            band,
+            ox: r.x as f32 + (r.w as f32 - size) * 0.5,
+            oy: r.y as f32 + (r.h as f32 - size) * 0.5,
+            scale,
+            half_w: half_w * scale,
         }
     }
+
+    fn at(scratch: &'a mut [u32], band: Rect, ox: f32, oy: f32, size: f32, half_w: f32) -> Self {
+        let scale = size / 16.0;
+        Self {
+            scratch,
+            band,
+            ox,
+            oy,
+            scale,
+            half_w: half_w * scale,
+        }
+    }
+
+    fn segs(&mut self, segs: &[[u8; 4]], color: u32) {
+        self.segs_w(segs, self.half_w, color);
+    }
+
+    fn segs_w(&mut self, segs: &[[u8; 4]], hw: f32, color: u32) {
+        let s = self.scale * 0.1;
+        for &[x0, y0, x1, y1] in segs {
+            draw_capsule_aa(
+                self.scratch,
+                self.band,
+                self.ox + (x0 as f32) * s,
+                self.oy + (y0 as f32) * s,
+                self.ox + (x1 as f32) * s,
+                self.oy + (y1 as f32) * s,
+                hw,
+                color,
+            );
+        }
+    }
+
+    fn circle(&mut self, cx: f32, cy: f32, r: f32, color: u32) {
+        draw_circle_ring_aa(
+            self.scratch,
+            self.band,
+            self.ox + cx * self.scale,
+            self.oy + cy * self.scale,
+            r * self.scale,
+            self.half_w,
+            color,
+        );
+    }
+
+    fn disc(&mut self, cx: f32, cy: f32, r: f32, color: u32) {
+        draw_circle_fill_aa(
+            self.scratch,
+            self.band,
+            self.ox + cx * self.scale,
+            self.oy + cy * self.scale,
+            r * self.scale,
+            color,
+        );
+    }
+
+    fn arc(&mut self, cx: f32, cy: f32, r: f32, start_deg: f32, end_deg: f32, color: u32) {
+        draw_arc_aa(
+            self.scratch,
+            self.band,
+            self.ox + cx * self.scale,
+            self.oy + cy * self.scale,
+            r * self.scale,
+            start_deg,
+            end_deg,
+            self.half_w,
+            color,
+        );
+    }
+
+    fn rrect(&mut self, x: f32, y: f32, w: f32, h: f32, rad: f32, color: u32) {
+        draw_rounded_rect_stroke_aa(
+            self.scratch,
+            self.band,
+            self.ox + x * self.scale,
+            self.oy + y * self.scale,
+            w * self.scale,
+            h * self.scale,
+            rad * self.scale,
+            self.half_w,
+            color,
+        );
+    }
+
+    fn fill_rrect(&mut self, x: f32, y: f32, w: f32, h: f32, rad: f32, color: u32) {
+        draw_rounded_rect_fill_aa(
+            self.scratch,
+            self.band,
+            self.ox + x * self.scale,
+            self.oy + y * self.scale,
+            w * self.scale,
+            h * self.scale,
+            rad * self.scale,
+            color,
+        );
+    }
 }
 
-fn stroke_rect_simple(scratch: &mut [u32], band: Rect, rect: Rect, color: u32) {
-    if rect.is_empty() {
-        return;
-    }
-    let x1 = rect.x;
-    let y1 = rect.y;
-    let x2 = rect.x + rect.w as i32 - 1;
-    let y2 = rect.y + rect.h as i32 - 1;
-    for x in x1..=x2 {
-        put_blend(scratch, band, x, y1, color);
-        put_blend(scratch, band, x, y2, color);
-    }
-    for y in y1..=y2 {
-        put_blend(scratch, band, x1, y, color);
-        put_blend(scratch, band, x2, y, color);
+/// Scales a color's alpha channel by `factor_255 / 255` (used for 35% dimmed mosaic cells).
+#[inline]
+const fn scale_alpha(color: u32, factor_255: u32) -> u32 {
+    let a = (((color >> 24) & 0xFF) * factor_255) / 255;
+    (a << 24) | (color & 0x00FF_FFFF)
+}
+
+/// Renders an anti-aliased Title Case `"Save"` label using SDF capsules & arcs (Zero-Bloat).
+fn draw_save_label_aa(scratch: &mut [u32], band: Rect, x0: f32, y_top: f32, color: u32) {
+    // Compact segment table (tenths of a pixel relative to x0, y_top) for S-bridge, a-stem, v, e-bar.
+    const SEGS: [[u16; 4]; 5] = [
+        [24, 46, 36, 49],   // S middle bridge
+        [138, 43, 138, 95], // a right stem
+        [165, 43, 192, 95], // v left leg
+        [219, 43, 192, 95], // v right leg
+        [245, 69, 298, 69], // e crossbar
+    ];
+    let hw = 0.68;
+    // S arcs, a bowl, e arc.
+    draw_arc_aa(scratch, band, x0 + 3.0, y_top + 2.4, 2.3, 105.0, 325.0, hw, color);
+    draw_arc_aa(scratch, band, x0 + 3.0, y_top + 7.2, 2.4, -75.0, 150.0, hw, color);
+    draw_circle_ring_aa(scratch, band, x0 + 11.2, y_top + 6.9, 2.6, hw, color);
+    draw_arc_aa(scratch, band, x0 + 27.1, y_top + 6.9, 2.7, 38.0, 360.0, hw, color);
+    for &[ax, ay, bx, by] in &SEGS {
+        draw_capsule_aa(
+            scratch,
+            band,
+            x0 + (ax as f32) * 0.1,
+            y_top + (ay as f32) * 0.1,
+            x0 + (bx as f32) * 0.1,
+            y_top + (by as f32) * 0.1,
+            hw,
+            color,
+        );
     }
 }
 
-/// Renders the prominent orange `Save` CTA button (`68×28 px`): floppy icon + `"SAVE"`.
+/// Renders the prominent orange `Save` CTA button (`68×28 px`): 14×14 SDF floppy + anti-aliased `"Save"`.
 fn draw_save_cta_clipped(scratch: &mut [u32], band: Rect, r: Rect) {
-    let iy = r.y + (r.h as i32 - 12) / 2;
-    let ix = r.x + 10;
-    // Minimal 12×12 floppy icon.
-    stroke_rect_simple(scratch, band, Rect::new(ix, iy, 12, 12), theme::WHITE);
-    fill_rect_simple(scratch, band, Rect::new(ix + 3, iy, 6, 4), theme::WHITE);
-    stroke_rect_simple(scratch, band, Rect::new(ix + 3, iy + 7, 6, 5), theme::WHITE);
+    const FLOPPY_SEGS: [[u8; 4]; 11] = [
+        [25, 36, 25, 122],
+        [38, 23, 104, 23],
+        [104, 23, 135, 54],
+        [135, 54, 135, 122],
+        [122, 135, 38, 135],
+        [52, 23, 52, 58],
+        [52, 58, 96, 58],
+        [96, 58, 96, 23],
+        [48, 135, 48, 92],
+        [48, 92, 112, 92],
+        [112, 92, 112, 135],
+    ];
+    let icon_x = r.x as f32 + 8.0;
+    let icon_y = r.y as f32 + (r.h as f32 - 14.0) * 0.5;
+    {
+        let mut c = IconCanvas::at(scratch, band, icon_x, icon_y, 14.0, 0.72);
+        c.segs(&FLOPPY_SEGS, theme::WHITE);
+        c.arc(3.8, 3.6, 1.3, 180.0, 270.0, theme::WHITE);
+        c.arc(12.2, 12.2, 1.3, 0.0, 90.0, theme::WHITE);
+        c.arc(3.8, 12.2, 1.3, 90.0, 180.0, theme::WHITE);
+    }
 
-    // Crisp "SAVE" label next to icon.
-    let tx = ix + 18;
-    let ty = r.y + (r.h as i32 - 7) / 2;
-    draw_ascii_5x7(scratch, band, tx, ty, b"SAVE", theme::WHITE);
+    let tx = r.x as f32 + 27.0;
+    let ty = r.y as f32 + (r.h as f32 - 9.6) * 0.5;
+    draw_save_label_aa(scratch, band, tx, ty, theme::WHITE);
 }
 
 fn draw_icon_clipped(
@@ -827,117 +975,142 @@ fn draw_icon_clipped(
     color: u32,
     active_color: u32,
 ) {
-    let cx = r.x + (r.w as i32) / 2;
-    let cy = r.y + (r.h as i32) / 2;
+    if btn == ToolbarButton::Save {
+        draw_save_cta_clipped(scratch, band, r);
+        return;
+    }
+
+    const PENCIL: [[u8; 4]; 7] = [
+        [98, 24, 128, 54],
+        [98, 24, 38, 84],
+        [128, 54, 68, 114],
+        [84, 38, 114, 68],
+        [38, 84, 68, 114],
+        [38, 84, 25, 135],
+        [68, 114, 25, 135],
+    ];
+    const ARROW: [[u8; 4]; 3] = [
+        [35, 125, 125, 35],
+        [70, 35, 125, 35],
+        [125, 35, 125, 90],
+    ];
+    const MARKER: [[u8; 4]; 8] = [
+        [90, 20, 132, 62],
+        [90, 20, 44, 66],
+        [132, 62, 86, 108],
+        [44, 66, 86, 108],
+        [44, 66, 28, 106],
+        [28, 106, 56, 114],
+        [56, 114, 86, 108],
+        [25, 136, 112, 136],
+    ];
+    const COUNTER_ONE: [[u8; 4]; 3] = [
+        [82, 51, 82, 109],
+        [67, 63, 82, 51],
+        [67, 109, 97, 109],
+    ];
+    const TEXT_T: [[u8; 4]; 5] = [
+        [35, 30, 125, 30],
+        [35, 30, 35, 45],
+        [125, 30, 125, 45],
+        [80, 30, 80, 130],
+        [60, 130, 100, 130],
+    ];
+    const UNDO: [[u8; 4]; 4] = [
+        [52, 129, 96, 129],
+        [32, 65, 96, 65],
+        [58, 39, 32, 65],
+        [58, 91, 32, 65],
+    ];
+    const REDO: [[u8; 4]; 4] = [
+        [64, 129, 108, 129],
+        [64, 65, 128, 65],
+        [102, 39, 128, 65],
+        [102, 91, 128, 65],
+    ];
+    const PIN: [[u8; 4]; 5] = [
+        [88, 24, 136, 72],
+        [98, 34, 72, 60],
+        [126, 62, 100, 88],
+        [52, 52, 108, 108],
+        [76, 84, 26, 134],
+    ];
+    const COPY_BACK: [[u8; 4]; 4] = [
+        [55, 50, 55, 37],
+        [70, 22, 120, 22],
+        [135, 37, 135, 95],
+        [120, 110, 107, 110],
+    ];
+    const SAVE_AS_BODY: [[u8; 4]; 8] = [
+        [25, 36, 25, 120],
+        [38, 23, 102, 23],
+        [102, 23, 130, 51],
+        [130, 51, 130, 80],
+        [38, 133, 82, 133],
+        [52, 23, 52, 58],
+        [52, 58, 94, 58],
+        [94, 58, 94, 23],
+    ];
+    const SAVE_AS_PLUS: [[u8; 4]; 2] = [[100, 120, 142, 120], [121, 99, 121, 141]];
+    const CANCEL: [[u8; 4]; 2] = [[40, 40, 120, 120], [120, 40, 40, 120]];
+
+    let mut c = IconCanvas::centered(scratch, band, r, 16.0, 0.75);
 
     match btn {
-        ToolbarButton::Pencil => {
-            for d in -5..=5 {
-                put_blend(scratch, band, cx + d, cy - d, color);
-                put_blend(scratch, band, cx + d, cy - d + 1, color);
-            }
-            put_blend(scratch, band, cx - 5, cy + 6, color);
-            put_blend(scratch, band, cx - 4, cy + 6, color);
-        }
+        ToolbarButton::Pencil => c.segs(&PENCIL, color),
         ToolbarButton::Line => {
-            for d in -6..=6 {
-                put_blend(scratch, band, cx + d, cy + d, color);
-                put_blend(scratch, band, cx + d + 1, cy + d, color);
-            }
+            c.circle(3.6, 12.4, 1.8, color);
+            c.circle(12.4, 3.6, 1.8, color);
+            c.segs(&[[49, 111, 111, 49]], color);
         }
-        ToolbarButton::Arrow => {
-            for d in -5..=5 {
-                put_blend(scratch, band, cx + d, cy - d, color);
-                put_blend(scratch, band, cx + d, cy - d + 1, color);
-            }
-            for k in 0..=5 {
-                put_blend(scratch, band, cx + 5 - k, cy - 5, color);
-                put_blend(scratch, band, cx + 5 - k, cy - 4, color);
-                put_blend(scratch, band, cx + 5, cy - 5 + k, color);
-                put_blend(scratch, band, cx + 4, cy - 5 + k, color);
-            }
+        ToolbarButton::Arrow => c.segs(&ARROW, color),
+        ToolbarButton::Marker => c.segs(&MARKER, color),
+        ToolbarButton::RectOutline => c.rrect(2.0, 3.5, 12.0, 9.0, 1.8, color),
+        ToolbarButton::Circle => c.circle(8.0, 8.0, 5.5, color),
+        ToolbarButton::Counter => {
+            c.circle(8.0, 8.0, 5.8, color);
+            c.segs_w(&COUNTER_ONE, 0.65, color);
         }
-        ToolbarButton::Marker => {
-            fill_rect_simple(scratch, band, Rect::new(cx - 6, cy - 2, 13, 5), color);
-        }
-        ToolbarButton::RectOutline => {
-            stroke_rect_simple(scratch, band, Rect::new(cx - 6, cy - 5, 13, 10), color);
-        }
-        ToolbarButton::Circle => {
-            for dy in -6..=6 {
-                for dx in -6..=6 {
-                    let d2 = dx * dx + dy * dy;
-                    if (25..=38).contains(&d2) {
-                        put_blend(scratch, band, cx + dx, cy + dy, color);
-                    }
+        ToolbarButton::Pixelate => {
+            let dim = scale_alpha(color, 89);
+            for row in 0..3 {
+                for col_i in 0..3 {
+                    let cx = 2.25 + (col_i as f32) * 4.0;
+                    let cy = 2.25 + (row as f32) * 4.0;
+                    let cell_col = if (row + col_i) % 2 == 0 { color } else { dim };
+                    c.fill_rrect(cx, cy, 3.5, 3.5, 0.5, cell_col);
                 }
             }
         }
-        ToolbarButton::Counter => {
-            fill_circle_clipped(scratch, band, cx, cy, 7, color);
-            for dy in -3..=3 {
-                put_blend(scratch, band, cx, cy + dy, theme::SURFACE_BG);
-            }
-            put_blend(scratch, band, cx - 1, cy - 2, theme::SURFACE_BG);
-            put_blend(scratch, band, cx - 1, cy + 3, theme::SURFACE_BG);
-            put_blend(scratch, band, cx + 1, cy + 3, theme::SURFACE_BG);
-        }
-        ToolbarButton::Pixelate => {
-            fill_rect_simple(scratch, band, Rect::new(cx - 6, cy - 6, 4, 4), color);
-            fill_rect_simple(scratch, band, Rect::new(cx + 2, cy - 6, 4, 4), color);
-            fill_rect_simple(scratch, band, Rect::new(cx - 2, cy - 2, 4, 4), color);
-            fill_rect_simple(scratch, band, Rect::new(cx - 6, cy + 2, 4, 4), color);
-            fill_rect_simple(scratch, band, Rect::new(cx + 2, cy + 2, 4, 4), color);
-        }
-        ToolbarButton::Text => {
-            fill_rect_simple(scratch, band, Rect::new(cx - 5, cy - 6, 11, 2), color);
-            fill_rect_simple(scratch, band, Rect::new(cx - 1, cy - 6, 2, 12), color);
-            fill_rect_simple(scratch, band, Rect::new(cx - 3, cy + 5, 6, 1), color);
-        }
+        ToolbarButton::Text => c.segs(&TEXT_T, color),
         ToolbarButton::ColorSwatch => {
-            // 16px diameter circle with 1px white border showing current stroke color.
-            fill_circle_clipped(scratch, band, cx, cy, 8, theme::WHITE);
-            fill_circle_clipped(scratch, band, cx, cy, 7, active_color | 0xFF00_0000);
+            c.disc(8.0, 8.0, 5.4, active_color | 0xFF00_0000);
+            c.circle(8.0, 8.0, 6.2, theme::WHITE);
         }
         ToolbarButton::Undo => {
-            fill_rect_simple(scratch, band, Rect::new(cx - 4, cy, 9, 2), color);
-            for k in 0..=3 {
-                put_blend(scratch, band, cx - 4 + k, cy - k, color);
-                put_blend(scratch, band, cx - 4 + k, cy + k + 1, color);
-            }
+            c.arc(9.6, 9.7, 3.2, -90.0, 90.0, color);
+            c.segs(&UNDO, color);
         }
         ToolbarButton::Redo => {
-            fill_rect_simple(scratch, band, Rect::new(cx - 4, cy, 9, 2), color);
-            for k in 0..=3 {
-                put_blend(scratch, band, cx + 4 - k, cy - k, color);
-                put_blend(scratch, band, cx + 4 - k, cy + k + 1, color);
-            }
+            c.arc(6.4, 9.7, 3.2, 90.0, 270.0, color);
+            c.segs(&REDO, color);
         }
-        ToolbarButton::Pin => {
-            fill_rect_simple(scratch, band, Rect::new(cx - 4, cy - 5, 9, 3), color);
-            fill_rect_simple(scratch, band, Rect::new(cx - 2, cy - 2, 5, 3), color);
-            fill_rect_simple(scratch, band, Rect::new(cx, cy + 1, 2, 5), color);
-        }
+        ToolbarButton::Pin => c.segs(&PIN, color),
         ToolbarButton::Copy => {
-            stroke_rect_simple(scratch, band, Rect::new(cx - 5, cy - 5, 8, 9), color);
-            fill_rect_simple(scratch, band, Rect::new(cx - 2, cy - 2, 8, 9), theme::SURFACE_BG);
-            stroke_rect_simple(scratch, band, Rect::new(cx - 2, cy - 2, 8, 9), color);
+            c.rrect(2.5, 5.2, 8.0, 8.8, 1.5, color);
+            c.segs(&COPY_BACK, color);
+            c.arc(7.0, 3.7, 1.5, 180.0, 270.0, color);
+            c.arc(12.0, 3.7, 1.5, 270.0, 360.0, color);
+            c.arc(12.0, 9.5, 1.5, 0.0, 90.0, color);
         }
         ToolbarButton::SaveAs => {
-            stroke_rect_simple(scratch, band, Rect::new(cx - 6, cy - 5, 11, 11), color);
-            fill_rect_simple(scratch, band, Rect::new(cx - 4, cy - 5, 6, 4), color);
-            fill_rect_simple(scratch, band, Rect::new(cx + 2, cy + 1, 5, 1), theme::ACCENT_ORANGE);
-            fill_rect_simple(scratch, band, Rect::new(cx + 4, cy - 1, 1, 5), theme::ACCENT_ORANGE);
+            c.segs(&SAVE_AS_BODY, color);
+            c.arc(3.8, 3.6, 1.3, 180.0, 270.0, color);
+            c.arc(3.8, 12.0, 1.3, 90.0, 180.0, color);
+            c.segs(&SAVE_AS_PLUS, theme::ACCENT_ORANGE);
         }
-        ToolbarButton::Save => draw_save_cta_clipped(scratch, band, r),
-        ToolbarButton::Cancel => {
-            for d in -4..=4 {
-                put_blend(scratch, band, cx + d, cy + d, color);
-                put_blend(scratch, band, cx + d + 1, cy + d, color);
-                put_blend(scratch, band, cx + d, cy - d, color);
-                put_blend(scratch, band, cx + d + 1, cy - d, color);
-            }
-        }
+        ToolbarButton::Save => {}
+        ToolbarButton::Cancel => c.segs(&CANCEL, color),
     }
 }
 
@@ -1003,6 +1176,23 @@ mod tests {
         );
         assert!(scratch.iter().any(|&p| p == theme::ACCENT_HOVER));
         assert!(scratch.iter().any(|&p| p == theme::WHITE));
+    }
+
+    #[test]
+    fn all_17_sdf_icons_render_distinct_pixels() {
+        let r = Rect::new(0, 0, 30, 30);
+        for btn in ToolbarButton::ALL {
+            let br = if btn == ToolbarButton::Save {
+                Rect::new(0, 0, 68, 28)
+            } else {
+                r
+            };
+            let bg = 0xFF18_1A1Fu32;
+            let mut buf = vec![bg; (br.w as usize) * (br.h as usize)];
+            draw_icon_clipped(&mut buf, br, br, btn, theme::ICON_DEFAULT, theme::ACCENT_ORANGE);
+            let painted = buf.iter().filter(|&&p| p != bg).count();
+            assert!(painted >= 20, "icon {:?} rendered too few pixels ({painted})", btn);
+        }
     }
 
     #[test]
