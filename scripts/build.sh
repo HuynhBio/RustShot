@@ -75,9 +75,17 @@ if [[ "$PROFILE" == "release-min" ]]; then
 fi
 
 step "2. Checking Linux runtime shared libraries (dlopen)"
-LDCONFIG_CACHE=""
+LDCONFIG_BIN=""
 if command -v ldconfig >/dev/null 2>&1; then
-    LDCONFIG_CACHE="$(ldconfig -p 2>/dev/null || true)"
+    LDCONFIG_BIN="$(command -v ldconfig)"
+elif [[ -x /sbin/ldconfig ]]; then
+    LDCONFIG_BIN="/sbin/ldconfig"
+elif [[ -x /usr/sbin/ldconfig ]]; then
+    LDCONFIG_BIN="/usr/sbin/ldconfig"
+fi
+LDCONFIG_CACHE=""
+if [[ -n "$LDCONFIG_BIN" ]]; then
+    LDCONFIG_CACHE="$("$LDCONFIG_BIN" -p 2>/dev/null || true)"
 fi
 check_lib() {
     local lib="$1"
