@@ -444,7 +444,10 @@ unsafe fn query_x11_window_rect(
     translate: XTranslateCoordinatesFn,
 ) -> Option<Rect> {
     let mut attrs: XWindowAttributes = core::mem::zeroed();
-    if get_attrs(dpy, win, &mut attrs) == 0 || attrs.map_state != IS_VIEWABLE {
+    if get_attrs(dpy, win, &mut attrs) == 0
+        || attrs.map_state != IS_VIEWABLE
+        || attrs.override_redirect != 0
+    {
         return None;
     }
     if attrs.width < 24 || attrs.height < 24 {

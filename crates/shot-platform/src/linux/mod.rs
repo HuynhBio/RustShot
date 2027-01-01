@@ -255,10 +255,9 @@ impl PlatformBackend for LinuxBackend {
 
     fn enumerate_windows(&self) -> Vec<Rect> {
         if has_env(b"WAYLAND_DISPLAY\0") {
-            let wl = wayland::enumerate_wl_windows();
-            if !wl.is_empty() {
-                return wl;
-            }
+            // Never fall back to XWayland `XQueryTree` on Wayland: XWayland only sees
+            // X11 clients and compositor fullscreen guard windows, which hijack clicks as fullscreen.
+            return wayland::enumerate_wl_windows();
         }
         if has_env(b"DISPLAY\0") {
             return x11::enumerate_windows();
