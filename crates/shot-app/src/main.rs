@@ -242,9 +242,15 @@ fn run() -> i32 {
             let mut mode_cfg = cfg.clone();
             mode_cfg.language = active_lang;
             match backend.run_mode_picker(&mut mode_cfg) {
-                Ok(Some(DefaultCaptureMode::Region)) => Command::Gui,
-                Ok(Some(DefaultCaptureMode::Fullscreen)) => Command::Full,
-                Ok(Some(DefaultCaptureMode::Window)) => Command::Window,
+                Ok(Some(mode)) => {
+                    // Let compositor finish unmapping Mode Picker & restoring window focus.
+                    sleep_ms(180);
+                    match mode {
+                        DefaultCaptureMode::Region => Command::Gui,
+                        DefaultCaptureMode::Fullscreen => Command::Full,
+                        DefaultCaptureMode::Window => Command::Window,
+                    }
+                }
                 Ok(None) => return 0,
                 Err(code) => {
                     write_err_code(b"error: mode picker failed: ", code);
