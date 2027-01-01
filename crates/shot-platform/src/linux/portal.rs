@@ -193,22 +193,24 @@ fn capture_shell_dbus(window_only: bool) -> Result<RawImage, i32> {
             b"Screenshot\0"
         };
 
-        // Try `org.cinnamon.Screenshot` (Cinnamon Wayland/X11) first, then `org.gnome.Shell.Screenshot`.
-        let targets: [(&[u8], &[u8], &[u8]); 2] = [
+        // Try `org.cinnamon.Screenshot` (`bsb` / `bbsb`) first, then `org.gnome.Shell.Screenshot` (`bbs` / `bbbs`).
+        let targets: [(&[u8], &[u8], &[u8], bool); 2] = [
             (
                 b"org.cinnamon.Screenshot\0",
                 b"/org/cinnamon/Screenshot\0",
                 b"org.cinnamon.Screenshot\0",
+                true,
             ),
             (
                 b"org.gnome.Shell.Screenshot\0",
                 b"/org/gnome/Shell/Screenshot\0",
                 b"org.gnome.Shell.Screenshot\0",
+                false,
             ),
         ];
 
         let mut saved_path: Option<Vec<u8>> = None;
-        for &(dest, obj_path, iface) in &targets {
+        for &(dest, obj_path, iface, is_cinnamon) in &targets {
             let msg = msg_new_call(
                 dest.as_ptr().cast::<c_char>(),
                 obj_path.as_ptr().cast::<c_char>(),
@@ -223,30 +225,59 @@ fn capture_shell_dbus(window_only: bool) -> Result<RawImage, i32> {
             let true_v: u32 = 1;
             let false_v: u32 = 0;
             let fname_ptr: *const c_char = tmp_path.as_ptr().cast::<c_char>();
-            if window_only {
-                // ScreenshotWindow(include_frame=true, include_cursor=false, flash=false, filename)
+            if is_cinnamon {
+                // Cinnamon signatures:
+                //   Screenshot(b flash, s filename, b include_cursor) -> bsb
+                //   ScreenshotWindow(b include_frame, b flash, s filename, b include_cursor) -> bbsb
+                if window_only {
+                    let _ = iter_append_basic(
+                        &mut it,
+                        DBUS_TYPE_BOOLEAN,
+                        (&true_v as *const u32).cast::<c_void>(),
+                    );
+                }
                 let _ = iter_append_basic(
                     &mut it,
                     DBUS_TYPE_BOOLEAN,
-                    (&true_v as *const u32).cast::<c_void>(),
+                    (&false_v as *const u32).cast::<c_void>(),
+                );
+                let _ = iter_append_basic(
+                    &mut it,
+                    DBUS_TYPE_STRING,
+                    (&fname_ptr as *const *const c_char).cast::<c_void>(),
+                );
+                let _ = iter_append_basic(
+                    &mut it,
+                    DBUS_TYPE_BOOLEAN,
+                    (&false_v as *const u32).cast::<c_void>(),
+                );
+            } else {
+                // GNOME Shell signatures:
+                //   Screenshot(b include_cursor, b flash, s filename) -> bbs
+                //   ScreenshotWindow(b include_frame, b include_cursor, b flash, s filename) -> bbbs
+                if window_only {
+                    let _ = iter_append_basic(
+                        &mut it,
+                        DBUS_TYPE_BOOLEAN,
+                        (&true_v as *const u32).cast::<c_void>(),
+                    );
+                }
+                let _ = iter_append_basic(
+                    &mut it,
+                    DBUS_TYPE_BOOLEAN,
+                    (&false_v as *const u32).cast::<c_void>(),
+                );
+                let _ = iter_append_basic(
+                    &mut it,
+                    DBUS_TYPE_BOOLEAN,
+                    (&false_v as *const u32).cast::<c_void>(),
+                );
+                let _ = iter_append_basic(
+                    &mut it,
+                    DBUS_TYPE_STRING,
+                    (&fname_ptr as *const *const c_char).cast::<c_void>(),
                 );
             }
-            // Screenshot(include_cursor=false, flash=false, filename)
-            let _ = iter_append_basic(
-                &mut it,
-                DBUS_TYPE_BOOLEAN,
-                (&false_v as *const u32).cast::<c_void>(),
-            );
-            let _ = iter_append_basic(
-                &mut it,
-                DBUS_TYPE_BOOLEAN,
-                (&false_v as *const u32).cast::<c_void>(),
-            );
-            let _ = iter_append_basic(
-                &mut it,
-                DBUS_TYPE_STRING,
-                (&fname_ptr as *const *const c_char).cast::<c_void>(),
-            );
 
             err_init(&mut derr);
             let reply = conn_send_block(conn, msg, 3000, &mut derr);
