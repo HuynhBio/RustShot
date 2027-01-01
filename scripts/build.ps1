@@ -40,20 +40,18 @@ try {
     Write-Ok "$cargoVer"
 
     if ($Profile -eq "release-min") {
-        if (-not (Get-Command rustup -ErrorAction SilentlyContinue)) {
-            Write-Fail "rustup is required for profile 'release-min' (nightly + rust-src)."
+        if ($rustcVer -notmatch "nightly") {
+            Write-Fail "Active rustc is not nightly ('$rustcVer'). Ensure rustup honors rust-toolchain.toml."
         }
-        $toolchains = (& rustup toolchain list) -join "`n"
-        if ($toolchains -notmatch "nightly") {
-            Write-Fail "Nightly toolchain missing. Run: rustup toolchain install nightly"
-        }
-        Write-Ok "Nightly toolchain installed"
+        Write-Ok "Pinned nightly toolchain active (rust-toolchain.toml)"
 
-        $components = (& rustup component list --toolchain nightly --installed) -join "`n"
-        if ($components -notmatch "rust-src") {
-            Write-Fail "Component 'rust-src' missing on nightly. Run: rustup component add rust-src --toolchain nightly"
+        if (Get-Command rustup -ErrorAction SilentlyContinue) {
+            $components = (& rustup component list --installed) -join "`n"
+            if ($components -notmatch "rust-src") {
+                Write-Fail "Component 'rust-src' missing. Run: rustup component add rust-src"
+            }
+            Write-Ok "Component 'rust-src' installed"
         }
-        Write-Ok "Nightly component 'rust-src' installed"
     }
 
     $rcCmd = Get-Command rc.exe -ErrorAction SilentlyContinue
@@ -106,11 +104,19 @@ try {
     $exePath = ""
     switch ($Profile) {
         "release-min" {
-            $env:CARGO_PROFILE_RELEASE_MIN_PANIC = "immediate-abort"
-            & cargo +nightly build -p shot-app --profile release-min `
-                --target x86_64-pc-windows-msvc --target-dir target-min `
-                -Z build-std=std,panic_abort -Z panic-immediate-abort
-            Remove-Item Env:CARGO_PROFILE_RELEASE_MIN_PANIC -ErrorAction SilentlyContinue
+            # Auto-detect `-Z panic-immediate-abort` (Rust 1.90+ nightly) vs legacy `-Z build-std-features`.
+            $zHelp = (& cargo -Z help 2>&1) -join "`n"
+            if ($zHelp -match "panic-immediate-abort") {
+                $env:CARGO_PROFILE_RELEASE_MIN_PANIC = "immediate-abort"
+                & cargo build -p shot-app --profile release-min `
+                    --target x86_64-pc-windows-msvc --target-dir target-min `
+                    -Z build-std=std,panic_abort -Z panic-immediate-abort
+                Remove-Item Env:CARGO_PROFILE_RELEASE_MIN_PANIC -ErrorAction SilentlyContinue
+            } else {
+                & cargo build -p shot-app --profile release-min `
+                    --target x86_64-pc-windows-msvc --target-dir target-min `
+                    -Z build-std=std,panic_abort -Z build-std-features=panic_immediate_abort
+            }
             if ($LASTEXITCODE -ne 0) { Write-Fail "release-min build failed" }
             $exePath = Join-Path $RepoRoot "target-min\x86_64-pc-windows-msvc\release-min\RustShot.exe"
         }

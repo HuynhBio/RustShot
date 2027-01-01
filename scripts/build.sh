@@ -65,12 +65,13 @@ else
 fi
 
 if [[ "$PROFILE" == "release-min" ]]; then
-    command -v rustup >/dev/null 2>&1 || fail "rustup required for 'release-min' (nightly + rust-src)."
-    rustup toolchain list | grep -q "nightly" || fail "Nightly toolchain missing. Run: rustup toolchain install nightly"
-    ok "Nightly toolchain installed"
-    rustup component list --toolchain nightly --installed | grep -q "rust-src" || \
-        fail "Component 'rust-src' missing. Run: rustup component add rust-src --toolchain nightly"
-    ok "Nightly component 'rust-src' installed"
+    rustc --version | grep -q "nightly" || fail "Active rustc is not nightly. Ensure rustup honors rust-toolchain.toml."
+    ok "Pinned nightly toolchain active (rust-toolchain.toml)"
+    if command -v rustup >/dev/null 2>&1; then
+        rustup component list --installed | grep -q "rust-src" || \
+            fail "Component 'rust-src' missing. Run: rustup component add rust-src"
+        ok "Component 'rust-src' installed"
+    fi
 fi
 
 step "2. Checking Linux runtime shared libraries (dlopen)"
@@ -128,10 +129,16 @@ TARGET_TRIPLE="$(rustc -vV | awk '/host:/ {print $2}')"
 BIN_PATH=""
 case "$PROFILE" in
     release-min)
-        cargo +nightly build -p shot-app --profile release-min \
-            --target "$TARGET_TRIPLE" --target-dir target-min \
-            -Z build-std=std,panic_abort -Z panic-immediate-abort \
-            --config 'profile.release-min.panic="immediate-abort"'
+        if cargo -Z help 2>&1 | grep -q "panic-immediate-abort"; then
+            CARGO_PROFILE_RELEASE_MIN_PANIC="immediate-abort" \
+            cargo build -p shot-app --profile release-min \
+                --target "$TARGET_TRIPLE" --target-dir target-min \
+                -Z build-std=std,panic_abort -Z panic-immediate-abort
+        else
+            cargo build -p shot-app --profile release-min \
+                --target "$TARGET_TRIPLE" --target-dir target-min \
+                -Z build-std=std,panic_abort -Z build-std-features=panic_immediate_abort
+        fi
         BIN_PATH="$REPO_ROOT/target-min/$TARGET_TRIPLE/release-min/RustShot"
         ;;
     release)
