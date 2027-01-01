@@ -7,19 +7,94 @@ use alloc::vec;
 use core::ffi::{c_char, c_int, c_long, c_uint, c_ulong, c_void};
 use core::ptr;
 
-use shot_core::TextGlyphEntry;
+use shot_core::{FontFamily, TextGlyphEntry};
 
 use super::dl::DynLib;
 
 const FT_LOAD_RENDER: i32 = 1 << 2;
 
-const SYSTEM_FONTS: &[&[u8]] = &[
+const SANS_FONTS: &[&[u8]] = &[
     b"/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf\0",
     b"/usr/share/fonts/TTF/DejaVuSans.ttf\0",
     b"/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf\0",
     b"/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf\0",
     b"/usr/share/fonts/noto/NotoSans-Regular.ttf\0",
 ];
+const SERIF_FONTS: &[&[u8]] = &[
+    b"/usr/share/fonts/truetype/dejavu/DejaVuSerif.ttf\0",
+    b"/usr/share/fonts/TTF/DejaVuSerif.ttf\0",
+    b"/usr/share/fonts/truetype/liberation/LiberationSerif-Regular.ttf\0",
+    b"/usr/share/fonts/truetype/noto/NotoSerif-Regular.ttf\0",
+];
+const MONO_FONTS: &[&[u8]] = &[
+    b"/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf\0",
+    b"/usr/share/fonts/TTF/DejaVuSansMono.ttf\0",
+    b"/usr/share/fonts/truetype/liberation/LiberationMono-Regular.ttf\0",
+    b"/usr/share/fonts/truetype/noto/NotoSansMono-Regular.ttf\0",
+];
+
+const SANS_BOLD: &[&[u8]] = &[
+    b"/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf\0",
+    b"/usr/share/fonts/TTF/DejaVuSans-Bold.ttf\0",
+    b"/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf\0",
+];
+const SANS_ITALIC: &[&[u8]] = &[
+    b"/usr/share/fonts/truetype/dejavu/DejaVuSans-Oblique.ttf\0",
+    b"/usr/share/fonts/TTF/DejaVuSans-Oblique.ttf\0",
+    b"/usr/share/fonts/truetype/liberation/LiberationSans-Italic.ttf\0",
+];
+const SANS_BOLD_ITALIC: &[&[u8]] = &[
+    b"/usr/share/fonts/truetype/dejavu/DejaVuSans-BoldOblique.ttf\0",
+    b"/usr/share/fonts/TTF/DejaVuSans-BoldOblique.ttf\0",
+    b"/usr/share/fonts/truetype/liberation/LiberationSans-BoldItalic.ttf\0",
+];
+const SERIF_BOLD: &[&[u8]] = &[
+    b"/usr/share/fonts/truetype/dejavu/DejaVuSerif-Bold.ttf\0",
+    b"/usr/share/fonts/TTF/DejaVuSerif-Bold.ttf\0",
+    b"/usr/share/fonts/truetype/liberation/LiberationSerif-Bold.ttf\0",
+];
+const SERIF_ITALIC: &[&[u8]] = &[
+    b"/usr/share/fonts/truetype/dejavu/DejaVuSerif-Italic.ttf\0",
+    b"/usr/share/fonts/TTF/DejaVuSerif-Italic.ttf\0",
+    b"/usr/share/fonts/truetype/liberation/LiberationSerif-Italic.ttf\0",
+];
+const SERIF_BOLD_ITALIC: &[&[u8]] = &[
+    b"/usr/share/fonts/truetype/dejavu/DejaVuSerif-BoldItalic.ttf\0",
+    b"/usr/share/fonts/TTF/DejaVuSerif-BoldItalic.ttf\0",
+    b"/usr/share/fonts/truetype/liberation/LiberationSerif-BoldItalic.ttf\0",
+];
+const MONO_BOLD: &[&[u8]] = &[
+    b"/usr/share/fonts/truetype/dejavu/DejaVuSansMono-Bold.ttf\0",
+    b"/usr/share/fonts/TTF/DejaVuSansMono-Bold.ttf\0",
+    b"/usr/share/fonts/truetype/liberation/LiberationMono-Bold.ttf\0",
+];
+const MONO_ITALIC: &[&[u8]] = &[
+    b"/usr/share/fonts/truetype/dejavu/DejaVuSansMono-Oblique.ttf\0",
+    b"/usr/share/fonts/TTF/DejaVuSansMono-Oblique.ttf\0",
+    b"/usr/share/fonts/truetype/liberation/LiberationMono-Italic.ttf\0",
+];
+const MONO_BOLD_ITALIC: &[&[u8]] = &[
+    b"/usr/share/fonts/truetype/dejavu/DejaVuSansMono-BoldOblique.ttf\0",
+    b"/usr/share/fonts/TTF/DejaVuSansMono-BoldOblique.ttf\0",
+    b"/usr/share/fonts/truetype/liberation/LiberationMono-BoldItalic.ttf\0",
+];
+
+fn font_candidates(family: FontFamily, bold: bool, italic: bool) -> &'static [&'static [u8]] {
+    match (family, bold, italic) {
+        (FontFamily::Sans, false, false) => SANS_FONTS,
+        (FontFamily::Sans, true, false) => SANS_BOLD,
+        (FontFamily::Sans, false, true) => SANS_ITALIC,
+        (FontFamily::Sans, true, true) => SANS_BOLD_ITALIC,
+        (FontFamily::Serif, false, false) => SERIF_FONTS,
+        (FontFamily::Serif, true, false) => SERIF_BOLD,
+        (FontFamily::Serif, false, true) => SERIF_ITALIC,
+        (FontFamily::Serif, true, true) => SERIF_BOLD_ITALIC,
+        (FontFamily::Mono, false, false) => MONO_FONTS,
+        (FontFamily::Mono, true, false) => MONO_BOLD,
+        (FontFamily::Mono, false, true) => MONO_ITALIC,
+        (FontFamily::Mono, true, true) => MONO_BOLD_ITALIC,
+    }
+}
 
 #[repr(C)]
 struct FtVector {
@@ -148,7 +223,10 @@ pub fn rasterize_text_entry(entry: &mut TextGlyphEntry) {
         }
 
         let mut face: *mut c_void = ptr::null_mut();
-        for &font_path in SYSTEM_FONTS {
+        for &font_path in font_candidates(entry.font_family, entry.bold, entry.italic)
+            .iter()
+            .chain(SANS_FONTS.iter())
+        {
             if ft_new_face(lib, font_path.as_ptr().cast::<c_char>(), 0, &mut face) == 0
                 && !face.is_null()
             {
@@ -160,7 +238,7 @@ pub fn rasterize_text_entry(entry: &mut TextGlyphEntry) {
             return;
         }
 
-        let px_size = (entry.font_size as c_uint).clamp(12, 72);
+        let px_size = (entry.font_size as c_uint).clamp(12, 96);
         let _ = ft_set_px(face, 0, px_size);
 
         // Pass 1: measure total width.

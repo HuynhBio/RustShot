@@ -291,7 +291,33 @@ fn draw_edge_handles(scratch: &mut [u32], band: Rect, s: Rect) {
     }
 }
 
-/// Draws a clear high-contrast text-editing frame and I-beam caret for active `Text` input.
+/// Computes the screen-space rect of the live Font/Size/B/I pill above an active Text box.
+#[must_use]
+pub fn text_font_pill_rect(state: &AppState, tid: u16) -> Option<Rect> {
+    let ann = state
+        .store
+        .active()
+        .iter()
+        .rev()
+        .find(|a| a.kind == crate::ToolKind::Text && a.extra_id == tid)?;
+    let x0 = (ann.p1.0 as i32 - 4).max(4);
+    let y0 = (ann.p1.1 as i32 - 26).max(4);
+    Some(Rect::new(x0, y0, 146, 20))
+}
+
+#[inline]
+#[must_use]
+pub const fn text_bold_btn_rect(pill: Rect) -> Rect {
+    Rect::new(pill.x + pill.w as i32 - 44, pill.y + 2, 18, 16)
+}
+
+#[inline]
+#[must_use]
+pub const fn text_italic_btn_rect(pill: Rect) -> Rect {
+    Rect::new(pill.x + pill.w as i32 - 22, pill.y + 2, 18, 16)
+}
+
+/// Draws a clear high-contrast text-editing frame, I-beam caret, and clickable Font/Size/B/I pill.
 fn draw_text_edit_caret(scratch: &mut [u32], band: Rect, state: &AppState, tid: u16) {
     let Some(ann) = state
         .store
@@ -302,11 +328,27 @@ fn draw_text_edit_caret(scratch: &mut [u32], band: Rect, state: &AppState, tid: 
     else {
         return;
     };
-    let (tw, th) = state
+    let (tw, th, font_size, font_family, bold, italic) = state
         .store
         .text_entry(tid)
-        .map(|e| (e.width, e.height.max(e.font_size as u32 + 4)))
-        .unwrap_or((0, 22));
+        .map(|e| {
+            (
+                e.width,
+                e.height.max(e.font_size as u32 + 4),
+                e.font_size,
+                e.font_family,
+                e.bold,
+                e.italic,
+            )
+        })
+        .unwrap_or((
+            0,
+            22,
+            state.text_font_size,
+            state.text_font_family,
+            state.text_bold,
+            state.text_italic,
+        ));
 
     let x0 = ann.p1.0 as i32;
     let y0 = ann.p1.1 as i32;
@@ -315,9 +357,67 @@ fn draw_text_edit_caret(scratch: &mut [u32], band: Rect, state: &AppState, tid: 
     let edit_box = Rect::new(x0 - 4, y0 - 4, box_w, box_h);
 
     if edit_box.intersect(band).is_some() {
-        // Subtle dark translucent backing + Rust Orange border so input position stands out clearly.
         fill_rounded_rect_clipped(scratch, band, edit_box, 4, 0x8818_1A1F);
         stroke_rounded_rect_clipped(scratch, band, edit_box, 4, 0xCCEA_580C);
+    }
+
+    // Live clickable Font/Size/B/I pill above the edit box: "SANS 24PX | B | I"
+    if let Some(pill) = text_font_pill_rect(state, tid) {
+        if pill.intersect(band).is_some() {
+            fill_rounded_rect_clipped(scratch, band, pill, 5, theme::SURFACE_BG);
+            stroke_rounded_rect_clipped(scratch, band, pill, 5, theme::SURFACE_BORDER);
+            let mut label = [b' '; 20];
+            let fam = font_family.as_ascii();
+            let mut n = 0usize;
+            for &b in fam {
+                label[n] = b;
+                n += 1;
+            }
+            label[n] = b' ';
+            n += 1;
+            let mut sb = [0u8; 20];
+            for &b in format_u64(font_size as u64, &mut sb) {
+                label[n] = b;
+                n += 1;
+            }
+            label[n] = b'P';
+            label[n + 1] = b'X';
+            n += 2;
+            toolbar::draw_ascii_5x7(
+                scratch,
+                band,
+                pill.x + 7,
+                pill.y + 6,
+                &label[..n],
+                theme::WHITE,
+            );
+
+            let b_rect = text_bold_btn_rect(pill);
+            if bold {
+                fill_rounded_rect_clipped(scratch, band, b_rect, 4, theme::ACTIVE_TINT);
+            }
+            toolbar::draw_ascii_5x7(
+                scratch,
+                band,
+                b_rect.x + 6,
+                b_rect.y + 4,
+                b"B",
+                if bold { theme::ACCENT_ORANGE } else { theme::ICON_DEFAULT },
+            );
+
+            let i_rect = text_italic_btn_rect(pill);
+            if italic {
+                fill_rounded_rect_clipped(scratch, band, i_rect, 4, theme::ACTIVE_TINT);
+            }
+            toolbar::draw_ascii_5x7(
+                scratch,
+                band,
+                i_rect.x + 6,
+                i_rect.y + 4,
+                b"I",
+                if italic { theme::ACCENT_ORANGE } else { theme::ICON_DEFAULT },
+            );
+        }
     }
 
     // High-contrast 2px vertical I-beam caret with 6px top/bottom serifs.
@@ -329,7 +429,6 @@ fn draw_text_edit_caret(scratch: &mut [u32], band: Rect, state: &AppState, tid: 
         put_blend(scratch, band, caret_x, y, theme::ACCENT_ORANGE);
         put_blend(scratch, band, caret_x + 1, y, theme::WHITE);
     }
-    // Top & bottom I-beam serifs.
     for dx in -2..=3 {
         put_blend(scratch, band, caret_x + dx, caret_y0, theme::ACCENT_ORANGE);
         put_blend(scratch, band, caret_x + dx, caret_y1, theme::ACCENT_ORANGE);

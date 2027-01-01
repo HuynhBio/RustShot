@@ -25,7 +25,7 @@ use windows_sys::Win32::Graphics::Gdi::{
 use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryA};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, ReleaseCapture, SetCapture, SetFocus, VK_BACK, VK_CONTROL, VK_DOWN, VK_ESCAPE,
-    VK_LEFT, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_UP,
+    VK_LEFT, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_TAB, VK_UP,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
@@ -252,12 +252,15 @@ fn map_vk(vk: u16) -> Option<KeyCode> {
         x if x == VK_ESCAPE => Some(KeyCode::Escape),
         x if x == VK_RETURN => Some(KeyCode::Enter),
         x if x == VK_BACK => Some(KeyCode::Backspace),
+        x if x == VK_TAB => Some(KeyCode::Tab),
         x if x == VK_LEFT => Some(KeyCode::Left),
         x if x == VK_RIGHT => Some(KeyCode::Right),
         x if x == VK_UP => Some(KeyCode::Up),
         x if x == VK_DOWN => Some(KeyCode::Down),
+        0x42 => Some(KeyCode::KeyB), // 'B'
         0x43 => Some(KeyCode::KeyC), // 'C'
         0x47 => Some(KeyCode::KeyG), // 'G'
+        0x49 => Some(KeyCode::KeyI), // 'I'
         0x4F => Some(KeyCode::KeyO), // 'O'
         0x50 => Some(KeyCode::KeyP), // 'P'
         0x53 => Some(KeyCode::KeyS), // 'S'
@@ -409,6 +412,7 @@ unsafe extern "system" fn overlay_wnd_proc(
         WM_MOUSEWHEEL => {
             let delta = ((wparam >> 16) & 0xFFFF) as i16 as i32;
             ctx.state.handle_mouse_wheel(delta);
+            sync_text_and_invalidate(hwnd, ctx);
             0
         }
         WM_IME_COMPOSITION => {

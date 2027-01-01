@@ -9,27 +9,35 @@ use alloc::vec::Vec;
 use core::ffi::c_void;
 use core::ptr;
 
-use shot_core::TextGlyphEntry;
+use shot_core::{FontFamily, TextGlyphEntry};
 use windows_sys::Win32::Foundation::SIZE;
 use windows_sys::Win32::Graphics::Gdi::{
     CreateCompatibleDC, CreateDIBSection, CreateFontW, DeleteDC, DeleteObject,
     GetTextExtentPoint32W, SelectObject, SetBkColor, SetBkMode, SetTextColor, TextOutW,
     ANTIALIASED_QUALITY, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, CLIP_DEFAULT_PRECIS,
-    DEFAULT_CHARSET, DEFAULT_PITCH, DIB_RGB_COLORS, FF_DONTCARE, FW_NORMAL, OUT_DEFAULT_PRECIS,
-    TRANSPARENT,
+    DEFAULT_CHARSET, DEFAULT_PITCH, DIB_RGB_COLORS, FF_DONTCARE, FW_BOLD, FW_NORMAL,
+    OUT_DEFAULT_PRECIS, TRANSPARENT,
 };
 
-const FONT_NAME_W: &[u16] = &[
-    b'S' as u16,
-    b'e' as u16,
-    b'g' as u16,
-    b'o' as u16,
-    b'e' as u16,
-    b' ' as u16,
-    b'U' as u16,
-    b'I' as u16,
-    0,
+const FONT_SANS_W: &[u16] = &[
+    b'S' as u16, b'e' as u16, b'g' as u16, b'o' as u16, b'e' as u16, b' ' as u16, b'U' as u16,
+    b'I' as u16, 0,
 ];
+const FONT_SERIF_W: &[u16] = &[
+    b'G' as u16, b'e' as u16, b'o' as u16, b'r' as u16, b'g' as u16, b'i' as u16, b'a' as u16, 0,
+];
+const FONT_MONO_W: &[u16] = &[
+    b'C' as u16, b'o' as u16, b'n' as u16, b's' as u16, b'o' as u16, b'l' as u16, b'a' as u16,
+    b's' as u16, 0,
+];
+
+fn font_face_w(family: FontFamily) -> *const u16 {
+    match family {
+        FontFamily::Sans => FONT_SANS_W.as_ptr(),
+        FontFamily::Serif => FONT_SERIF_W.as_ptr(),
+        FontFamily::Mono => FONT_MONO_W.as_ptr(),
+    }
+}
 
 /// Rasterizes `entry.text` into `entry.width`, `entry.height`, and `entry.alpha` via GDI.
 pub fn rasterize_text_entry(entry: &mut TextGlyphEntry) {
@@ -53,13 +61,15 @@ pub fn rasterize_text_entry(entry: &mut TextGlyphEntry) {
             return;
         }
 
+        let weight = if entry.bold { FW_BOLD } else { FW_NORMAL } as i32;
+        let italic = u32::from(entry.italic);
         let font = CreateFontW(
             -(entry.font_size as i32),
             0,
             0,
             0,
-            FW_NORMAL as i32,
-            0,
+            weight,
+            italic,
             0,
             0,
             DEFAULT_CHARSET as u32,
@@ -67,7 +77,7 @@ pub fn rasterize_text_entry(entry: &mut TextGlyphEntry) {
             CLIP_DEFAULT_PRECIS as u32,
             ANTIALIASED_QUALITY as u32,
             (DEFAULT_PITCH | FF_DONTCARE) as u32,
-            FONT_NAME_W.as_ptr(),
+            font_face_w(entry.font_family),
         );
         if font.is_null() {
             DeleteDC(dc);

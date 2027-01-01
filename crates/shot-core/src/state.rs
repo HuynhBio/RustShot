@@ -1,7 +1,9 @@
 //! Platform-independent interactive overlay & annotation state machine (Phase 2 + Phase 3).
 
-use crate::annotation::{Annotation, AnnotationStore};
-use crate::compositor::dimension_badge_rect;
+use crate::annotation::{Annotation, AnnotationStore, FontFamily};
+use crate::compositor::{
+    dimension_badge_rect, text_bold_btn_rect, text_font_pill_rect, text_italic_btn_rect,
+};
 use crate::dirty::DirtyRegion;
 use crate::ini::Language;
 use crate::raster::snap_angle_45;
@@ -59,12 +61,15 @@ pub enum KeyCode {
     Escape,
     Enter,
     Backspace,
+    Tab,
     Left,
     Right,
     Up,
     Down,
+    KeyB,
     KeyC,
     KeyG,
+    KeyI,
     KeyO,
     KeyP,
     KeyS,
@@ -139,6 +144,10 @@ pub struct AppState {
     pub store: AnnotationStore,
     pub active_color: u32,
     pub thickness: u8,
+    pub text_font_size: u16,
+    pub text_font_family: FontFamily,
+    pub text_bold: bool,
+    pub text_italic: bool,
     pub counter_next: u16,
     pub color_picker_active: bool,
     pub color_wheel_pos: Option<(i32, i32)>,
@@ -159,6 +168,10 @@ impl Default for AppState {
             store: AnnotationStore::new(),
             active_color: WHEEL_COLORS[0],
             thickness: 3,
+            text_font_size: 24,
+            text_font_family: FontFamily::Sans,
+            text_bold: false,
+            text_italic: false,
             counter_next: 1,
             color_picker_active: false,
             color_wheel_pos: None,
@@ -283,18 +296,70 @@ impl AppState {
         None
     }
 
-    /// Handles mouse wheel scroll: increments/decrements Counter value or stroke thickness.
+    /// Handles mouse wheel scroll: adjusts Text font size, Counter number, or stroke thickness.
     pub fn handle_mouse_wheel(&mut self, delta: i32) {
         if delta == 0 {
             return;
         }
         let step: i32 = if delta > 0 { 1 } else { -1 };
-        if self.active_tool == ToolKind::Counter {
+        if self.editing_text_id.is_some() || self.active_tool == ToolKind::Text {
+            let next = (self.text_font_size as i32 + step * 2).clamp(12, 96) as u16;
+            if next != self.text_font_size {
+                self.text_font_size = next;
+                if let Some(tid) = self.editing_text_id {
+                    self.mark_text_dirty(tid);
+                    if let Some(entry) = self.store.text_entry_mut(tid) {
+                        entry.font_size = next;
+                    }
+                    self.text_needs_raster = Some(tid);
+                    self.mark_text_dirty(tid);
+                }
+            }
+        } else if self.active_tool == ToolKind::Counter {
             let next = (self.counter_next as i32 + step).clamp(1, 99) as u16;
             self.counter_next = next;
         } else {
             let next = (self.thickness as i32 + step).clamp(1, 24) as u8;
             self.thickness = next;
+        }
+    }
+
+    /// Cycles the active Text font family (`Sans` → `Serif` → `Mono`) and re-rasterizes live.
+    pub fn cycle_text_font(&mut self) {
+        self.text_font_family = self.text_font_family.next();
+        if let Some(tid) = self.editing_text_id {
+            self.mark_text_dirty(tid);
+            if let Some(entry) = self.store.text_entry_mut(tid) {
+                entry.font_family = self.text_font_family;
+            }
+            self.text_needs_raster = Some(tid);
+            self.mark_text_dirty(tid);
+        }
+    }
+
+    /// Toggles Bold (`Ctrl+B` or clicking `B` pill) and re-rasterizes live.
+    pub fn toggle_text_bold(&mut self) {
+        self.text_bold = !self.text_bold;
+        if let Some(tid) = self.editing_text_id {
+            self.mark_text_dirty(tid);
+            if let Some(entry) = self.store.text_entry_mut(tid) {
+                entry.bold = self.text_bold;
+            }
+            self.text_needs_raster = Some(tid);
+            self.mark_text_dirty(tid);
+        }
+    }
+
+    /// Toggles Italic (`Ctrl+I` or clicking `I` pill) and re-rasterizes live.
+    pub fn toggle_text_italic(&mut self) {
+        self.text_italic = !self.text_italic;
+        if let Some(tid) = self.editing_text_id {
+            self.mark_text_dirty(tid);
+            if let Some(entry) = self.store.text_entry_mut(tid) {
+                entry.italic = self.text_italic;
+            }
+            self.text_needs_raster = Some(tid);
+            self.mark_text_dirty(tid);
         }
     }
 
@@ -323,6 +388,28 @@ impl AppState {
             self.color_wheel_pos = None;
             self.dirty.mark(toolbar::color_wheel_rect(cx, cy));
             return None;
+        }
+
+        // 1b. Clicking the live Text font/size/B/I pill controls style without closing edit mode.
+        if let Some(tid) = self.editing_text_id {
+            if let Some(pill) = text_font_pill_rect(self, tid) {
+                if x >= pill.x
+                    && y >= pill.y
+                    && x < pill.x + pill.w as i32
+                    && y < pill.y + pill.h as i32
+                {
+                    let b_rect = text_bold_btn_rect(pill);
+                    let i_rect = text_italic_btn_rect(pill);
+                    if x >= b_rect.x && x < b_rect.x + b_rect.w as i32 {
+                        self.toggle_text_bold();
+                    } else if x >= i_rect.x && x < i_rect.x + i_rect.w as i32 {
+                        self.toggle_text_italic();
+                    } else {
+                        self.cycle_text_font();
+                    }
+                    return None;
+                }
+            }
         }
 
         // 2. Toolbar click.
@@ -411,8 +498,12 @@ impl AppState {
                     self.dirty.mark(self.store.bounds(&ann));
                 }
                 ToolKind::Text => {
-                    let font_size = ((self.thickness as u16) * 4 + 14).clamp(14, 72);
-                    let id = self.store.alloc_text(font_size);
+                    let id = self.store.alloc_text(
+                        self.text_font_size,
+                        self.text_font_family,
+                        self.text_bold,
+                        self.text_italic,
+                    );
                     let ann = Annotation {
                         kind: ToolKind::Text,
                         color: self.active_color,
@@ -699,6 +790,18 @@ impl AppState {
                 }
                 KeyCode::Backspace => {
                     self.handle_backspace();
+                    return None;
+                }
+                KeyCode::Tab => {
+                    self.cycle_text_font();
+                    return None;
+                }
+                KeyCode::KeyB if mods.ctrl => {
+                    self.toggle_text_bold();
+                    return None;
+                }
+                KeyCode::KeyI if mods.ctrl => {
+                    self.toggle_text_italic();
                     return None;
                 }
                 _ => return None,
@@ -1012,12 +1115,20 @@ mod tests {
         st.handle_key_down(KeyCode::KeyZ, Modifiers { shift: true, ctrl: true }, 400, 400);
         assert_eq!(st.store.len(), 1);
 
-        // Vietnamese UTF-8 text entry + backspace.
+        // Vietnamese UTF-8 text entry + backspace + font size wheel + Tab font family cycle.
         st.active_tool = ToolKind::Text;
         st.handle_mouse_down(120, 120, 400, 400);
         st.handle_text_input("Tiếng Việt");
         st.handle_backspace();
         let tid = st.editing_text_id.unwrap();
         assert_eq!(st.store.text_entry(tid).unwrap().text, "Tiếng Việ");
+        st.handle_mouse_wheel(120);
+        assert_eq!(st.store.text_entry(tid).unwrap().font_size, 26);
+        st.handle_key_down(KeyCode::Tab, Modifiers::default(), 400, 400);
+        assert_eq!(st.store.text_entry(tid).unwrap().font_family, FontFamily::Serif);
+        st.handle_key_down(KeyCode::KeyB, Modifiers { shift: false, ctrl: true }, 400, 400);
+        st.handle_key_down(KeyCode::KeyI, Modifiers { shift: false, ctrl: true }, 400, 400);
+        assert!(st.store.text_entry(tid).unwrap().bold);
+        assert!(st.store.text_entry(tid).unwrap().italic);
     }
 }

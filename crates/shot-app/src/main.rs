@@ -246,6 +246,8 @@ fn run() -> i32 {
             let mut state = AppState::with_config(ovl_cfg, bg.width, bg.height);
             state.active_color = cfg.default_color;
             state.thickness = cfg.default_thickness;
+            state.text_font_size = cfg.default_font_size;
+            state.text_font_family = cfg.default_font;
 
             let action = match backend.run_overlay(&bg, &mut state) {
                 Ok(a) => a,

@@ -3,6 +3,7 @@
 
 use alloc::string::String;
 
+use crate::annotation::FontFamily;
 use crate::fmt_ascii::parse_u32_ascii;
 use crate::toolbar::WHEEL_COLORS;
 
@@ -45,6 +46,8 @@ pub struct AppConfig {
     pub language: Language,
     pub default_color: u32,
     pub default_thickness: u8,
+    pub default_font_size: u16,
+    pub default_font: FontFamily,
     pub dim_alpha: u8,
     pub accept_on_select: bool,
     pub save_dir: String,
@@ -62,6 +65,8 @@ impl Default for AppConfig {
             language: Language::En,
             default_color: WHEEL_COLORS[0],
             default_thickness: 3,
+            default_font_size: 24,
+            default_font: FontFamily::Sans,
             dim_alpha: 128,
             accept_on_select: false,
             save_dir: String::new(),
@@ -113,6 +118,16 @@ impl AppConfig {
                 "default_thickness" | "thickness" => {
                     if let Some(n) = parse_u32_ascii(val.as_bytes()) {
                         cfg.default_thickness = n.clamp(1, 24) as u8;
+                    }
+                }
+                "default_font_size" | "font_size" => {
+                    if let Some(n) = parse_u32_ascii(val.as_bytes()) {
+                        cfg.default_font_size = n.clamp(12, 96) as u16;
+                    }
+                }
+                "default_font" | "font" => {
+                    if let Some(f) = FontFamily::parse(val) {
+                        cfg.default_font = f;
                     }
                 }
                 "dim_alpha" | "opacity" => {

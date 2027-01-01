@@ -546,7 +546,7 @@ mod tests {
             extra_id: 12,
         });
         // Text glyph bitmap.
-        let tid = store.alloc_text(16);
+        let tid = store.alloc_text(16, crate::FontFamily::Sans, false, false);
         if let Some(entry) = store.text_entry_mut(tid) {
             entry.width = 4;
             entry.height = 4;

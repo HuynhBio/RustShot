@@ -37,11 +37,57 @@ pub struct Annotation {
     pub extra_id: u16,
 }
 
+/// Built-in font family presets for the Text tool (mapped to OS native fonts).
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum FontFamily {
+    #[default]
+    Sans = 0,
+    Serif = 1,
+    Mono = 2,
+}
+
+impl FontFamily {
+    #[inline]
+    pub const fn next(self) -> Self {
+        match self {
+            Self::Sans => Self::Serif,
+            Self::Serif => Self::Mono,
+            Self::Mono => Self::Sans,
+        }
+    }
+
+    #[inline]
+    pub const fn as_ascii(self) -> &'static [u8] {
+        match self {
+            Self::Sans => b"SANS",
+            Self::Serif => b"SERIF",
+            Self::Mono => b"MONO",
+        }
+    }
+
+    #[must_use]
+    pub fn parse(s: &str) -> Option<Self> {
+        if s.eq_ignore_ascii_case("sans") || s.eq_ignore_ascii_case("sans-serif") {
+            Some(Self::Sans)
+        } else if s.eq_ignore_ascii_case("serif") {
+            Some(Self::Serif)
+        } else if s.eq_ignore_ascii_case("mono") || s.eq_ignore_ascii_case("monospace") {
+            Some(Self::Mono)
+        } else {
+            None
+        }
+    }
+}
+
 /// Rasterized alpha-mask glyph run produced by OS text engine (GDI on Win32 / FreeType on Linux).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TextGlyphEntry {
     pub text: String,
     pub font_size: u16,
+    pub font_family: FontFamily,
+    pub bold: bool,
+    pub italic: bool,
     pub width: u32,
     pub height: u32,
     /// 8-bit coverage alpha mask (`width * height`).
@@ -163,11 +209,20 @@ impl AnnotationStore {
     }
 
     /// Allocates a new text entry and returns its `extra_id`.
-    pub fn alloc_text(&mut self, font_size: u16) -> u16 {
+    pub fn alloc_text(
+        &mut self,
+        font_size: u16,
+        font_family: FontFamily,
+        bold: bool,
+        italic: bool,
+    ) -> u16 {
         let id = self.texts.len();
         self.texts.push(TextGlyphEntry {
             text: String::new(),
             font_size,
+            font_family,
+            bold,
+            italic,
             width: 0,
             height: 0,
             alpha: Box::new([]),
@@ -229,9 +284,10 @@ impl AnnotationStore {
             ToolKind::Text => {
                 let (w, h) = self
                     .text_entry(ann.extra_id)
-                    .map(|t| (t.width.max(28), t.height.max(t.font_size as u32 + 6)))
-                    .unwrap_or((28, 26));
-                Rect::new(ann.p1.0 as i32 - 8, ann.p1.1 as i32 - 8, w + 24, h + 18)
+                    .map(|t| (t.width.max(160), t.height.max(t.font_size as u32 + 6)))
+                    .unwrap_or((160, 26));
+                // Include 32px headroom above the box for the live Font/Size/B/I pill.
+                Rect::new(ann.p1.0 as i32 - 8, ann.p1.1 as i32 - 32, w + 28, h + 44)
             }
             _ => {
                 let x1 = (ann.p1.0 as i32).min(ann.p2.0 as i32) - pad;

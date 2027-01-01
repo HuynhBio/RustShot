@@ -40,6 +40,7 @@ const SHIFT_MASK: c_uint = 1 << 0;
 const CONTROL_MASK: c_uint = 1 << 2;
 
 const XK_BACKSPACE: c_ulong = 0xff08;
+const XK_TAB: c_ulong = 0xff09;
 const XK_ESCAPE: c_ulong = 0xff1b;
 const XK_RETURN: c_ulong = 0xff0d;
 const XK_LEFT: c_ulong = 0xff51;
@@ -438,12 +439,15 @@ fn map_keysym(sym: c_ulong) -> Option<KeyCode> {
         XK_ESCAPE => Some(KeyCode::Escape),
         XK_RETURN => Some(KeyCode::Enter),
         XK_BACKSPACE => Some(KeyCode::Backspace),
+        XK_TAB => Some(KeyCode::Tab),
         XK_LEFT => Some(KeyCode::Left),
         XK_RIGHT => Some(KeyCode::Right),
         XK_UP => Some(KeyCode::Up),
         XK_DOWN => Some(KeyCode::Down),
+        0x62 | 0x42 => Some(KeyCode::KeyB),
         0x63 | 0x43 => Some(KeyCode::KeyC),
         0x67 | 0x47 => Some(KeyCode::KeyG),
+        0x69 | 0x49 => Some(KeyCode::KeyI),
         0x6f | 0x4f => Some(KeyCode::KeyO),
         0x70 | 0x50 => Some(KeyCode::KeyP),
         0x73 | 0x53 => Some(KeyCode::KeyS),
@@ -687,7 +691,8 @@ pub fn run_overlay(bg: &RawImage, state: &mut AppState) -> Result<OverlayAction,
                         };
                         let sym = x_lookup_keysym(&mut k, 0);
                         if state.is_editing_text()
-                            && !matches!(sym, XK_ESCAPE | XK_RETURN | XK_BACKSPACE)
+                            && !mods.ctrl
+                            && !matches!(sym, XK_ESCAPE | XK_RETURN | XK_BACKSPACE | XK_TAB)
                         {
                             let mut buf = [0u8; 64];
                             let mut ks: c_ulong = 0;
