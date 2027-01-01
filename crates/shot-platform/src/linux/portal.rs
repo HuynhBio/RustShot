@@ -22,7 +22,9 @@ const DBUS_TYPE_STRING: c_int = b's' as c_int;
 const DBUS_TYPE_OBJECT_PATH: c_int = b'o' as c_int;
 const DBUS_TYPE_ARRAY: c_int = b'a' as c_int;
 const DBUS_TYPE_VARIANT: c_int = b'v' as c_int;
+const DBUS_TYPE_STRUCT: c_int = b'r' as c_int;
 const DBUS_TYPE_DICT_ENTRY: c_int = b'e' as c_int;
+const DBUS_TYPE_UNIX_FD: c_int = b'h' as c_int;
 
 const O_RDONLY: c_int = 0;
 
@@ -592,17 +594,19 @@ fn capture_cinnamon_select_window() -> Result<RawImage, i32> {
     }
 }
 
-/// Live RAII Muffin/Mutter `ScreenCast` D-Bus session streaming over PipeWire.
-/// Calls `Session.Stop()` automatically on `Drop` — zero white flash, zero OS dialog.
+/// Live RAII Wayland `ScreenCast` D-Bus session (Muffin / Mutter / `org.freedesktop.portal.ScreenCast`)
+/// streaming over PipeWire. Calls `Session.Stop()` / `Session.Close()` automatically on `Drop`.
 pub struct ScreenCastSession {
     dbus: DynLib,
     conn: *mut c_void,
     dest: &'static [u8],
     session_iface: &'static [u8],
+    stop_method: &'static [u8],
     session_path: Vec<u8>,
     pub node_id: u32,
-    /// `true` when `RecordArea` already cropped to `region`; `false` when `RecordMonitor`
-    /// streams the full monitor and the caller should crop to `region`.
+    /// Optional pre-authorized PipeWire remote FD from `OpenPipeWireRemote` (`-1` if unused).
+    pub pw_fd: c_int,
+    /// `true` when `RecordArea` already cropped to `region`; `false` when full monitor is streamed.
     pub area_cropped: bool,
 }
 
@@ -1006,25 +1010,458 @@ impl ScreenCastSession {
                         conn,
                         dest,
                         session_iface: sess_iface,
+                        stop_method: b"Stop\0",
                         session_path,
                         node_id,
+                        pw_fd: -1,
                         area_cropped,
                     });
                 }
             }
 
             conn_unref(conn);
-            Err(err::ERR_UNSUPPORTED)
+        }
+
+        // Fallback: standard `org.freedesktop.portal.ScreenCast` (30–60 FPS PipeWire on GNOME 42+ & KDE 6).
+        Self::open_portal_screencast()
+    }
+
+    /// Opens a live 30–60 FPS PipeWire stream via `org.freedesktop.portal.ScreenCast`
+    /// (`CreateSession` -> `SelectSources` -> `Start` -> `OpenPipeWireRemote`).
+    fn open_portal_screencast() -> Result<Self, i32> {
+        let dbus = DynLib::open_any(&[b"libdbus-1.so.3\0", b"libdbus-1.so\0"])?;
+
+        // SAFETY: Standard `libdbus-1.so.3` C ABI; cleans up every message/error/match on exit.
+        unsafe {
+            let err_init: DBusErrorInitFn = dbus.symbol(b"dbus_error_init\0")?;
+            let err_free: DBusErrorFreeFn = dbus.symbol(b"dbus_error_free\0")?;
+            let err_is_set: DBusErrorIsSetFn = dbus.symbol(b"dbus_error_is_set\0")?;
+            let bus_get: DBusBusGetFn = dbus.symbol(b"dbus_bus_get\0")?;
+            let bus_add_match: DBusBusAddMatchFn = dbus.symbol(b"dbus_bus_add_match\0")?;
+            let bus_remove_match: DBusBusRemoveMatchFn = dbus.symbol(b"dbus_bus_remove_match\0")?;
+            let conn_flush: DBusConnectionFlushFn = dbus.symbol(b"dbus_connection_flush\0")?;
+            let conn_send_block: DBusConnectionSendReplyBlockFn =
+                dbus.symbol(b"dbus_connection_send_with_reply_and_block\0")?;
+            let conn_rw: DBusConnectionReadWriteFn =
+                dbus.symbol(b"dbus_connection_read_write\0")?;
+            let conn_pop: DBusConnectionPopMessageFn =
+                dbus.symbol(b"dbus_connection_pop_message\0")?;
+            let conn_unref: DBusConnectionUnrefFn = dbus.symbol(b"dbus_connection_unref\0")?;
+            let msg_new_call: DBusMessageNewMethodCallFn =
+                dbus.symbol(b"dbus_message_new_method_call\0")?;
+            let msg_unref: DBusMessageUnrefFn = dbus.symbol(b"dbus_message_unref\0")?;
+            let msg_is_signal: DBusMessageIsSignalFn = dbus.symbol(b"dbus_message_is_signal\0")?;
+            let msg_get_path: DBusMessageGetPathFn = dbus.symbol(b"dbus_message_get_path\0")?;
+            let iter_init_append: DBusMessageIterInitAppendFn =
+                dbus.symbol(b"dbus_message_iter_init_append\0")?;
+            let iter_append_basic: DBusMessageIterAppendBasicFn =
+                dbus.symbol(b"dbus_message_iter_append_basic\0")?;
+            let iter_open_container: DBusMessageIterOpenContainerFn =
+                dbus.symbol(b"dbus_message_iter_open_container\0")?;
+            let iter_close_container: DBusMessageIterCloseContainerFn =
+                dbus.symbol(b"dbus_message_iter_close_container\0")?;
+            let iter_init: DBusMessageIterInitFn = dbus.symbol(b"dbus_message_iter_init\0")?;
+            let iter_get_type: DBusMessageIterGetArgTypeFn =
+                dbus.symbol(b"dbus_message_iter_get_arg_type\0")?;
+            let iter_get_basic: DBusMessageIterGetBasicFn =
+                dbus.symbol(b"dbus_message_iter_get_basic\0")?;
+            let iter_recurse: DBusMessageIterRecurseFn =
+                dbus.symbol(b"dbus_message_iter_recurse\0")?;
+            let iter_next: DBusMessageIterNextFn = dbus.symbol(b"dbus_message_iter_next\0")?;
+
+            let mut derr = DBusErrorBuf([0; 8]);
+            err_init(&mut derr);
+            let conn = bus_get(DBUS_BUS_SESSION, &mut derr);
+            if conn.is_null() || err_is_set(&derr) != 0 {
+                err_free(&mut derr);
+                if !conn.is_null() {
+                    conn_unref(conn);
+                }
+                return Err(err::ERR_UNSUPPORTED);
+            }
+
+            let match_rule =
+                b"type='signal',interface='org.freedesktop.portal.Request',member='Response'\0";
+            err_init(&mut derr);
+            bus_add_match(conn, match_rule.as_ptr().cast::<c_char>(), &mut derr);
+            err_free(&mut derr);
+            conn_flush(conn);
+
+            let dest = b"org.freedesktop.portal.Desktop\0";
+            let obj = b"/org/freedesktop/portal/desktop\0";
+            let iface = b"org.freedesktop.portal.ScreenCast\0";
+
+            // Helper to append a `{s: v}` dict entry where value is string, u32, or bool.
+            let append_str_opt = |dict_it: &mut DBusIterBuf, key: &[u8], val: &[u8]| {
+                let mut e_it = DBusIterBuf([0; 16]);
+                if iter_open_container(dict_it, DBUS_TYPE_DICT_ENTRY, ptr::null(), &mut e_it) != 0 {
+                    let kptr: *const c_char = key.as_ptr().cast::<c_char>();
+                    let _ = iter_append_basic(
+                        &mut e_it,
+                        DBUS_TYPE_STRING,
+                        (&kptr as *const *const c_char).cast::<c_void>(),
+                    );
+                    let mut v_it = DBusIterBuf([0; 16]);
+                    if iter_open_container(
+                        &mut e_it,
+                        DBUS_TYPE_VARIANT,
+                        b"s\0".as_ptr().cast::<c_char>(),
+                        &mut v_it,
+                    ) != 0
+                    {
+                        let vptr: *const c_char = val.as_ptr().cast::<c_char>();
+                        let _ = iter_append_basic(
+                            &mut v_it,
+                            DBUS_TYPE_STRING,
+                            (&vptr as *const *const c_char).cast::<c_void>(),
+                        );
+                        let _ = iter_close_container(&mut e_it, &mut v_it);
+                    }
+                    let _ = iter_close_container(dict_it, &mut e_it);
+                }
+            };
+            let append_u32_opt = |dict_it: &mut DBusIterBuf, key: &[u8], val: u32| {
+                let mut e_it = DBusIterBuf([0; 16]);
+                if iter_open_container(dict_it, DBUS_TYPE_DICT_ENTRY, ptr::null(), &mut e_it) != 0 {
+                    let kptr: *const c_char = key.as_ptr().cast::<c_char>();
+                    let _ = iter_append_basic(
+                        &mut e_it,
+                        DBUS_TYPE_STRING,
+                        (&kptr as *const *const c_char).cast::<c_void>(),
+                    );
+                    let mut v_it = DBusIterBuf([0; 16]);
+                    if iter_open_container(
+                        &mut e_it,
+                        DBUS_TYPE_VARIANT,
+                        b"u\0".as_ptr().cast::<c_char>(),
+                        &mut v_it,
+                    ) != 0
+                    {
+                        let _ = iter_append_basic(
+                            &mut v_it,
+                            DBUS_TYPE_UINT32,
+                            (&val as *const u32).cast::<c_void>(),
+                        );
+                        let _ = iter_close_container(&mut e_it, &mut v_it);
+                    }
+                    let _ = iter_close_container(dict_it, &mut e_it);
+                }
+            };
+
+            // Helper to wait for `org.freedesktop.portal.Request.Response` on `req_path`.
+            let wait_response = |req_path: &[u8], max_ticks: usize| -> Option<*mut c_void> {
+                for _ in 0..max_ticks {
+                    if conn_rw(conn, 250) == 0 {
+                        break;
+                    }
+                    loop {
+                        let inc = conn_pop(conn);
+                        if inc.is_null() {
+                            break;
+                        }
+                        let is_resp = msg_is_signal(
+                            inc,
+                            b"org.freedesktop.portal.Request\0".as_ptr().cast::<c_char>(),
+                            b"Response\0".as_ptr().cast::<c_char>(),
+                        ) != 0;
+                        if is_resp && cstr_bytes(msg_get_path(inc)) == req_path {
+                            return Some(inc);
+                        }
+                        msg_unref(inc);
+                    }
+                }
+                None
+            };
+
+            // 1. CreateSession
+            let cmsg = msg_new_call(
+                dest.as_ptr().cast::<c_char>(),
+                obj.as_ptr().cast::<c_char>(),
+                iface.as_ptr().cast::<c_char>(),
+                b"CreateSession\0".as_ptr().cast::<c_char>(),
+            );
+            if cmsg.is_null() {
+                bus_remove_match(conn, match_rule.as_ptr().cast::<c_char>(), ptr::null_mut());
+                conn_unref(conn);
+                return Err(err::ERR_UNSUPPORTED);
+            }
+            let mut it = DBusIterBuf([0; 16]);
+            iter_init_append(cmsg, &mut it);
+            let mut dict = DBusIterBuf([0; 16]);
+            if iter_open_container(&mut it, DBUS_TYPE_ARRAY, b"{sv}\0".as_ptr().cast::<c_char>(), &mut dict) != 0 {
+                append_str_opt(&mut dict, b"handle_token\0", b"rs_sc_create\0");
+                append_str_opt(&mut dict, b"session_handle_token\0", b"rs_sc_session\0");
+                let _ = iter_close_container(&mut it, &mut dict);
+            }
+            err_init(&mut derr);
+            let crep = conn_send_block(conn, cmsg, 5000, &mut derr);
+            msg_unref(cmsg);
+            if crep.is_null() || err_is_set(&derr) != 0 {
+                err_free(&mut derr);
+                if !crep.is_null() { msg_unref(crep); }
+                bus_remove_match(conn, match_rule.as_ptr().cast::<c_char>(), ptr::null_mut());
+                conn_unref(conn);
+                return Err(err::ERR_UNSUPPORTED);
+            }
+            let mut req_path = Vec::new();
+            let mut rit = DBusIterBuf([0; 16]);
+            if iter_init(crep, &mut rit) != 0 && iter_get_type(&mut rit) == DBUS_TYPE_OBJECT_PATH {
+                let mut p: *const c_char = ptr::null();
+                iter_get_basic(&mut rit, (&mut p as *mut *const c_char).cast::<c_void>());
+                req_path.extend_from_slice(cstr_bytes(p));
+            }
+            msg_unref(crep);
+
+            let mut session_path = Vec::new();
+            if let Some(resp) = wait_response(&req_path, 20) {
+                let mut sit = DBusIterBuf([0; 16]);
+                if iter_init(resp, &mut sit) != 0 && iter_get_type(&mut sit) == DBUS_TYPE_UINT32 {
+                    let mut code: u32 = 1;
+                    iter_get_basic(&mut sit, (&mut code as *mut u32).cast::<c_void>());
+                    if code == 0
+                        && iter_next(&mut sit) != 0
+                        && iter_get_type(&mut sit) == DBUS_TYPE_ARRAY
+                    {
+                        let mut ait = DBusIterBuf([0; 16]);
+                        iter_recurse(&mut sit, &mut ait);
+                        while iter_get_type(&mut ait) == DBUS_TYPE_DICT_ENTRY {
+                            let mut eit = DBusIterBuf([0; 16]);
+                            iter_recurse(&mut ait, &mut eit);
+                            if iter_get_type(&mut eit) == DBUS_TYPE_STRING {
+                                let mut kp: *const c_char = ptr::null();
+                                iter_get_basic(&mut eit, (&mut kp as *mut *const c_char).cast::<c_void>());
+                                if cstr_bytes(kp) == b"session_handle"
+                                    && iter_next(&mut eit) != 0
+                                    && iter_get_type(&mut eit) == DBUS_TYPE_VARIANT
+                                {
+                                    let mut vit = DBusIterBuf([0; 16]);
+                                    iter_recurse(&mut eit, &mut vit);
+                                    if matches!(
+                                        iter_get_type(&mut vit),
+                                        DBUS_TYPE_STRING | DBUS_TYPE_OBJECT_PATH
+                                    ) {
+                                        let mut sp: *const c_char = ptr::null();
+                                        iter_get_basic(&mut vit, (&mut sp as *mut *const c_char).cast::<c_void>());
+                                        session_path.extend_from_slice(cstr_bytes(sp));
+                                        session_path.push(0);
+                                    }
+                                }
+                            }
+                            if iter_next(&mut ait) == 0 { break; }
+                        }
+                    }
+                }
+                msg_unref(resp);
+            }
+            if session_path.len() <= 1 {
+                bus_remove_match(conn, match_rule.as_ptr().cast::<c_char>(), ptr::null_mut());
+                conn_unref(conn);
+                return Err(err::ERR_UNSUPPORTED);
+            }
+
+            // 2. SelectSources(session_handle, {"types": 1 (MONITOR), "cursor_mode": 2 (EMBEDDED)})
+            let selmsg = msg_new_call(
+                dest.as_ptr().cast::<c_char>(),
+                obj.as_ptr().cast::<c_char>(),
+                iface.as_ptr().cast::<c_char>(),
+                b"SelectSources\0".as_ptr().cast::<c_char>(),
+            );
+            if !selmsg.is_null() {
+                let mut sit = DBusIterBuf([0; 16]);
+                iter_init_append(selmsg, &mut sit);
+                let sp_ptr: *const c_char = session_path.as_ptr().cast::<c_char>();
+                let _ = iter_append_basic(
+                    &mut sit,
+                    DBUS_TYPE_OBJECT_PATH,
+                    (&sp_ptr as *const *const c_char).cast::<c_void>(),
+                );
+                let mut sdict = DBusIterBuf([0; 16]);
+                if iter_open_container(&mut sit, DBUS_TYPE_ARRAY, b"{sv}\0".as_ptr().cast::<c_char>(), &mut sdict) != 0 {
+                    append_str_opt(&mut sdict, b"handle_token\0", b"rs_sc_select\0");
+                    append_u32_opt(&mut sdict, b"types\0", 1); // MONITOR
+                    append_u32_opt(&mut sdict, b"cursor_mode\0", 2); // EMBEDDED
+                    let _ = iter_close_container(&mut sit, &mut sdict);
+                }
+                err_init(&mut derr);
+                let srep = conn_send_block(conn, selmsg, 5000, &mut derr);
+                msg_unref(selmsg);
+                let mut sel_req = Vec::new();
+                if !srep.is_null() && err_is_set(&derr) == 0 {
+                    let mut r2 = DBusIterBuf([0; 16]);
+                    if iter_init(srep, &mut r2) != 0 && iter_get_type(&mut r2) == DBUS_TYPE_OBJECT_PATH {
+                        let mut p: *const c_char = ptr::null();
+                        iter_get_basic(&mut r2, (&mut p as *mut *const c_char).cast::<c_void>());
+                        sel_req.extend_from_slice(cstr_bytes(p));
+                    }
+                }
+                err_free(&mut derr);
+                if !srep.is_null() { msg_unref(srep); }
+                if let Some(resp) = wait_response(&sel_req, 20) {
+                    msg_unref(resp);
+                }
+            }
+
+            // 3. Start(session_handle, "", {"handle_token": "rs_sc_start"})
+            let stmsg = msg_new_call(
+                dest.as_ptr().cast::<c_char>(),
+                obj.as_ptr().cast::<c_char>(),
+                iface.as_ptr().cast::<c_char>(),
+                b"Start\0".as_ptr().cast::<c_char>(),
+            );
+            let mut node_id: u32 = 0;
+            if !stmsg.is_null() {
+                let mut sit = DBusIterBuf([0; 16]);
+                iter_init_append(stmsg, &mut sit);
+                let sp_ptr: *const c_char = session_path.as_ptr().cast::<c_char>();
+                let empty_ptr: *const c_char = b"\0".as_ptr().cast::<c_char>();
+                let _ = iter_append_basic(
+                    &mut sit,
+                    DBUS_TYPE_OBJECT_PATH,
+                    (&sp_ptr as *const *const c_char).cast::<c_void>(),
+                );
+                let _ = iter_append_basic(
+                    &mut sit,
+                    DBUS_TYPE_STRING,
+                    (&empty_ptr as *const *const c_char).cast::<c_void>(),
+                );
+                let mut sdict = DBusIterBuf([0; 16]);
+                if iter_open_container(&mut sit, DBUS_TYPE_ARRAY, b"{sv}\0".as_ptr().cast::<c_char>(), &mut sdict) != 0 {
+                    append_str_opt(&mut sdict, b"handle_token\0", b"rs_sc_start\0");
+                    let _ = iter_close_container(&mut sit, &mut sdict);
+                }
+                err_init(&mut derr);
+                let strep = conn_send_block(conn, stmsg, 5000, &mut derr);
+                msg_unref(stmsg);
+                let mut st_req = Vec::new();
+                if !strep.is_null() && err_is_set(&derr) == 0 {
+                    let mut r3 = DBusIterBuf([0; 16]);
+                    if iter_init(strep, &mut r3) != 0 && iter_get_type(&mut r3) == DBUS_TYPE_OBJECT_PATH {
+                        let mut p: *const c_char = ptr::null();
+                        iter_get_basic(&mut r3, (&mut p as *mut *const c_char).cast::<c_void>());
+                        st_req.extend_from_slice(cstr_bytes(p));
+                    }
+                }
+                err_free(&mut derr);
+                if !strep.is_null() { msg_unref(strep); }
+
+                if let Some(resp) = wait_response(&st_req, 120) {
+                    let mut rit = DBusIterBuf([0; 16]);
+                    if iter_init(resp, &mut rit) != 0 && iter_get_type(&mut rit) == DBUS_TYPE_UINT32 {
+                        let mut code: u32 = 1;
+                        iter_get_basic(&mut rit, (&mut code as *mut u32).cast::<c_void>());
+                        if code == 0
+                            && iter_next(&mut rit) != 0
+                            && iter_get_type(&mut rit) == DBUS_TYPE_ARRAY
+                        {
+                            let mut ait = DBusIterBuf([0; 16]);
+                            iter_recurse(&mut rit, &mut ait);
+                            while iter_get_type(&mut ait) == DBUS_TYPE_DICT_ENTRY {
+                                let mut eit = DBusIterBuf([0; 16]);
+                                iter_recurse(&mut ait, &mut eit);
+                                if iter_get_type(&mut eit) == DBUS_TYPE_STRING {
+                                    let mut kp: *const c_char = ptr::null();
+                                    iter_get_basic(&mut eit, (&mut kp as *mut *const c_char).cast::<c_void>());
+                                    if cstr_bytes(kp) == b"streams"
+                                        && iter_next(&mut eit) != 0
+                                        && iter_get_type(&mut eit) == DBUS_TYPE_VARIANT
+                                    {
+                                        let mut vit = DBusIterBuf([0; 16]);
+                                        iter_recurse(&mut eit, &mut vit);
+                                        if iter_get_type(&mut vit) == DBUS_TYPE_ARRAY {
+                                            let mut arr = DBusIterBuf([0; 16]);
+                                            iter_recurse(&mut vit, &mut arr);
+                                            if iter_get_type(&mut arr) == DBUS_TYPE_STRUCT {
+                                                let mut st = DBusIterBuf([0; 16]);
+                                                iter_recurse(&mut arr, &mut st);
+                                                if iter_get_type(&mut st) == DBUS_TYPE_UINT32 {
+                                                    iter_get_basic(
+                                                        &mut st,
+                                                        (&mut node_id as *mut u32).cast::<c_void>(),
+                                                    );
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                if iter_next(&mut ait) == 0 { break; }
+                            }
+                        }
+                    }
+                    msg_unref(resp);
+                }
+            }
+
+            bus_remove_match(conn, match_rule.as_ptr().cast::<c_char>(), ptr::null_mut());
+
+            if node_id == 0 {
+                conn_unref(conn);
+                return Err(err::ERR_UNSUPPORTED);
+            }
+
+            // 4. OpenPipeWireRemote(session_handle, {}) -> Unix FD
+            let mut pw_fd: c_int = -1;
+            let opmsg = msg_new_call(
+                dest.as_ptr().cast::<c_char>(),
+                obj.as_ptr().cast::<c_char>(),
+                iface.as_ptr().cast::<c_char>(),
+                b"OpenPipeWireRemote\0".as_ptr().cast::<c_char>(),
+            );
+            if !opmsg.is_null() {
+                let mut oit = DBusIterBuf([0; 16]);
+                iter_init_append(opmsg, &mut oit);
+                let sp_ptr: *const c_char = session_path.as_ptr().cast::<c_char>();
+                let _ = iter_append_basic(
+                    &mut oit,
+                    DBUS_TYPE_OBJECT_PATH,
+                    (&sp_ptr as *const *const c_char).cast::<c_void>(),
+                );
+                let mut odict = DBusIterBuf([0; 16]);
+                if iter_open_container(&mut oit, DBUS_TYPE_ARRAY, b"{sv}\0".as_ptr().cast::<c_char>(), &mut odict) != 0 {
+                    let _ = iter_close_container(&mut oit, &mut odict);
+                }
+                err_init(&mut derr);
+                let oprep = conn_send_block(conn, opmsg, 3000, &mut derr);
+                msg_unref(opmsg);
+                if !oprep.is_null() && err_is_set(&derr) == 0 {
+                    let mut frit = DBusIterBuf([0; 16]);
+                    if iter_init(oprep, &mut frit) != 0 && iter_get_type(&mut frit) == DBUS_TYPE_UNIX_FD {
+                        let mut fd_val: c_int = -1;
+                        iter_get_basic(&mut frit, (&mut fd_val as *mut c_int).cast::<c_void>());
+                        pw_fd = fd_val;
+                    }
+                }
+                err_free(&mut derr);
+                if !oprep.is_null() { msg_unref(oprep); }
+            }
+
+            Ok(Self {
+                dbus,
+                conn,
+                dest,
+                session_iface: b"org.freedesktop.portal.Session\0",
+                stop_method: b"Close\0",
+                session_path,
+                node_id,
+                pw_fd,
+                area_cropped: false,
+            })
         }
     }
 }
 
 impl Drop for ScreenCastSession {
     fn drop(&mut self) {
+        if self.pw_fd >= 0 {
+            // SAFETY: Closes owned PipeWire remote FD from `OpenPipeWireRemote`.
+            unsafe {
+                let _ = close(self.pw_fd);
+            }
+            self.pw_fd = -1;
+        }
         if self.conn.is_null() {
             return;
         }
-        // SAFETY: Calls `Session.Stop()` and unrefs D-Bus connection cleanly.
+        // SAFETY: Calls `Session.Stop()` / `Session.Close()` and unrefs D-Bus connection cleanly.
         unsafe {
             if let (Ok(msg_new), Ok(msg_unref), Ok(send_block), Ok(err_init), Ok(err_free), Ok(conn_unref)) = (
                 self.dbus.symbol::<DBusMessageNewMethodCallFn>(b"dbus_message_new_method_call\0"),
@@ -1040,7 +1477,7 @@ impl Drop for ScreenCastSession {
                     self.dest.as_ptr().cast::<c_char>(),
                     self.session_path.as_ptr().cast::<c_char>(),
                     self.session_iface.as_ptr().cast::<c_char>(),
-                    b"Stop\0".as_ptr().cast::<c_char>(),
+                    self.stop_method.as_ptr().cast::<c_char>(),
                 );
                 if !msg.is_null() {
                     let mut derr = DBusErrorBuf([0; 8]);

@@ -50,6 +50,7 @@ const SIGPIPE: c_int = 13;
 const SIGTERM: c_int = 15;
 const SIG_DFL: usize = 0;
 const SIG_IGN: usize = 1;
+const F_SETFD: c_int = 2;
 const F_GETFL: c_int = 3;
 const F_SETFL: c_int = 4;
 const O_NONBLOCK: c_int = 0x800;
@@ -258,11 +259,24 @@ impl PipeWireFrameReader {
                 if let Ok(s) = core::str::from_utf8(format_u64(bottom, &mut nb)) { b_arg.push_str(s); }
                 b_arg.push('\0');
 
-                let mut argv: alloc::vec::Vec<*const c_char> = alloc::vec::Vec::with_capacity(30);
+                let mut fd_arg = String::from("fd=");
+                if session.pw_fd >= 0 {
+                    // Clear FD_CLOEXEC so `gst-launch-1.0` inherits the authorized PipeWire FD.
+                    let _ = fcntl(session.pw_fd, F_SETFD, 0);
+                    if let Ok(s) = core::str::from_utf8(format_u64(session.pw_fd as u64, &mut nb)) {
+                        fd_arg.push_str(s);
+                    }
+                    fd_arg.push('\0');
+                }
+
+                let mut argv: alloc::vec::Vec<*const c_char> = alloc::vec::Vec::with_capacity(32);
                 let mut push = |s: &[u8]| argv.push(s.as_ptr().cast::<c_char>());
                 push(b"gst-launch-1.0\0");
                 push(b"-q\0");
                 push(b"pipewiresrc\0");
+                if session.pw_fd >= 0 {
+                    push(fd_arg.as_bytes());
+                }
                 push(path_arg.as_bytes());
                 push(b"do-timestamp=true\0");
                 push(b"always-copy=true\0");
