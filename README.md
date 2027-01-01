@@ -210,11 +210,11 @@ client_id=
    - Tùy chọn: `libcurl4` (tải lên Imgur).
 
 ```bash
-# Ví dụ cài nhanh phụ thuộc runtime trên Ubuntu / Debian
-sudo apt update && sudo apt install -y build-essential libpng16-16 libfreetype6 libx11-6 libxext6 libwayland-client0 libdbus-1-3 libcurl4 ffmpeg gstreamer1.0-tools gstreamer1.0-plugins-base gstreamer1.0-plugins-good gstreamer1.0-pipewire
-
-# Ví dụ trên Arch / Manjaro
-sudo pacman -S --needed base-devel libpng freetype2 libx11 libxext wayland dbus curl ffmpeg gstreamer gst-plugins-base gst-plugins-good gst-plugin-pipewire
+# Cách nhanh nhất: tự động phát hiện distro (Debian/Ubuntu/Arch/Manjaro/Fedora/openSUSE/Alpine/Void/Solus)
+# và cài chỉ các phụ thuộc còn thiếu:
+./scripts/install-deps-linux.sh          # Kiểm tra & hỏi xác nhận trước khi cài
+./scripts/install-deps-linux.sh -y       # Tự động cài không cần hỏi
+./scripts/install-deps-linux.sh --check-only  # Chỉ kiểm tra, không cài
 ```
 
 ---
