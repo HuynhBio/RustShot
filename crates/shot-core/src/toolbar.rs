@@ -206,9 +206,12 @@ const SV_W: i32 = 166;
 const SV_H: i32 = 114;
 const HUE_OFF_X: i32 = 186;
 const HUE_W: i32 = 16;
-const EYE_OFF_X: i32 = 178;
+const EYE_OFF_X: i32 = 148;
 const EYE_OFF_Y: i32 = 130;
 const EYE_SIZE: i32 = 24;
+const CLOSE_OFF_X: i32 = 178;
+const CLOSE_OFF_Y: i32 = 130;
+const CLOSE_SIZE: i32 = 24;
 const PRESET_Y: i32 = 168;
 const PRESET_START_X: i32 = 22;
 const PRESET_STEP_X: i32 = 24;
@@ -221,6 +224,7 @@ pub enum ColorPickerHit {
     HueSlider { h: u16 },
     Preset(u32),
     Eyedropper,
+    Close,
     Inside,
 }
 
@@ -486,6 +490,13 @@ pub fn color_picker_hit_test(cx: i32, cy: i32, x: i32, y: i32) -> Option<ColorPi
         return Some(ColorPickerHit::Eyedropper);
     }
 
+    // 3b. Done / Close button
+    let dx_btn = bx + CLOSE_OFF_X;
+    let dy_btn = by + CLOSE_OFF_Y;
+    if x >= dx_btn && y >= dy_btn && x < dx_btn + CLOSE_SIZE && y < dy_btn + CLOSE_SIZE {
+        return Some(ColorPickerHit::Close);
+    }
+
     // 4. Quick preset circles
     let r2 = (PRESET_RADIUS + 2) * (PRESET_RADIUS + 2);
     for (i, &col) in QUICK_COLORS.iter().enumerate() {
@@ -603,6 +614,23 @@ pub fn render_color_wheel_band(
         ];
         let mut c = IconCanvas::centered(scratch, band, eye, 14.0, 0.72);
         c.segs(&EYE_SEGS, theme::ICON_DEFAULT);
+    }
+
+    // Done / Close button (24×24, Rust Orange accent with white checkmark)
+    let done = Rect::new(
+        bx + CLOSE_OFF_X,
+        by + CLOSE_OFF_Y,
+        CLOSE_SIZE as u32,
+        CLOSE_SIZE as u32,
+    );
+    fill_rounded_rect_clipped(scratch, band, done, 5, theme::ACCENT_ORANGE);
+    {
+        const CHECK_SEGS: [[u8; 4]; 2] = [
+            [35, 84, 68, 117],
+            [68, 117, 126, 46],
+        ];
+        let mut c = IconCanvas::centered(scratch, band, done, 14.0, 0.85);
+        c.segs(&CHECK_SEGS, theme::WHITE);
     }
 
     // 4. 8 Quick-access preset swatches
@@ -1430,6 +1458,11 @@ mod tests {
         assert_eq!(
             color_picker_hit_test(cx, cy, bx + EYE_OFF_X + 8, by + EYE_OFF_Y + 8),
             Some(ColorPickerHit::Eyedropper)
+        );
+        // Done / Close button
+        assert_eq!(
+            color_picker_hit_test(cx, cy, bx + CLOSE_OFF_X + 8, by + CLOSE_OFF_Y + 8),
+            Some(ColorPickerHit::Close)
         );
         // First quick preset
         assert_eq!(

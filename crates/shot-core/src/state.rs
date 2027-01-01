@@ -452,11 +452,11 @@ impl AppState {
                     self.color_picker_active = true;
                     self.dirty.mark(toolbar::color_wheel_rect(cx, cy));
                 }
-                Some(ColorPickerHit::Inside) => {}
-                None => {
+                Some(ColorPickerHit::Close) | None => {
                     self.color_wheel_pos = None;
                     self.dirty.mark(toolbar::color_wheel_rect(cx, cy));
                 }
+                Some(ColorPickerHit::Inside) => {}
             }
             return None;
         }
