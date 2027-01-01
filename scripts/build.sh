@@ -75,10 +75,14 @@ if [[ "$PROFILE" == "release-min" ]]; then
 fi
 
 step "2. Checking Linux runtime shared libraries (dlopen)"
+LDCONFIG_CACHE=""
+if command -v ldconfig >/dev/null 2>&1; then
+    LDCONFIG_CACHE="$(ldconfig -p 2>/dev/null || true)"
+fi
 check_lib() {
     local lib="$1"
     local role="$2"
-    if command -v ldconfig >/dev/null 2>&1 && ldconfig -p | grep -q "$lib"; then
+    if [[ -n "$LDCONFIG_CACHE" ]] && grep -Fq "$lib" <<< "$LDCONFIG_CACHE"; then
         ok "$lib ($role)"
     else
         warn "$lib not detected via ldconfig ($role — optional depending on desktop session)"
