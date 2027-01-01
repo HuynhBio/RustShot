@@ -303,11 +303,18 @@ impl PlatformBackend for LinuxBackend {
     fn run_recording_session(
         &mut self,
         region_virtual: Rect,
+        canvas_size: (u32, u32),
         output_base_no_ext: &str,
         initial_format: RecordFormat,
         fps: u32,
     ) -> Result<Option<String>, i32> {
-        record::run_recording_session(region_virtual, output_base_no_ext, initial_format, fps)
+        record::run_recording_session(
+            region_virtual,
+            canvas_size,
+            output_base_no_ext,
+            initial_format,
+            fps,
+        )
     }
 }
 

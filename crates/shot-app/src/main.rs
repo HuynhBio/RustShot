@@ -424,6 +424,7 @@ fn run() -> i32 {
                         rect.w,
                         rect.h,
                     );
+                    let canvas_size = (bg.width, bg.height);
                     // Free frozen full-screen screenshot BEFORE recording starts.
                     drop(bg);
                     let (base_no_ext, init_fmt) = if let Some(ref p) = opts.path {
@@ -442,6 +443,7 @@ fn run() -> i32 {
                     };
                     match backend.run_recording_session(
                         virt,
+                        canvas_size,
                         &base_no_ext,
                         init_fmt,
                         init_fmt.default_fps(),

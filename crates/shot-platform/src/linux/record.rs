@@ -203,11 +203,11 @@ struct PipeWireFrameReader {
 }
 
 impl PipeWireFrameReader {
-    fn try_open(region: Rect, desktop: Rect) -> Option<Self> {
+    fn try_open(region: Rect, canvas: Rect) -> Option<Self> {
         let session = ScreenCastSession::open_area(region).ok()?;
         let area_cropped = session.area_cropped;
         let mut fds = [0 as c_int; 2];
-        // SAFETY: Spawns `gst-launch-1.0 -q pipewiresrc path=<node_id> ... ! fdsink fd=1`
+        // SAFETY: Spawns `gst-launch-1.0 -q pipewiresrc ... ! fdsink fd=1`
         // reading raw BGRA frames non-blockingly over stdout pipe.
         unsafe {
             if pipe(fds.as_mut_ptr()) != 0 {
@@ -232,20 +232,36 @@ impl PipeWireFrameReader {
                 }
                 path_arg.push('\0');
 
-                let mut caps_arg = String::from("video/x-raw,format=BGRA,width=");
+                // Normalize the full monitor stream to exact `canvas` dimensions BEFORE `videocrop`
+                // so HiDPI logical/physical scaling mismatches (e.g. KDE Plasma 6 Wayland) never
+                // shift or stretch the cropped region!
+                let canvas_w = canvas.w.max((region.x.max(0) as u32) + region.w);
+                let canvas_h = canvas.h.max((region.y.max(0) as u32) + region.h);
+
+                let mut full_caps = String::from("video/x-raw,format=BGRA,width=");
+                if let Ok(s) = core::str::from_utf8(format_u64(canvas_w as u64, &mut nb)) {
+                    full_caps.push_str(s);
+                }
+                full_caps.push_str(",height=");
+                if let Ok(s) = core::str::from_utf8(format_u64(canvas_h as u64, &mut nb)) {
+                    full_caps.push_str(s);
+                }
+                full_caps.push('\0');
+
+                let mut out_caps = String::from("video/x-raw,format=BGRA,width=");
                 if let Ok(s) = core::str::from_utf8(format_u64(region.w as u64, &mut nb)) {
-                    caps_arg.push_str(s);
+                    out_caps.push_str(s);
                 }
-                caps_arg.push_str(",height=");
+                out_caps.push_str(",height=");
                 if let Ok(s) = core::str::from_utf8(format_u64(region.h as u64, &mut nb)) {
-                    caps_arg.push_str(s);
+                    out_caps.push_str(s);
                 }
-                caps_arg.push('\0');
+                out_caps.push('\0');
 
                 let left = region.x.max(0) as u64;
                 let top = region.y.max(0) as u64;
-                let right = (desktop.w as i32 - region.x - region.w as i32).max(0) as u64;
-                let bottom = (desktop.h as i32 - region.y - region.h as i32).max(0) as u64;
+                let right = (canvas_w as i32 - region.x - region.w as i32).max(0) as u64;
+                let bottom = (canvas_h as i32 - region.y - region.h as i32).max(0) as u64;
 
                 let mut l_arg = String::from("left=");
                 if let Ok(s) = core::str::from_utf8(format_u64(left, &mut nb)) { l_arg.push_str(s); }
@@ -270,7 +286,7 @@ impl PipeWireFrameReader {
                     fd_arg.push('\0');
                 }
 
-                let mut argv: alloc::vec::Vec<*const c_char> = alloc::vec::Vec::with_capacity(32);
+                let mut argv: alloc::vec::Vec<*const c_char> = alloc::vec::Vec::with_capacity(36);
                 let mut push = |s: &[u8]| argv.push(s.as_ptr().cast::<c_char>());
                 push(b"gst-launch-1.0\0");
                 push(b"-q\0");
@@ -287,18 +303,25 @@ impl PipeWireFrameReader {
                 push(b"video/x-raw\0");
                 push(b"!\0");
                 push(b"videoconvert\0");
-                if !area_cropped && (left > 0 || top > 0 || right > 0 || bottom > 0) {
+                if area_cropped {
                     push(b"!\0");
-                    push(b"videocrop\0");
-                    push(l_arg.as_bytes());
-                    push(t_arg.as_bytes());
-                    push(r_arg.as_bytes());
-                    push(b_arg.as_bytes());
+                    push(b"videoscale\0");
+                    push(b"!\0");
+                    push(out_caps.as_bytes());
+                } else {
+                    push(b"!\0");
+                    push(b"videoscale\0");
+                    push(b"!\0");
+                    push(full_caps.as_bytes());
+                    if left > 0 || top > 0 || right > 0 || bottom > 0 {
+                        push(b"!\0");
+                        push(b"videocrop\0");
+                        push(l_arg.as_bytes());
+                        push(t_arg.as_bytes());
+                        push(r_arg.as_bytes());
+                        push(b_arg.as_bytes());
+                    }
                 }
-                push(b"!\0");
-                push(b"videoscale\0");
-                push(b"!\0");
-                push(caps_arg.as_bytes());
                 push(b"!\0");
                 push(b"fdsink\0");
                 push(b"fd=1\0");
@@ -770,6 +793,7 @@ fn capture_record_frame(region: Rect, on_wayland: bool) -> Result<RawImage, i32>
 /// Runs the click-through 4-strip recording border + Mini Control Bar and writes `.mp4` or `.gif`.
 pub fn run_recording_session(
     region: Rect,
+    canvas_size: (u32, u32),
     output_base_no_ext: &str,
     initial_format: RecordFormat,
     fps: u32,
@@ -860,13 +884,31 @@ pub fn run_recording_session(
         let visual = x_visual(dpy, scr);
         let depth = x_depth(dpy, scr);
         let desktop = Rect::new(0, 0, x_dw(dpy, scr).max(1) as u32, x_dh(dpy, scr).max(1) as u32);
+        let canvas = Rect::new(
+            0,
+            0,
+            if canvas_size.0 > 0 { canvas_size.0 } else { desktop.w },
+            if canvas_size.1 > 0 { canvas_size.1 } else { desktop.h },
+        );
 
-        // 4 thin 2px border strips strictly OUTSIDE `region` (100% click-through interior).
+        // Map visual X11 border/bar coordinates if XWayland logical desktop differs from capture canvas.
+        let ui_region = if canvas.w > 0 && canvas.h > 0 && (canvas.w != desktop.w || canvas.h != desktop.h) {
+            Rect::new(
+                ((region.x as i64) * (desktop.w as i64) / (canvas.w as i64)) as i32,
+                ((region.y as i64) * (desktop.h as i64) / (canvas.h as i64)) as i32,
+                (((region.w as u64) * (desktop.w as u64) / (canvas.w as u64)).max(2)) as u32,
+                (((region.h as u64) * (desktop.h as u64) / (canvas.h as u64)).max(2)) as u32,
+            )
+        } else {
+            region
+        };
+
+        // 4 thin 2px border strips strictly OUTSIDE `ui_region` (100% click-through interior).
         let strips = [
-            (region.x - BORDER_PX, region.y - BORDER_PX, region.w + (BORDER_PX * 2) as u32, BORDER_PX as u32),
-            (region.x - BORDER_PX, region.y + region.h as i32, region.w + (BORDER_PX * 2) as u32, BORDER_PX as u32),
-            (region.x - BORDER_PX, region.y, BORDER_PX as u32, region.h),
-            (region.x + region.w as i32, region.y, BORDER_PX as u32, region.h),
+            (ui_region.x - BORDER_PX, ui_region.y - BORDER_PX, ui_region.w + (BORDER_PX * 2) as u32, BORDER_PX as u32),
+            (ui_region.x - BORDER_PX, ui_region.y + ui_region.h as i32, ui_region.w + (BORDER_PX * 2) as u32, BORDER_PX as u32),
+            (ui_region.x - BORDER_PX, ui_region.y, BORDER_PX as u32, ui_region.h),
+            (ui_region.x + ui_region.w as i32, ui_region.y, BORDER_PX as u32, ui_region.h),
         ];
         let mut strip_wins = [0 as c_ulong; 4];
         let mut border_attrs: XSetWindowAttributes = core::mem::zeroed();
@@ -891,7 +933,7 @@ pub fn run_recording_session(
             strip_wins[i] = swin;
         }
 
-        let (bx, by) = rec_bar_position(region, desktop);
+        let (bx, by) = rec_bar_position(ui_region, desktop);
         let mut bar_attrs: XSetWindowAttributes = core::mem::zeroed();
         bar_attrs.override_redirect = 1;
         bar_attrs.event_mask =
@@ -1046,7 +1088,7 @@ pub fn run_recording_session(
                                             &mut enc,
                                             &mut pw_reader,
                                             &mut last_frame_elapsed_us,
-                                            desktop,
+                                            canvas,
                                         );
                                     }
                                     needs_redraw = true;
@@ -1070,7 +1112,7 @@ pub fn run_recording_session(
                                             &mut enc,
                                             &mut pw_reader,
                                             &mut last_frame_elapsed_us,
-                                            desktop,
+                                            canvas,
                                         );
                                     } else {
                                         session.toggle_pause(monotonic_micros());
@@ -1099,7 +1141,7 @@ pub fn run_recording_session(
                                 &mut enc,
                                 &mut pw_reader,
                                 &mut last_frame_elapsed_us,
-                                desktop,
+                                canvas,
                             );
                             needs_redraw = true;
                         }

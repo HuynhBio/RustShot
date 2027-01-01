@@ -78,10 +78,12 @@ pub trait PlatformBackend {
     }
 
     /// Runs click-through border + Mini Control Bar recording session (MP4 or GIF).
+    /// `canvas_size` is the full desktop capture dimensions in which `region_virtual` was selected.
     /// Returns `Ok(Some(saved_path))` on save, or `Ok(None)` if no frames were recorded.
     fn run_recording_session(
         &mut self,
         _region_virtual: Rect,
+        _canvas_size: (u32, u32),
         _output_base_no_ext: &str,
         _initial_format: RecordFormat,
         _fps: u32,

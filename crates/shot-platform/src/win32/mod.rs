@@ -179,6 +179,7 @@ impl PlatformBackend for Win32Backend {
     fn run_recording_session(
         &mut self,
         region_virtual: Rect,
+        _canvas_size: (u32, u32),
         output_base_no_ext: &str,
         initial_format: RecordFormat,
         fps: u32,
