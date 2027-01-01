@@ -20,7 +20,6 @@ use shot_core::{err, RawImage, Rect};
 
 use super::dl::DynLib;
 use super::io::{monotonic_micros, write_file_bytes};
-use super::portal::capture_area_silent;
 use super::wayland;
 use super::x11::capture_region;
 
@@ -553,13 +552,11 @@ fn crop_from_full(full: &RawImage, region: Rect) -> RawImage {
     RawImage::new(region.w, region.h, out)
 }
 
-/// Captures one recording frame on both Wayland (Cinnamon/GNOME `ScreenshotArea`, wlroots
-/// `zwlr_screencopy`) and X11 (`XShmGetImage`).
+/// Captures one recording frame on both Wayland (`zwlr_screencopy` / silent fullscreen
+/// `Screenshot` + crop — avoids Cinnamon `ScreenshotArea`'s hardcoded white flashspot)
+/// and X11 (`XShmGetImage`).
 fn capture_record_frame(region: Rect, on_wayland: bool) -> Result<RawImage, i32> {
     if on_wayland {
-        if let Ok(img) = capture_area_silent(region) {
-            return Ok(fit_exact_size(img, region.w, region.h));
-        }
         if let Ok(full) = wayland::capture_screen(None) {
             return Ok(crop_from_full(&full, region));
         }
