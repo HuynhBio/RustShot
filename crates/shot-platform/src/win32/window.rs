@@ -256,6 +256,20 @@ unsafe fn apply_cursor(kind: CursorKind) {
 }
 
 unsafe fn sync_text_and_invalidate(hwnd: HWND, ctx: &mut OverlayCtx<'_>) {
+    if ctx.state.bg_remove_needs_ai {
+        if let Some(sel) = ctx.state.selection {
+            let wait = LoadCursorW(ptr::null_mut(), windows_sys::Win32::UI::WindowsAndMessaging::IDC_WAIT);
+            if !wait.is_null() {
+                SetCursor(wait);
+            }
+            let mask = crate::ai_exec::run_ai_remove_bg(ctx.bg, sel, &ctx.state.ai_config)
+                .ok()
+                .flatten();
+            ctx.state.apply_ai_bg_remove_mask(sel, mask, ctx.bg);
+        } else {
+            ctx.state.bg_remove_needs_ai = false;
+        }
+    }
     if let Some(tid) = ctx.state.text_needs_raster.take() {
         ctx.state.mark_text_dirty(tid);
         if let Some(entry) = ctx.state.store.text_entry_mut(tid) {
@@ -286,17 +300,7 @@ fn map_vk(vk: u16) -> Option<KeyCode> {
         x if x == VK_RIGHT => Some(KeyCode::Right),
         x if x == VK_UP => Some(KeyCode::Up),
         x if x == VK_DOWN => Some(KeyCode::Down),
-        0x41 => Some(KeyCode::KeyA), // 'A'
-        0x42 => Some(KeyCode::KeyB), // 'B'
-        0x43 => Some(KeyCode::KeyC), // 'C'
-        0x47 => Some(KeyCode::KeyG), // 'G'
-        0x49 => Some(KeyCode::KeyI), // 'I'
-        0x4F => Some(KeyCode::KeyO), // 'O'
-        0x50 => Some(KeyCode::KeyP), // 'P'
-        0x52 => Some(KeyCode::KeyR), // 'R'
-        0x53 => Some(KeyCode::KeyS), // 'S'
-        0x55 => Some(KeyCode::KeyU), // 'U'
-        0x5A => Some(KeyCode::KeyZ), // 'Z'
+        0x30..=0x39 | 0x41..=0x5A => KeyCode::from_ascii(vk as u8),
         _ => None,
     }
 }
@@ -347,6 +351,7 @@ unsafe extern "system" fn overlay_wnd_proc(
                     ));
                 }
                 if let Some(dirty) = ctx.state.dirty.take_clamped(ctx.bg.width, ctx.bg.height) {
+                    ctx.state.sync_bg_remove_cache(ctx.bg);
                     let bg = ctx.bg;
                     let state = &*ctx.state;
                     let scratch = &mut ctx.scratch;
@@ -394,9 +399,10 @@ unsafe extern "system" fn overlay_wnd_proc(
                 return 0;
             }
             SetCapture(hwnd);
+            let mods = current_modifiers();
             if let Some(action) = ctx
                 .state
-                .handle_mouse_down(x, y, ctx.bg.width, ctx.bg.height)
+                .handle_mouse_down_with_mods(x, y, mods, ctx.bg.width, ctx.bg.height)
             {
                 ReleaseCapture();
                 ctx.result = Some(action);

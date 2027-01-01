@@ -1133,6 +1133,8 @@ struct WlRecCtx {
     seat_caps: u32,
     ptr_x: i32,
     ptr_y: i32,
+    region_w: u32,
+    region_h: u32,
     needs_redraw: bool,
     border_needs_redraw: bool,
     start_requested: bool,
@@ -1178,20 +1180,54 @@ unsafe extern "C" fn rec_ptr_motion(d: *mut c_void, _p: *mut c_void, _t: u32, sx
     ctx.ptr_x = sx >> 8;
     ctx.ptr_y = sy >> 8;
     if ctx.pointer_on_border {
-        if ctx.session.live_draw.drawing {
+        if ctx
+            .session
+            .live_draw
+            .handle_popup_color_drag(ctx.ptr_x - BORDER_PX, ctx.ptr_y - BORDER_PX)
+        {
+            ctx.border_needs_redraw = true;
+            ctx.needs_redraw = true;
+        } else if ctx.session.live_draw.drawing {
             ctx.session
                 .live_draw
                 .update_stroke(ctx.ptr_x - BORDER_PX, ctx.ptr_y - BORDER_PX);
             ctx.border_needs_redraw = true;
         }
+    } else if ctx.session.handle_color_picker_drag(ctx.ptr_x, ctx.ptr_y) {
+        ctx.needs_redraw = true;
+        ctx.border_needs_redraw = true;
     } else if ctx.session.handle_mouse_move(ctx.ptr_x, ctx.ptr_y) {
         ctx.needs_redraw = true;
     }
 }
 unsafe extern "C" fn rec_ptr_button(d: *mut c_void, _p: *mut c_void, serial: u32, _t: u32, btn: u32, st: u32) {
-    if btn != BTN_LEFT { return; }
     let ctx = &mut *(d.cast::<WlRecCtx>());
+    if btn == BTN_RIGHT {
+        if st == 1 && ctx.session.live_draw.enabled {
+            if ctx.pointer_on_border {
+                if ctx.session.live_draw.handle_right_click(
+                    ctx.ptr_x - BORDER_PX,
+                    ctx.ptr_y - BORDER_PX,
+                    ctx.region_w,
+                    ctx.region_h,
+                ) {
+                    ctx.border_needs_redraw = true;
+                    ctx.needs_redraw = true;
+                }
+            } else {
+                ctx.session.live_draw.color_picker_open =
+                    !ctx.session.live_draw.color_picker_open;
+                ctx.session.live_draw.popup_color_pos = None;
+                ctx.session.live_draw.color_drag = shot_core::rec_ui::LiveColorDrag::None;
+                ctx.needs_redraw = true;
+                ctx.border_needs_redraw = true;
+            }
+        }
+        return;
+    }
+    if btn != BTN_LEFT { return; }
     if st == 0 {
+        ctx.session.end_color_picker_drag();
         if ctx.session.live_draw.drawing {
             ctx.session.live_draw.end_stroke();
             ctx.border_needs_redraw = true;
@@ -1200,11 +1236,25 @@ unsafe extern "C" fn rec_ptr_button(d: *mut c_void, _p: *mut c_void, serial: u32
     }
     if ctx.pointer_on_border {
         if ctx.session.live_draw.enabled {
+            if ctx
+                .session
+                .live_draw
+                .handle_popup_color_down(ctx.ptr_x - BORDER_PX, ctx.ptr_y - BORDER_PX)
+            {
+                ctx.border_needs_redraw = true;
+                ctx.needs_redraw = true;
+                return;
+            }
             ctx.session
                 .live_draw
                 .begin_stroke(ctx.ptr_x - BORDER_PX, ctx.ptr_y - BORDER_PX);
             ctx.border_needs_redraw = true;
         }
+        return;
+    }
+    if ctx.session.handle_color_picker_down(ctx.ptr_x, ctx.ptr_y) {
+        ctx.needs_redraw = true;
+        ctx.border_needs_redraw = true;
         return;
     }
     let hit = ctx.session.hit_test_for(ctx.ptr_x, ctx.ptr_y);
@@ -1347,6 +1397,8 @@ pub fn run_recording_session_wayland(
             seat_caps: 0,
             ptr_x: 0,
             ptr_y: 0,
+            region_w: region.w,
+            region_h: region.h,
             needs_redraw: true,
             border_needs_redraw: true,
             start_requested: false,
@@ -1527,7 +1579,9 @@ pub fn run_recording_session_wayland(
                         if let Some(ref mut bbuf) = border_shm {
                             let px = bbuf.pixels_mut();
                             px.fill(0x0000_0000);
-                            if !ctx.session.live_draw.store.is_empty() {
+                            if !ctx.session.live_draw.store.is_empty()
+                                || ctx.session.live_draw.popup_color_pos.is_some()
+                            {
                                 draw_preview_buf.fill(0x0000_0000);
                                 ctx.session.live_draw.render_preview_on_overlay(
                                     &mut draw_preview_buf,

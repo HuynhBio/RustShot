@@ -97,3 +97,86 @@ pub fn upload_imgur(png_bytes: &[u8], client_id: &str) -> Result<String, i32> {
     }
 }
 
+struct FileDownloadCtx<'a> {
+    file: std::fs::File,
+    written: u64,
+    on_progress: &'a mut dyn FnMut(u64, u64),
+    failed: bool,
+}
+
+unsafe extern "C" fn curl_file_write_cb(
+    ptr: *const c_char,
+    size: usize,
+    nmemb: usize,
+    userdata: *mut c_void,
+) -> usize {
+    use std::io::Write;
+    let total = size.saturating_mul(nmemb);
+    if ptr.is_null() || userdata.is_null() || total == 0 {
+        return 0;
+    }
+    let ctx = &mut *(userdata.cast::<FileDownloadCtx<'_>>());
+    let slice = core::slice::from_raw_parts(ptr.cast::<u8>(), total);
+    if ctx.file.write_all(slice).is_err() {
+        ctx.failed = true;
+        return 0;
+    }
+    ctx.written += total as u64;
+    (ctx.on_progress)(ctx.written, 0);
+    total
+}
+
+/// Streams an HTTPS URL directly to `dest_path` using dynamically loaded `libcurl.so.4`.
+pub fn download_url_to_file(
+    url: &str,
+    dest_path: &str,
+    on_progress: &mut dyn FnMut(u64, u64),
+) -> Result<(), i32> {
+    const CURLOPT_FOLLOWLOCATION: c_int = 52;
+    const CURLOPT_FAILONERROR: c_int = 45;
+
+    let file = std::fs::File::create(dest_path).map_err(|_| err::ERR_IO_FAILED)?;
+    let curl_lib = DynLib::open_any(&[b"libcurl.so.4\0", b"libcurl.so\0"])?;
+
+    // SAFETY: Standard libcurl easy streaming download; handle cleaned up before return.
+    unsafe {
+        let init: CurlEasyInitFn = curl_lib.symbol(b"curl_easy_init\0")?;
+        let cleanup: CurlEasyCleanupFn = curl_lib.symbol(b"curl_easy_cleanup\0")?;
+        let perform: CurlEasyPerformFn = curl_lib.symbol(b"curl_easy_perform\0")?;
+        let setopt: CurlEasySetoptFn = curl_lib.symbol(b"curl_easy_setopt\0")?;
+
+        let curl = init();
+        if curl.is_null() {
+            return Err(err::ERR_IO_FAILED);
+        }
+
+        let mut url_c = Vec::with_capacity(url.len() + 1);
+        url_c.extend_from_slice(url.as_bytes());
+        url_c.push(0);
+
+        let mut ctx = FileDownloadCtx {
+            file,
+            written: 0,
+            on_progress,
+            failed: false,
+        };
+        let _ = setopt(curl, CURLOPT_URL, url_c.as_ptr().cast::<c_void>());
+        let _ = setopt(curl, CURLOPT_FOLLOWLOCATION, 1 as c_long);
+        let _ = setopt(curl, CURLOPT_FAILONERROR, 1 as c_long);
+        let _ = setopt(curl, CURLOPT_WRITEFUNCTION, curl_file_write_cb as *const c_void);
+        let _ = setopt(
+            curl,
+            CURLOPT_WRITEDATA,
+            (&mut ctx as *mut FileDownloadCtx<'_>).cast::<c_void>(),
+        );
+
+        let rc = perform(curl);
+        cleanup(curl);
+        if rc != 0 || ctx.failed {
+            Err(err::ERR_IO_FAILED)
+        } else {
+            Ok(())
+        }
+    }
+}
+

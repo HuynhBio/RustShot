@@ -1,7 +1,14 @@
 //! Zero-dependency manual CLI argument parser (no `clap`, no `core::fmt`).
 
 use shot_core::fmt_ascii::parse_u32_ascii;
-use shot_core::Language;
+use shot_core::{AiProfile, Language};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AiCliAction {
+    Status,
+    Install(Option<AiProfile>),
+    Remove,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Command {
@@ -11,6 +18,8 @@ pub enum Command {
     Screen { index: usize },
     Window,
     Settings,
+    Shortcuts,
+    Ai(AiCliAction),
     Help,
     Version,
 }
@@ -50,7 +59,7 @@ pub const VERSION_BYTES: &[u8] = b"RustShot 0.1.0\n";
 
 pub const USAGE_EN_BYTES: &[u8] = b"\
 RustShot 0.1.0
-Usage: RustShot [gui | full | screen [index] | window | setting] [OPTIONS]
+Usage: RustShot [gui | full | screen [index] | window | setting | shortcut | ai] [OPTIONS]
 
 Commands:
   gui               Interactive capture overlay (hover & click to snap a window)
@@ -58,6 +67,8 @@ Commands:
   screen [index]    Capture a single monitor by 0-based index (default: 0)
   window            Capture the currently focused active window
   setting           Open the compact Settings window (--setting / --settings)
+  shortcut          Open the Keyboard Shortcuts window (--shortcut / --shortcuts)
+  ai <cmd>          Manage CPU AI models: status | install [lite|standard|multilingual] | remove
 
 Options:
   -p, --path <file>     Save PNG to file path
@@ -74,7 +85,7 @@ Options:
 
 pub const USAGE_VI_BYTES: &[u8] = "\
 RustShot 0.1.0
-Cách dùng: RustShot [gui | full | screen [số] | window | setting] [TÙY CHỌN]
+Cách dùng: RustShot [gui | full | screen [số] | window | setting | shortcut | ai] [TÙY CHỌN]
 
 Lệnh:
   gui               Mở cửa sổ chụp & chỉnh sửa (rê chuột & bấm để chọn nhanh 1 cửa sổ)
@@ -82,6 +93,8 @@ Lệnh:
   screen [số]       Chụp 1 màn hình theo chỉ số từ 0 (mặc định: 0)
   window            Chụp riêng cửa sổ đang hoạt động (active window)
   setting           Mở cửa sổ Cài đặt (--setting / --settings)
+  shortcut          Mở cửa sổ Cài đặt phím tắt (--shortcut / --shortcuts)
+  ai <lệnh>         Quản lý mô hình AI CPU: status | install [lite|standard|multilingual] | remove
 
 Tùy chọn:
   -p, --path <file>     Lưu ảnh PNG vào đường dẫn
@@ -149,6 +162,37 @@ pub fn parse_args<S: AsRef<str>>(args: &[S]) -> Result<CliOptions, CliError> {
             }
             "setting" | "settings" | "--setting" | "--settings" => {
                 command = Some(Command::Settings);
+            }
+            "shortcut" | "shortcuts" | "--shortcut" | "--shortcuts" => {
+                command = Some(Command::Shortcuts);
+            }
+            "ai" if command.is_none() => {
+                let sub = args.get(i + 1).map(|s| s.as_ref()).unwrap_or("status");
+                let act = if sub.eq_ignore_ascii_case("status") {
+                    if args.get(i + 1).is_some() {
+                        i += 1;
+                    }
+                    AiCliAction::Status
+                } else if sub.eq_ignore_ascii_case("install") {
+                    i += 1;
+                    let prof = if let Some(p_arg) = args.get(i + 1) {
+                        if let Some(p) = AiProfile::parse(p_arg.as_ref()) {
+                            i += 1;
+                            Some(p)
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    AiCliAction::Install(prof)
+                } else if sub.eq_ignore_ascii_case("remove") || sub.eq_ignore_ascii_case("clean") {
+                    i += 1;
+                    AiCliAction::Remove
+                } else {
+                    return Err(CliError::UnknownArg);
+                };
+                command = Some(Command::Ai(act));
             }
             "-p" | "--path" => {
                 let val = args.get(i + 1).ok_or(CliError::MissingValue)?;
@@ -272,6 +316,27 @@ mod tests {
         assert_eq!(win_opts.command, Command::Window);
         assert_eq!(win_opts.delay_ms, 500);
         assert!(win_opts.clipboard);
+
+        assert_eq!(
+            parse_args(&["ai", "status"]).unwrap().command,
+            Command::Ai(AiCliAction::Status)
+        );
+        assert_eq!(
+            parse_args(&["ai", "install"]).unwrap().command,
+            Command::Ai(AiCliAction::Install(None))
+        );
+        assert_eq!(
+            parse_args(&["ai", "install", "lite"]).unwrap().command,
+            Command::Ai(AiCliAction::Install(Some(AiProfile::Lite)))
+        );
+        assert_eq!(
+            parse_args(&["ai", "install", "multilingual"]).unwrap().command,
+            Command::Ai(AiCliAction::Install(Some(AiProfile::Multilingual)))
+        );
+        assert_eq!(
+            parse_args(&["ai", "remove"]).unwrap().command,
+            Command::Ai(AiCliAction::Remove)
+        );
     }
 }
 

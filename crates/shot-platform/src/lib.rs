@@ -7,8 +7,12 @@ extern crate alloc;
 
 use alloc::string::String;
 use alloc::vec::Vec;
+use shot_core::filter::BgRemoveMask;
 use shot_core::rec_ui::RecordFormat;
-use shot_core::{AppConfig, AppState, DefaultCaptureMode, OverlayAction, RawImage, Rect};
+use shot_core::{AiConfig, AppConfig, AppState, DefaultCaptureMode, Language, OverlayAction, RawImage, Rect};
+
+pub mod ai_exec;
+pub mod ort;
 
 #[cfg(windows)]
 pub mod win32;
@@ -72,6 +76,11 @@ pub trait PlatformBackend {
         Err(shot_core::err::ERR_UNSUPPORTED)
     }
 
+    /// Opens the Keyboard Shortcuts configuration window (`RustShot shortcut`); returns `Ok(true)` on Save.
+    fn run_shortcuts_dialog(&self, _cfg: &mut AppConfig) -> Result<bool, i32> {
+        Err(shot_core::err::ERR_UNSUPPORTED)
+    }
+
     /// Opens the ultra-compact 3-group Mode Picker Bar (`theme-gui.md`); returns `Ok(Some(mode))` on OK.
     fn run_mode_picker(&self, _cfg: &mut AppConfig) -> Result<Option<DefaultCaptureMode>, i32> {
         Err(shot_core::err::ERR_UNSUPPORTED)
@@ -98,6 +107,49 @@ pub trait PlatformBackend {
         _region_virtual: Rect,
         _canvas_size: (u32, u32),
     ) -> Result<Option<RawImage>, i32> {
+        Err(shot_core::err::ERR_UNSUPPORTED)
+    }
+
+    /// Returns `true` if ONNX Runtime and a compatible AI Remove-Background model are installed.
+    fn has_ai_bg_model(&self, cfg: &AiConfig) -> bool {
+        ai_exec::has_ai_bg_model(cfg)
+    }
+
+    /// Runs CPU AI background removal on `crop` inside `img`; returns `Ok(None)` when unavailable.
+    fn ai_remove_background(
+        &self,
+        img: &RawImage,
+        crop: Rect,
+        cfg: &AiConfig,
+    ) -> Result<Option<BgRemoveMask>, i32> {
+        ai_exec::run_ai_remove_bg(img, crop, cfg)
+    }
+
+    /// Runs OCR text recognition on `crop` inside `img` (ONNX CPU or OS native fallback).
+    fn recognize_text(&self, img: &RawImage, crop: Rect, cfg: &AiConfig) -> Result<String, i32> {
+        match ai_exec::run_ai_ocr_onnx(img, crop, cfg)? {
+            Some(text) => Ok(text),
+            None => Err(shot_core::err::ERR_LIBRARY_LOAD),
+        }
+    }
+
+    /// Opens a compact native UTF-8 OCR preview/edit window (`Copy`, `Save .txt`, `Close`).
+    fn run_ocr_preview_dialog(
+        &self,
+        _initial_text: &str,
+        _default_dir: &str,
+        _lang: Language,
+    ) -> Result<(), i32> {
+        Err(shot_core::err::ERR_UNSUPPORTED)
+    }
+
+    /// Streams an HTTPS URL directly to a local file in chunks (used by `RustShot ai install`).
+    fn download_url_to_file(
+        &self,
+        _url: &str,
+        _dest_path: &str,
+        _on_progress: &mut dyn FnMut(u64, u64),
+    ) -> Result<(), i32> {
         Err(shot_core::err::ERR_UNSUPPORTED)
     }
 }

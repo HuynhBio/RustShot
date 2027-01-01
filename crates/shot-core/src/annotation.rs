@@ -90,10 +90,106 @@ pub struct TextGlyphEntry {
     pub font_family: FontFamily,
     pub bold: bool,
     pub italic: bool,
+    /// Rotation angle in millidegrees (`-90_000..=90_000`), `0` = horizontal.
+    pub angle_mdeg: i32,
+    /// When `true`, `Annotation.p1` is the center `(cx, cy)` of the text run rather than top-left.
+    pub centered: bool,
     pub width: u32,
     pub height: u32,
     /// 8-bit coverage alpha mask (`width * height`).
     pub alpha: Box<[u8]>,
+}
+
+/// Pure `#![no_std]` `(sin θ, cos θ)` for `mdeg` in millidegrees (`-90_000..=90_000`).
+#[inline]
+#[must_use]
+pub fn sin_cos_mdeg(mdeg: i32) -> (f32, f32) {
+    let rad = (mdeg.clamp(-90_000, 90_000) as f32) * (core::f32::consts::PI / 180_000.0);
+    let x2 = rad * rad;
+    let s = rad * (1.0 - x2 * (1.0 / 6.0 - x2 * (1.0 / 120.0 - x2 / 5040.0)));
+    let c = 1.0 - x2 * (0.5 - x2 * (1.0 / 24.0 - x2 / 720.0));
+    (s, c)
+}
+
+/// Pure `#![no_std]` angle of vector `(dx, dy)` in millidegrees, normalized to `(-90_000, +90_000]`
+/// so text aligned along any line or arrow is always right-side-up.
+#[must_use]
+pub fn atan2_mdeg_upright(dx: f32, dy: f32) -> i32 {
+    if dx == 0.0 && dy == 0.0 {
+        return 0;
+    }
+    let ax = if dx < 0.0 { -dx } else { dx };
+    let ay = if dy < 0.0 { -dy } else { dy };
+    let atan_unit = |t: f32| -> f32 {
+        let t2 = t * t;
+        t * (0.999_866_0 + t2 * (-0.330_299_5 + t2 * (0.180_141_0 + t2 * (-0.085_133_0 + t2 * 0.020_835_1))))
+    };
+    let mut rad = if ax >= ay {
+        atan_unit(ay / ax)
+    } else {
+        core::f32::consts::FRAC_PI_2 - atan_unit(ax / ay)
+    };
+    if dx < 0.0 {
+        rad = core::f32::consts::PI - rad;
+    }
+    if dy < 0.0 {
+        rad = -rad;
+    }
+    let mut deg = rad * (180.0 / core::f32::consts::PI);
+    while deg > 90.0 {
+        deg -= 180.0;
+    }
+    while deg <= -90.0 {
+        deg += 180.0;
+    }
+    // Snap within ±1.5° of horizontal or vertical to exact 0° / 90° for crisp text.
+    if deg.abs() < 1.5 {
+        return 0;
+    }
+    if (deg - 90.0).abs() < 1.5 {
+        return 90_000;
+    }
+    (deg * 1000.0) as i32
+}
+
+/// Smart caption anchor `(cx, cy, angle_mdeg, centered)` for immediate post-draw typing on
+/// Arrows, Dimension bars, Lines (centered & aligned along the shaft), and Box/Circle shapes.
+#[must_use]
+pub fn caption_anchor_for_shape(ann: &Annotation, font_size: u16) -> Option<(i32, i32, i32, bool)> {
+    let fh = font_size as f32;
+    match ann.kind {
+        ToolKind::Arrow | ToolKind::Dimension | ToolKind::Line => {
+            let x1 = ann.p1.0 as f32;
+            let y1 = ann.p1.1 as f32;
+            let x2 = ann.p2.0 as f32;
+            let y2 = ann.p2.1 as f32;
+            let mx = (x1 + x2) * 0.5;
+            let my = (y1 + y2) * 0.5;
+            let angle_mdeg = atan2_mdeg_upright(x2 - x1, y2 - y1);
+            let (sin_a, cos_a) = sin_cos_mdeg(angle_mdeg);
+            // Upward perpendicular normal `(sin_a, -cos_a)` keeps text cleanly above the shaft.
+            let off = fh * 0.5 + (ann.thickness as f32) * 0.5 + 8.0;
+            let cx = (mx + sin_a * off + 0.5) as i32;
+            let cy = (my - cos_a * off + 0.5) as i32;
+            Some((cx.max(8), cy.max(8), angle_mdeg, true))
+        }
+        ToolKind::RectFilled | ToolKind::CircleFilled => {
+            let cx = ((ann.p1.0 as i32) + (ann.p2.0 as i32)) / 2;
+            let cy = ((ann.p1.1 as i32) + (ann.p2.1 as i32)) / 2;
+            Some((cx.max(8), cy.max(8), 0, true))
+        }
+        ToolKind::RectOutline | ToolKind::Circle => {
+            let cx = ((ann.p1.0 as i32) + (ann.p2.0 as i32)) / 2;
+            let top = (ann.p1.1.min(ann.p2.1)) as i32;
+            let cy = if top >= (font_size as i32) + 12 {
+                top - (font_size as i32) / 2 - 8
+            } else {
+                top + (font_size as i32) / 2 + 8
+            };
+            Some((cx.max(8), cy.max(8), 0, true))
+        }
+        _ => None,
+    }
 }
 
 /// Flat annotation store with O(1) cursor-based Undo/Redo and auxiliary pools.
@@ -538,6 +634,8 @@ impl AnnotationStore {
             font_family,
             bold,
             italic,
+            angle_mdeg: 0,
+            centered: false,
             width: 0,
             height: 0,
             alpha: Box::new([]),
@@ -610,12 +708,30 @@ impl AnnotationStore {
                 )
             }
             ToolKind::Text => {
-                let (w, h) = self
-                    .text_entry(ann.extra_id)
-                    .map(|t| (t.width.max(180), t.height.max(t.font_size as u32 + 6)))
-                    .unwrap_or((180, 26));
-                // Include 32px headroom above the box for the live Font/Size/B/I/Color pill.
-                Rect::new(ann.p1.0 as i32 - 8, ann.p1.1 as i32 - 32, w + 28, h + 44)
+                if let Some(t) = self.text_entry(ann.extra_id) {
+                    let w = t.width.max(180) as f32;
+                    let h = t.height.max(t.font_size as u32 + 6) as f32;
+                    if t.centered || t.angle_mdeg != 0 {
+                        let (sin_a, cos_a) = sin_cos_mdeg(t.angle_mdeg);
+                        let half_w = ((w * cos_a.abs() + h * sin_a.abs()) * 0.5 + 24.0) as i32;
+                        let half_h = ((w * sin_a.abs() + h * cos_a.abs()) * 0.5 + 36.0) as i32;
+                        Rect::new(
+                            ann.p1.0 as i32 - half_w,
+                            ann.p1.1 as i32 - half_h,
+                            (half_w * 2 + 2) as u32,
+                            (half_h * 2 + 2) as u32,
+                        )
+                    } else {
+                        Rect::new(
+                            ann.p1.0 as i32 - 8,
+                            ann.p1.1 as i32 - 32,
+                            (w as u32) + 28,
+                            (h as u32) + 44,
+                        )
+                    }
+                } else {
+                    Rect::new(ann.p1.0 as i32 - 8, ann.p1.1 as i32 - 32, 208, 70)
+                }
             }
             ToolKind::Marker => {
                 let m_pad = ((ann.thickness as i32 * 3).max(12) / 2) + 4;

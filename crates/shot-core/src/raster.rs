@@ -6,7 +6,10 @@
 use alloc::vec;
 
 use crate::annotation::{Annotation, AnnotationStore, ToolKind};
-use crate::filter::{apply_box_blur_band, apply_pixelate_band};
+use crate::filter::{
+    apply_bg_remove_pixel, apply_box_blur_band, apply_pixelate_band, compute_bg_remove_mask,
+    BgRemoveMode, BG_REMOVE_DEFAULT_TOLERANCE,
+};
 use crate::{RawImage, Rect};
 
 /// 5×7 monochrome bitmap digits `0`..=`9` (70 bytes total) for Circle Counter labels.
@@ -23,7 +26,7 @@ const DIGITS_5X7: [[u8; 7]; 10] = [
     [0b01110, 0b10001, 0b10001, 0b01111, 0b00001, 0b00010, 0b01100], // 9
 ];
 
-/// Alpha-blends ARGB8888 `src` over opaque BGRA8888 `dst` using integer math.
+/// Alpha-blends straight-alpha ARGB8888 `src` over `dst` (handles both opaque and transparent `dst`).
 #[inline]
 pub const fn blend_pixel(dst: u32, src: u32) -> u32 {
     let a = (src >> 24) & 0xFF;
@@ -33,6 +36,10 @@ pub const fn blend_pixel(dst: u32, src: u32) -> u32 {
     if a == 0 {
         return dst;
     }
+    let da = (dst >> 24) & 0xFF;
+    if da == 0 {
+        return src;
+    }
     let inv = 255 - a;
     let sr = (src >> 16) & 0xFF;
     let sg = (src >> 8) & 0xFF;
@@ -40,10 +47,22 @@ pub const fn blend_pixel(dst: u32, src: u32) -> u32 {
     let dr = (dst >> 16) & 0xFF;
     let dg = (dst >> 8) & 0xFF;
     let db = dst & 0xFF;
-    let r = (sr * a + dr * inv) / 255;
-    let g = (sg * a + dg * inv) / 255;
-    let b = (sb * a + db * inv) / 255;
-    0xFF00_0000 | (r << 16) | (g << 8) | b
+    if da == 255 {
+        let r = (sr * a + dr * inv) / 255;
+        let g = (sg * a + dg * inv) / 255;
+        let b = (sb * a + db * inv) / 255;
+        return 0xFF00_0000 | (r << 16) | (g << 8) | b;
+    }
+    // Porter-Duff `src over dst` for straight-alpha pixels (e.g. anti-aliased strokes over removed BG).
+    let out_a = a + (da * inv) / 255;
+    if out_a == 0 {
+        return 0;
+    }
+    let denom = out_a * 255;
+    let r = (sr * a * 255 + dr * da * inv) / denom;
+    let g = (sg * a * 255 + dg * da * inv) / denom;
+    let b = (sb * a * 255 + db * da * inv) / denom;
+    (out_a << 24) | (r << 16) | (g << 8) | b
 }
 
 /// Snaps `(p1 -> p2)` to the nearest 45° or 90° increment (used when holding `Ctrl` on Line/Arrow).
@@ -79,6 +98,33 @@ pub fn render_annotations_band(scratch: &mut [u32], band: Rect, store: &Annotati
 /// Bakes all active annotations onto the cropped region of `bg` for PNG export.
 #[must_use]
 pub fn bake_annotations_for_export(bg: &RawImage, crop: Rect, store: &AnnotationStore) -> RawImage {
+    bake_export_with_bg_remove(bg, crop, store, BgRemoveMode::Off, BG_REMOVE_DEFAULT_TOLERANCE)
+}
+
+/// Bakes optional algorithmic background removal (`Transparent` or `White`) + all active
+/// annotations onto the cropped region of `bg` for PNG / Clipboard / Pin export.
+#[must_use]
+pub fn bake_export_with_bg_remove(
+    bg: &RawImage,
+    crop: Rect,
+    store: &AnnotationStore,
+    bg_mode: BgRemoveMode,
+    bg_tol: u8,
+) -> RawImage {
+    bake_export_with_mask(bg, crop, store, bg_mode, bg_tol, None)
+}
+
+/// Bakes optional background removal (reusing a precomputed AI/V2 `mask` when provided) +
+/// all active annotations onto the cropped region of `bg` for PNG / Clipboard / Pin export.
+#[must_use]
+pub fn bake_export_with_mask(
+    bg: &RawImage,
+    crop: Rect,
+    store: &AnnotationStore,
+    bg_mode: BgRemoveMode,
+    bg_tol: u8,
+    precomputed_mask: Option<&crate::filter::BgRemoveMask>,
+) -> RawImage {
     let Some(vis) = bg.clamp_crop(crop) else {
         return RawImage::new(0, 0, alloc::boxed::Box::new([]));
     };
@@ -87,13 +133,35 @@ pub fn bake_annotations_for_export(bg: &RawImage, crop: Rect, store: &Annotation
     let stride = bg.width as usize;
     let mut pixels = vec![0xFF00_0000u32; w * h].into_boxed_slice();
 
-    for y in 0..h {
-        let src_off = ((vis.y as usize) + y) * stride + (vis.x as usize);
-        let dst_off = y * w;
-        pixels[dst_off..dst_off + w].copy_from_slice(&bg.pixels[src_off..src_off + w]);
+    if bg_mode.is_active() {
+        let computed;
+        let mask = match precomputed_mask {
+            Some(m) if m.alpha.len() == w * h => m,
+            _ => {
+                computed = compute_bg_remove_mask(bg, vis, bg_tol);
+                &computed
+            }
+        };
+        for y in 0..h {
+            let src_off = ((vis.y as usize) + y) * stride + (vis.x as usize);
+            let dst_off = y * w;
+            for x in 0..w {
+                let a = mask.alpha.get(dst_off + x).copied().unwrap_or(255);
+                pixels[dst_off + x] =
+                    apply_bg_remove_pixel(bg.pixels[src_off + x], a, mask.bg_rgb, bg_mode);
+            }
+        }
+    } else {
+        for y in 0..h {
+            let src_off = ((vis.y as usize) + y) * stride + (vis.x as usize);
+            let dst_off = y * w;
+            pixels[dst_off..dst_off + w].copy_from_slice(&bg.pixels[src_off..src_off + w]);
+        }
     }
 
-    render_annotations_band(&mut pixels, vis, store);
+    if !store.is_empty() {
+        render_annotations_band(&mut pixels, vis, store);
+    }
     RawImage::with_origin(bg.origin_x + vis.x, bg.origin_y + vis.y, vis.w, vis.h, pixels)
 }
 
@@ -443,27 +511,107 @@ fn draw_text_bitmap(scratch: &mut [u32], band: Rect, ann: &Annotation, store: &A
     let Some(entry) = store.text_entry(ann.extra_id) else {
         return;
     };
-    if entry.width == 0 || entry.height == 0 || entry.alpha.len() < (entry.width * entry.height) as usize {
+    if entry.width == 0
+        || entry.height == 0
+        || entry.alpha.len() < (entry.width * entry.height) as usize
+    {
         return;
     }
-    let text_rect = Rect::new(ann.p1.0 as i32, ann.p1.1 as i32, entry.width, entry.height);
-    let Some(vis) = text_rect.intersect(band) else {
-        return;
-    };
     let rgb = ann.color & 0x00FF_FFFF;
     let stride = band.w as usize;
     let gw = entry.width as usize;
+    let gh = entry.height as usize;
 
-    for row in 0..vis.h as usize {
-        let gy = (vis.y - text_rect.y) as usize + row;
-        let by = (vis.y - band.y) as usize + row;
-        for col in 0..vis.w as usize {
-            let gx = (vis.x - text_rect.x) as usize + col;
-            let bx = (vis.x - band.x) as usize + col;
-            let a = entry.alpha[gy * gw + gx] as u32;
+    // Fast path: axis-aligned horizontal text (either top-left or centered).
+    if entry.angle_mdeg == 0 {
+        let rx = if entry.centered {
+            ann.p1.0 as i32 - (entry.width as i32) / 2
+        } else {
+            ann.p1.0 as i32
+        };
+        let ry = if entry.centered {
+            ann.p1.1 as i32 - (entry.height as i32) / 2
+        } else {
+            ann.p1.1 as i32
+        };
+        let text_rect = Rect::new(rx, ry, entry.width, entry.height);
+        let Some(vis) = text_rect.intersect(band) else {
+            return;
+        };
+        for row in 0..vis.h as usize {
+            let gy = (vis.y - text_rect.y) as usize + row;
+            let by = (vis.y - band.y) as usize + row;
+            for col in 0..vis.w as usize {
+                let gx = (vis.x - text_rect.x) as usize + col;
+                let bx = (vis.x - band.x) as usize + col;
+                let a = entry.alpha[gy * gw + gx] as u32;
+                if a > 0 {
+                    let dst_idx = by * stride + bx;
+                    scratch[dst_idx] = blend_pixel(scratch[dst_idx], (a << 24) | rgb);
+                }
+            }
+        }
+        return;
+    }
+
+    // Smooth bilinear inverse-mapped rotation around the glyph run center `(cx, cy)`.
+    let (sin_a, cos_a) = crate::annotation::sin_cos_mdeg(entry.angle_mdeg);
+    let wf = entry.width as f32;
+    let hf = entry.height as f32;
+    let cx = if entry.centered {
+        ann.p1.0 as f32
+    } else {
+        ann.p1.0 as f32 + wf * 0.5
+    };
+    let cy = if entry.centered {
+        ann.p1.1 as f32
+    } else {
+        ann.p1.1 as f32 + hf * 0.5
+    };
+    let half_bw = (wf * cos_a.abs() + hf * sin_a.abs()) * 0.5 + 2.0;
+    let half_bh = (wf * sin_a.abs() + hf * cos_a.abs()) * 0.5 + 2.0;
+    let rot_rect = Rect::new(
+        floor_i32(cx - half_bw),
+        floor_i32(cy - half_bh),
+        (ceil_i32(half_bw * 2.0) + 2).max(1) as u32,
+        (ceil_i32(half_bh * 2.0) + 2).max(1) as u32,
+    );
+    let Some(vis) = rot_rect.intersect(band) else {
+        return;
+    };
+
+    for py in vis.y..vis.y + vis.h as i32 {
+        let dy = (py as f32 + 0.5) - cy;
+        let dst_row = ((py - band.y) as usize) * stride;
+        for px in vis.x..vis.x + vis.w as i32 {
+            let dx = (px as f32 + 0.5) - cx;
+            // Inverse rotate `(dx, dy)` by `-angle` into glyph bitmap coordinates.
+            let ux = dx * cos_a + dy * sin_a + wf * 0.5 - 0.5;
+            let uy = -dx * sin_a + dy * cos_a + hf * 0.5 - 0.5;
+            let ix = floor_i32(ux);
+            let iy = floor_i32(uy);
+            if ix < -1 || iy < -1 || ix >= gw as i32 || iy >= gh as i32 {
+                continue;
+            }
+            let fx = ux - ix as f32;
+            let fy = uy - iy as f32;
+            let sample = |sx: i32, sy: i32| -> f32 {
+                if sx >= 0 && sy >= 0 && (sx as usize) < gw && (sy as usize) < gh {
+                    entry.alpha[(sy as usize) * gw + (sx as usize)] as f32
+                } else {
+                    0.0
+                }
+            };
+            let a00 = sample(ix, iy);
+            let a10 = sample(ix + 1, iy);
+            let a01 = sample(ix, iy + 1);
+            let a11 = sample(ix + 1, iy + 1);
+            let top = a00 + (a10 - a00) * fx;
+            let bot = a01 + (a11 - a01) * fx;
+            let a = (top + (bot - top) * fy + 0.5) as u32;
             if a > 0 {
-                let dst_idx = by * stride + bx;
-                scratch[dst_idx] = blend_pixel(scratch[dst_idx], (a << 24) | rgb);
+                let dst_idx = dst_row + (px - band.x) as usize;
+                scratch[dst_idx] = blend_pixel(scratch[dst_idx], (a.min(255) << 24) | rgb);
             }
         }
     }

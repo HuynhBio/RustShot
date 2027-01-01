@@ -42,7 +42,7 @@ const XK_ESCAPE: c_ulong = 0xff1b;
 const XK_RETURN: c_ulong = 0xff0d;
 const XK_SPACE: c_ulong = 0x0020;
 const BORDER_PX: i32 = 2;
-const SCROLL_STEP_US: u64 = 280_000;
+const SCROLL_STEP_US: u64 = 150_000;
 
 #[repr(C)]
 struct PollFd {
@@ -317,11 +317,13 @@ pub fn run_scroll_capture(
                 let _ = stitcher.push_frame(&first.pixels);
             }
         }
-        let mut bar = ScrollBarState::new(can_auto, stitcher.total_height().max(region.h));
+        // Start in Manual mode so the user can scroll by hand immediately OR click AUTO (X11 XTest).
+        let mut bar = ScrollBarState::new(false, stitcher.total_height().max(region.h));
         let mut bar_buf = vec![0xFF18_1A1Fu32; (SCROLL_BAR_W as usize) * (SCROLL_BAR_H as usize)];
         let mut needs_redraw = true;
         let mut dragging: Option<(i32, i32)> = None;
         let mut stale_ticks = 0u32;
+        let mut auto_tick_div = 0u8;
         let mut last_step_us = monotonic_micros();
         let mut save_requested = false;
         let mut cancelled = false;
@@ -384,7 +386,7 @@ pub fn run_scroll_capture(
                         StitchOutcome::EndOfScroll => {
                             if bar.auto_scroll {
                                 stale_ticks += 1;
-                                if stale_ticks >= 2 {
+                                if stale_ticks >= 4 {
                                     break;
                                 }
                             }
@@ -395,17 +397,20 @@ pub fn run_scroll_capture(
                     }
                 }
                 if bar.auto_scroll {
-                    if let Some(fake_btn) = xtest_btn {
-                        if let Some(warp) = x_warp {
-                            let cx = ui_region.x + (ui_region.w as i32) / 2;
-                            let cy = ui_region.y + (ui_region.h as i32) / 2;
-                            let _ = warp(dpy, 0, root, 0, 0, 0, 0, cx, cy);
+                    auto_tick_div = auto_tick_div.wrapping_add(1);
+                    if (auto_tick_div & 1) == 0 {
+                        if let Some(fake_btn) = xtest_btn {
+                            if let Some(warp) = x_warp {
+                                let cx = ui_region.x + (ui_region.w as i32) / 2;
+                                let cy = ui_region.y + (ui_region.h as i32) / 2;
+                                let _ = warp(dpy, 0, root, 0, 0, 0, 0, cx, cy);
+                            }
+                            for _ in 0..3 {
+                                let _ = fake_btn(dpy, 5, 1, 0);
+                                let _ = fake_btn(dpy, 5, 0, 0);
+                            }
+                            let _ = x_flush(dpy);
                         }
-                        for _ in 0..3 {
-                            let _ = fake_btn(dpy, 5, 1, 0);
-                            let _ = fake_btn(dpy, 5, 0, 0);
-                        }
-                        let _ = x_flush(dpy);
                     }
                 }
             }
@@ -429,9 +434,17 @@ pub fn run_scroll_capture(
                         if b.button == 1 {
                             match ScrollBarState::hit_test(b.x, b.y) {
                                 ScrollBarHit::Drag => dragging = Some((b.x, b.y)),
-                                ScrollBarHit::ToggleAuto => {
-                                    if can_auto {
-                                        bar.auto_scroll = !bar.auto_scroll;
+                                ScrollBarHit::SetAuto => {
+                                    if can_auto && !bar.auto_scroll {
+                                        bar.auto_scroll = true;
+                                        stale_ticks = 0;
+                                        auto_tick_div = 0;
+                                        needs_redraw = true;
+                                    }
+                                }
+                                ScrollBarHit::SetManual => {
+                                    if bar.auto_scroll {
+                                        bar.auto_scroll = false;
                                         stale_ticks = 0;
                                         needs_redraw = true;
                                     }

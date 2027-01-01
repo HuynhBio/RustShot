@@ -17,7 +17,7 @@ use crate::{theme, RawImage, Rect};
 pub const MAX_SCROLL_HEIGHT: u32 = 16_384;
 
 /// Floating Scroll Control Bar logical dimensions at `dpi_scale = 1.0`.
-pub const SCROLL_BAR_W: u32 = 248;
+pub const SCROLL_BAR_W: u32 = 296;
 pub const SCROLL_BAR_H: u32 = 34;
 
 const COL_PILL_BG: u32 = 0xFF23_262F;
@@ -194,16 +194,14 @@ impl ScrollStitcher {
             }
         }
 
-        // Update previous frame and latest footer.
-        self.prev_frame[..need].copy_from_slice(&frame[..need]);
-        if self.footer_h > 0 {
-            let fh = self.footer_h as usize;
-            self.footer.clear();
-            self.footer.extend_from_slice(&frame[(h - fh) * w..h * w]);
-        }
-
         let max_add = MAX_SCROLL_HEIGHT.saturating_sub(self.total_height()) as usize;
         if best_dy > 0 && best_mad <= 12 {
+            self.prev_frame[..need].copy_from_slice(&frame[..need]);
+            if self.footer_h > 0 {
+                let fh = self.footer_h as usize;
+                self.footer.clear();
+                self.footer.extend_from_slice(&frame[(h - fh) * w..h * w]);
+            }
             let add_rows = best_dy.min(max_add);
             let src_start = scroll_bot - best_dy;
             let src_end = src_start + add_rows;
@@ -212,7 +210,33 @@ impl ScrollStitcher {
             self.frames_stitched += 1;
             StitchOutcome::Appended(add_rows as u32)
         } else {
-            // Large jump (> 1 page): append full scrollable zone.
+            // Guard against accidental upward scroll in manual mode: if `curr` matches `prev`
+            // shifted UPWARD (`prev[y]` == `curr[y + up_dy]`), ignore without duplicating rows.
+            for up_dy in 1..=max_dy {
+                let ov = scroll_h - up_dy;
+                let up_mad = mean_row_range_mad(
+                    &self.prev_frame,
+                    frame,
+                    w,
+                    scroll_top,
+                    scroll_top + ov,
+                    up_dy as isize,
+                    x0,
+                    x1,
+                    x_step,
+                );
+                if up_mad <= 12 {
+                    return StitchOutcome::EndOfScroll;
+                }
+            }
+
+            // Large downward jump (> 1 page): append full scrollable zone.
+            self.prev_frame[..need].copy_from_slice(&frame[..need]);
+            if self.footer_h > 0 {
+                let fh = self.footer_h as usize;
+                self.footer.clear();
+                self.footer.extend_from_slice(&frame[(h - fh) * w..h * w]);
+            }
             let add_rows = scroll_h.min(max_add);
             let src_end = scroll_top + add_rows;
             self.body.extend_from_slice(&frame[scroll_top * w..src_end * w]);
@@ -291,11 +315,12 @@ fn mean_row_range_mad(
     if cnt == 0 { 255 } else { sum / cnt }
 }
 
-/// Hit targets on the compact Floating Scroll Control Bar (`248×34`).
+/// Hit targets on the compact Floating Scroll Control Bar (`296×34`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ScrollBarHit {
     Drag,
-    ToggleAuto,
+    SetAuto,
+    SetManual,
     Save,
     Cancel,
 }
@@ -325,11 +350,13 @@ impl ScrollBarState {
         if y < 4 || y >= 30 {
             return ScrollBarHit::Drag;
         }
-        if x >= 98 && x < 146 {
-            ScrollBarHit::ToggleAuto
-        } else if x >= 152 && x < 208 {
+        if x >= 90 && x < 136 {
+            ScrollBarHit::SetAuto
+        } else if x >= 140 && x < 194 {
+            ScrollBarHit::SetManual
+        } else if x >= 200 && x < 256 {
             ScrollBarHit::Save
-        } else if x >= 214 && x < 242 {
+        } else if x >= 262 && x < 290 {
             ScrollBarHit::Cancel
         } else {
             ScrollBarHit::Drag
@@ -417,10 +444,10 @@ pub fn render_scroll_bar(buf: &mut [u32], state: &ScrollBarState) {
     lbl[dlen + 1] = b'X';
     draw_ascii_5x7(buf, band, 28, 13, &lbl[..dlen + 2], theme::WHITE);
 
-    // 2. AUTO / MAN toggle pill (`x = 98..146`).
+    // 2. Explicit AUTO pill (`x = 90..136`) and MANUAL pill (`x = 140..194`).
     let auto_bg = if state.auto_scroll {
         theme::ACTIVE_TINT
-    } else if state.hovered == Some(ScrollBarHit::ToggleAuto) {
+    } else if state.hovered == Some(ScrollBarHit::SetAuto) {
         COL_PILL_HOVER
     } else {
         COL_PILL_BG
@@ -430,23 +457,41 @@ pub fn render_scroll_bar(buf: &mut [u32], state: &ScrollBarState) {
     } else {
         theme::ICON_DEFAULT
     };
-    draw_rounded_rect_fill_aa(buf, band, 98.0, 5.0, 48.0, 24.0, 6.0, auto_bg);
+    draw_rounded_rect_fill_aa(buf, band, 90.0, 5.0, 46.0, 24.0, 6.0, auto_bg);
     if state.auto_scroll {
-        draw_rounded_rect_stroke_aa(buf, band, 98.0, 5.0, 48.0, 24.0, 6.0, 0.6, theme::ACCENT_ORANGE);
+        draw_rounded_rect_stroke_aa(buf, band, 90.0, 5.0, 46.0, 24.0, 6.0, 0.6, theme::ACCENT_ORANGE);
     }
-    let mode_lbl: &[u8] = if state.auto_scroll { b"AUTO" } else { b"MAN" };
-    draw_ascii_5x7(buf, band, if state.auto_scroll { 110 } else { 113 }, 13, mode_lbl, auto_fg);
+    draw_ascii_5x7(buf, band, 101, 13, b"AUTO", auto_fg);
 
-    // 3. Orange SAVE CTA (`x = 152..208`).
+    let man_active = !state.auto_scroll;
+    let man_bg = if man_active {
+        0x2622_C55E
+    } else if state.hovered == Some(ScrollBarHit::SetManual) {
+        COL_PILL_HOVER
+    } else {
+        COL_PILL_BG
+    };
+    let man_fg = if man_active {
+        COL_GREEN
+    } else {
+        theme::ICON_DEFAULT
+    };
+    draw_rounded_rect_fill_aa(buf, band, 140.0, 5.0, 54.0, 24.0, 6.0, man_bg);
+    if man_active {
+        draw_rounded_rect_stroke_aa(buf, band, 140.0, 5.0, 54.0, 24.0, 6.0, 0.6, COL_GREEN);
+    }
+    draw_ascii_5x7(buf, band, 149, 13, b"MANUAL", man_fg);
+
+    // 3. Orange SAVE CTA (`x = 200..256`).
     let save_bg = if state.hovered == Some(ScrollBarHit::Save) {
         0xFFF9_7316
     } else {
         theme::ACCENT_ORANGE
     };
-    draw_rounded_rect_fill_aa(buf, band, 152.0, 5.0, 56.0, 24.0, 6.0, save_bg);
-    draw_ascii_5x7(buf, band, 168, 13, b"SAVE", theme::WHITE);
+    draw_rounded_rect_fill_aa(buf, band, 200.0, 5.0, 56.0, 24.0, 6.0, save_bg);
+    draw_ascii_5x7(buf, band, 216, 13, b"SAVE", theme::WHITE);
 
-    // 4. Cancel `×` (`x = 214..242`).
+    // 4. Cancel `×` (`x = 262..290`).
     let x_bg = if state.hovered == Some(ScrollBarHit::Cancel) {
         theme::CLOSE_HOVER_BG
     } else {
@@ -457,9 +502,9 @@ pub fn render_scroll_bar(buf: &mut [u32], state: &ScrollBarState) {
     } else {
         theme::ICON_DEFAULT
     };
-    draw_rounded_rect_fill_aa(buf, band, 214.0, 5.0, 28.0, 24.0, 6.0, x_bg);
-    draw_capsule_aa(buf, band, 224.0, 13.0, 232.0, 21.0, 0.85, x_fg);
-    draw_capsule_aa(buf, band, 232.0, 13.0, 224.0, 21.0, 0.85, x_fg);
+    draw_rounded_rect_fill_aa(buf, band, 262.0, 5.0, 28.0, 24.0, 6.0, x_bg);
+    draw_capsule_aa(buf, band, 272.0, 13.0, 280.0, 21.0, 0.85, x_fg);
+    draw_capsule_aa(buf, band, 280.0, 13.0, 272.0, 21.0, 0.85, x_fg);
 }
 
 #[cfg(test)]
@@ -536,6 +581,29 @@ mod tests {
         assert_eq!(img.height, 240);
         assert_eq!(img.pixels[0], 0xFF18_1A1F); // Header at top
         assert_eq!(img.pixels[(239 * w) as usize], 0xFF28_2C34); // Footer at bottom
+    }
+
+    #[test]
+    fn scroll_stitcher_ignores_upward_manual_wobble_and_hits_auto_manual() {
+        let (w, fh) = (200u32, 120u32);
+        let page = make_page(w, 260);
+        let slice = |y0: u32| -> &[u32] {
+            &page[(y0 as usize * w as usize)..((y0 + fh) as usize * w as usize)]
+        };
+        let mut st = ScrollStitcher::new(w, fh);
+        assert_eq!(st.push_frame(slice(0)), StitchOutcome::Initial);
+        assert_eq!(st.push_frame(slice(50)), StitchOutcome::Appended(50));
+        // Accidental upward scroll (back to y=20) must be ignored cleanly without duplicating rows.
+        assert_eq!(st.push_frame(slice(20)), StitchOutcome::EndOfScroll);
+        assert_eq!(st.total_height(), 170);
+        // Continuing downward resumes seamlessly.
+        assert_eq!(st.push_frame(slice(100)), StitchOutcome::Appended(50));
+        assert_eq!(st.total_height(), 220);
+
+        assert_eq!(ScrollBarState::hit_test(110, 16), ScrollBarHit::SetAuto);
+        assert_eq!(ScrollBarState::hit_test(165, 16), ScrollBarHit::SetManual);
+        assert_eq!(ScrollBarState::hit_test(225, 16), ScrollBarHit::Save);
+        assert_eq!(ScrollBarState::hit_test(275, 16), ScrollBarHit::Cancel);
     }
 }
 

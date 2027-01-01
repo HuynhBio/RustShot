@@ -2,6 +2,7 @@
 //!
 //! Pure `#![no_std]` integer math, zero bitmaps or font crates.
 
+use crate::filter::BgRemoveMode;
 use crate::ini::Language;
 use crate::raster::{
     draw_arc_aa, draw_capsule_aa, draw_circle_fill_aa, draw_circle_ring_aa,
@@ -33,18 +34,19 @@ pub enum ToolbarButton {
     // Group 2: History (28x28 px)
     Undo = 13,
     Redo = 14,
-    // Group 3: Export, Record, Scroll & Close (28x28 px + 68x28 px Save CTA)
-    Record = 15,
-    Scroll = 16,
-    Pin = 17,
-    Copy = 18,
-    SaveAs = 19,
-    Save = 20,
-    Cancel = 21,
+    // Group 3: Remove BG, Record, Scroll, Export & Close (28x28 px + 68x28 px Save CTA)
+    RemoveBg = 15,
+    Record = 16,
+    Scroll = 17,
+    Pin = 18,
+    Copy = 19,
+    SaveAs = 20,
+    Save = 21,
+    Cancel = 22,
 }
 
 impl ToolbarButton {
-    pub const ALL: [Self; 22] = [
+    pub const ALL: [Self; 23] = [
         Self::Pencil,
         Self::Line,
         Self::Arrow,
@@ -60,6 +62,7 @@ impl ToolbarButton {
         Self::ColorSwatch,
         Self::Undo,
         Self::Redo,
+        Self::RemoveBg,
         Self::Record,
         Self::Scroll,
         Self::Pin,
@@ -121,6 +124,7 @@ impl ToolbarButton {
             (Language::En, Self::ColorSwatch) => "Color Picker (Click / Right-click)",
             (Language::En, Self::Undo) => "Undo (Ctrl+Z)",
             (Language::En, Self::Redo) => "Redo (Ctrl+Shift+Z)",
+            (Language::En, Self::RemoveBg) => "Remove BG: Transparent / White (Shift: Fast V2)",
             (Language::En, Self::Record) => "Record Region (MP4 / GIF)",
             (Language::En, Self::Scroll) => "Scrolling Capture (Long Page)",
             (Language::En, Self::Pin) => "Pin Window (Ctrl+P)",
@@ -144,6 +148,7 @@ impl ToolbarButton {
             (Language::Vi, Self::ColorSwatch) => "Chọn màu (Bấm / Chuột phải)",
             (Language::Vi, Self::Undo) => "Hoàn tác (Ctrl+Z)",
             (Language::Vi, Self::Redo) => "Làm lại (Ctrl+Shift+Z)",
+            (Language::Vi, Self::RemoveBg) => "Tách nền: Trong suốt / Trắng (Shift: Nhanh V2)",
             (Language::Vi, Self::Record) => "Quay màn hình (MP4 / GIF)",
             (Language::Vi, Self::Scroll) => "Chụp cuộn (Trang dài)",
             (Language::Vi, Self::Pin) => "Ghim ảnh (Ctrl+P)",
@@ -707,6 +712,7 @@ pub fn render_toolbar_band_full(
     can_undo: bool,
     can_redo: bool,
     hidden_mask: u32,
+    bg_remove_mode: BgRemoveMode,
 ) {
     let bar = toolbar_rect(selection, screen_w, screen_h);
     let vis_bar = toolbar_visual_rect(selection, screen_w, screen_h);
@@ -727,7 +733,8 @@ pub fn render_toolbar_band_full(
         let is_hidden = (hidden_mask & (1u32 << (btn as u32))) != 0;
 
         if !is_hidden && r.intersect(band).is_some() {
-            let is_active = btn.as_tool() == Some(active_tool);
+            let is_active = btn.as_tool() == Some(active_tool)
+                || (btn == ToolbarButton::RemoveBg && bg_remove_mode.is_active());
             let is_hovered = hovered == Some(btn);
 
             match btn {
@@ -774,6 +781,25 @@ pub fn render_toolbar_band_full(
                         theme::ICON_HOVER
                     } else {
                         theme::ICON_DEFAULT
+                    };
+                    draw_icon_clipped(scratch, band, r, btn, col, active_color);
+                }
+                ToolbarButton::RemoveBg => {
+                    if bg_remove_mode.is_active() {
+                        fill_rounded_rect_clipped(scratch, band, r, 6, theme::ACTIVE_TINT);
+                    } else if is_hovered {
+                        fill_rounded_rect_clipped(scratch, band, r, 6, theme::BTN_HOVER_BG);
+                    }
+                    let col = match bg_remove_mode {
+                        BgRemoveMode::Transparent => theme::ACCENT_ORANGE,
+                        BgRemoveMode::White => theme::WHITE,
+                        BgRemoveMode::Off => {
+                            if is_hovered {
+                                theme::ICON_HOVER
+                            } else {
+                                theme::ICON_DEFAULT
+                            }
+                        }
                     };
                     draw_icon_clipped(scratch, band, r, btn, col, active_color);
                 }
@@ -828,6 +854,7 @@ pub fn render_toolbar_band(
         true,
         true,
         0,
+        BgRemoveMode::Off,
     );
 }
 
@@ -1418,6 +1445,15 @@ fn draw_icon_clipped(
         ToolbarButton::Redo => {
             c.arc(6.4, 9.7, 3.2, 90.0, 270.0, color);
             c.segs(&REDO, color);
+        }
+        ToolbarButton::RemoveBg => {
+            // Cutout frame: crisp outer square + 2x2 transparency checkerboard in lower-right
+            // + solid foreground diamond in upper-left.
+            c.rrect(2.2, 2.2, 11.6, 11.6, 1.8, color);
+            c.fill_rrect(4.2, 4.2, 3.6, 3.6, 0.8, color);
+            c.fill_rrect(8.6, 8.6, 2.4, 2.4, 0.4, color);
+            c.fill_rrect(11.0, 6.2, 2.0, 2.0, 0.4, color);
+            c.fill_rrect(6.2, 11.0, 2.0, 2.0, 0.4, color);
         }
         ToolbarButton::Record => {
             // 1.5px Linear outer ring + crisp red recording dot (#EF4444).

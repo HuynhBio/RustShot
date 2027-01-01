@@ -4,6 +4,7 @@
 //! L-brackets + 4 white edge circles, Dimension Pill Badge, Unified Single-Row Toolbar,
 //! Hover Tooltip, and Color Wheel — all clipped strictly to `band` (<= 512 KB).
 
+use crate::filter::{apply_bg_remove_pixel, composite_over_checkerboard, BgRemoveMode};
 use crate::fmt_ascii::format_u64;
 use crate::raster::render_annotations_band;
 use crate::state::ResizeHandle;
@@ -124,12 +125,36 @@ pub fn composite_band(bg: &RawImage, state: &AppState, band: Rect, scratch: &mut
         } else if let Some(s) = lit {
             let sx1 = s.x;
             let sx2 = s.x + s.w as i32;
+            let use_bg_remove = state.bg_remove_mode.is_active()
+                && sel == Some(s)
+                && state.bg_remove_cache_rect == Some(s)
+                && state.bg_remove_mask.alpha.len() == (s.w as usize) * (s.h as usize);
+            let mask_row_off = if use_bg_remove {
+                ((sy - s.y) as usize) * (s.w as usize)
+            } else {
+                0
+            };
             for col in 0..bw {
                 let sx = band.x + col as i32;
                 if sx >= 0 && (sx as u32) < bg.width {
                     let px = bg.pixels[src_row_off + sx as usize];
                     scratch[dst_row_off + col] = if sx >= sx1 && sx < sx2 {
-                        px | 0xFF00_0000
+                        if use_bg_remove {
+                            let a = state.bg_remove_mask.alpha[mask_row_off + (sx - sx1) as usize];
+                            let out = apply_bg_remove_pixel(
+                                px,
+                                a,
+                                state.bg_remove_mask.bg_rgb,
+                                state.bg_remove_mode,
+                            );
+                            if state.bg_remove_mode == BgRemoveMode::Transparent {
+                                composite_over_checkerboard(out, sx, sy)
+                            } else {
+                                out
+                            }
+                        } else {
+                            px | 0xFF00_0000
+                        }
                     } else {
                         dim_pixel_alpha(px, dim_alpha)
                     };
@@ -251,6 +276,7 @@ pub fn composite_band(bg: &RawImage, state: &AppState, band: Rect, scratch: &mut
                     state.store.can_undo(),
                     state.store.can_redo(),
                     state.config.hidden_buttons_mask,
+                    state.bg_remove_mode,
                 );
                 if let Some(btn) = state.hovered_button {
                     toolbar::render_tooltip_band(
@@ -627,8 +653,20 @@ pub fn text_font_pill_rect(state: &AppState, tid: u16) -> Option<Rect> {
         .iter()
         .rev()
         .find(|a| a.kind == crate::ToolKind::Text && a.extra_id == tid)?;
-    let x0 = (ann.p1.0 as i32 - 4).max(4);
-    let y0 = (ann.p1.1 as i32 - 26).max(4);
+    let (centered, th) = state
+        .store
+        .text_entry(tid)
+        .map_or((false, 24i32), |e| (e.centered, e.height.max(e.font_size as u32) as i32));
+    let x0 = if centered {
+        (ann.p1.0 as i32 - 84).max(4)
+    } else {
+        (ann.p1.0 as i32 - 4).max(4)
+    };
+    let y0 = if centered {
+        (ann.p1.1 as i32 - th / 2 - 28).max(4)
+    } else {
+        (ann.p1.1 as i32 - 26).max(4)
+    };
     Some(Rect::new(x0, y0, 168, 20))
 }
 
@@ -661,7 +699,7 @@ fn draw_text_edit_caret(scratch: &mut [u32], band: Rect, state: &AppState, tid: 
     else {
         return;
     };
-    let (tw, th, font_size, font_family, bold, italic) = state
+    let (tw, th, font_size, font_family, bold, italic, centered, angle_mdeg) = state
         .store
         .text_entry(tid)
         .map(|e| {
@@ -672,6 +710,8 @@ fn draw_text_edit_caret(scratch: &mut [u32], band: Rect, state: &AppState, tid: 
                 e.font_family,
                 e.bold,
                 e.italic,
+                e.centered,
+                e.angle_mdeg,
             )
         })
         .unwrap_or((
@@ -681,15 +721,25 @@ fn draw_text_edit_caret(scratch: &mut [u32], band: Rect, state: &AppState, tid: 
             state.text_font_family,
             state.text_bold,
             state.text_italic,
+            false,
+            0,
         ));
 
-    let x0 = ann.p1.0 as i32;
-    let y0 = ann.p1.1 as i32;
+    let x0 = if centered {
+        ann.p1.0 as i32 - (tw.max(24) as i32) / 2
+    } else {
+        ann.p1.0 as i32
+    };
+    let y0 = if centered {
+        ann.p1.1 as i32 - (th as i32) / 2
+    } else {
+        ann.p1.1 as i32
+    };
     let box_w = tw.max(24) + 12;
     let box_h = th + 8;
     let edit_box = Rect::new(x0 - 4, y0 - 4, box_w, box_h);
 
-    if edit_box.intersect(band).is_some() {
+    if angle_mdeg == 0 && edit_box.intersect(band).is_some() {
         fill_rounded_rect_clipped(scratch, band, edit_box, 4, 0x8818_1A1F);
         stroke_rounded_rect_clipped(scratch, band, edit_box, 4, 0xCCEA_580C);
     }

@@ -15,6 +15,10 @@ use shot_core::raster::blend_pixel;
 use shot_core::settings_bar::{
     render_settings_bar, BarVariant, SettingsBarState, SettingsHit, SettingsOutcome,
 };
+use shot_core::shortcuts::{
+    collect_shortcut_labels, render_shortcuts_window, ShortcutDialogState, ShortcutHit,
+    ShortcutOutcome,
+};
 use shot_core::{err, AppConfig, DefaultCaptureMode, FontFamily, Language};
 
 use super::dl::DynLib;
@@ -355,6 +359,8 @@ pub(super) fn composite_labels_freetype(
             font_family: FontFamily::Sans,
             bold: lbl.bold,
             italic: false,
+            angle_mdeg: 0,
+            centered: false,
             width: 0,
             height: 0,
             alpha: alloc::boxed::Box::new([]),
@@ -600,6 +606,239 @@ fn run_bar_dialog(cfg: &mut AppConfig, variant: BarVariant) -> Result<bool, i32>
                             && bar.select_mode_digit(cfg, (sym - 0x30) as u8)
                         {
                             needs_redraw = true;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        let _ = x_ungrab_kb(dpy, 0);
+        if !gc.is_null() {
+            let _ = x_free_gc(dpy, gc);
+        }
+        let _ = x_destroy_win(dpy, win);
+        let _ = x_close(dpy);
+        Ok(saved)
+    }
+}
+
+/// Opens the borderless Keyboard Shortcuts configuration window (`RustShot shortcut`) on Linux X11/XWayland.
+pub fn run_shortcuts_dialog(cfg: &mut AppConfig) -> Result<bool, i32> {
+    cfg.sync_shortcuts_from_hotkeys();
+    let x11 = DynLib::open_any(&[b"libX11.so.6\0", b"libX11.so\0"])?;
+
+    // SAFETY: Standard libX11 window & poll() event loop; all resources freed before return.
+    unsafe {
+        let x_open: XOpenDisplayFn = x11.symbol(b"XOpenDisplay\0")?;
+        let x_close: XCloseDisplayFn = x11.symbol(b"XCloseDisplay\0")?;
+        let x_screen: XDefaultScreenFn = x11.symbol(b"XDefaultScreen\0")?;
+        let x_root: XDefaultRootWindowFn = x11.symbol(b"XDefaultRootWindow\0")?;
+        let x_visual: XDefaultVisualFn = x11.symbol(b"XDefaultVisual\0")?;
+        let x_depth: XDefaultDepthFn = x11.symbol(b"XDefaultDepth\0")?;
+        let x_dw: XDisplayWidthFn = x11.symbol(b"XDisplayWidth\0")?;
+        let x_dh: XDisplayHeightFn = x11.symbol(b"XDisplayHeight\0")?;
+        let x_fd: XConnectionNumberFn = x11.symbol(b"XConnectionNumber\0")?;
+        let x_create_win: XCreateWindowFn = x11.symbol(b"XCreateWindow\0")?;
+        let x_map_raised: XMapRaisedFn = x11.symbol(b"XMapRaised\0")?;
+        let x_move_win: XMoveWindowFn = x11.symbol(b"XMoveWindow\0")?;
+        let x_destroy_win: XDestroyWindowFn = x11.symbol(b"XDestroyWindow\0")?;
+        let x_create_gc: XCreateGCFn = x11.symbol(b"XCreateGC\0")?;
+        let x_free_gc: XFreeGCFn = x11.symbol(b"XFreeGC\0")?;
+        let x_create_img: XCreateImageFn = x11.symbol(b"XCreateImage\0")?;
+        let x_put_img: XPutImageFn = x11.symbol(b"XPutImage\0")?;
+        let x_pending: XPendingFn = x11.symbol(b"XPending\0")?;
+        let x_next_ev: XNextEventFn = x11.symbol(b"XNextEvent\0")?;
+        let x_flush: XFlushFn = x11.symbol(b"XFlush\0")?;
+        let x_grab_kb: XGrabKeyboardFn = x11.symbol(b"XGrabKeyboard\0")?;
+        let x_ungrab_kb: XUngrabKeyboardFn = x11.symbol(b"XUngrabKeyboard\0")?;
+        let x_lookup_ks: XLookupKeysymFn = x11.symbol(b"XLookupKeysym\0")?;
+
+        let dpy = x_open(ptr::null());
+        if dpy.is_null() {
+            return Err(err::ERR_NO_DISPLAY);
+        }
+        let scr = x_screen(dpy);
+        let root = x_root(dpy);
+        let visual = x_visual(dpy, scr);
+        let depth = x_depth(dpy, scr);
+        let (w, h) = ShortcutDialogState::physical_size(1.0);
+        let sx = (x_dw(dpy, scr) - w as c_int).max(0) / 2;
+        let sy = (x_dh(dpy, scr) - h as c_int).max(0) / 2;
+
+        let mut attrs: XSetWindowAttributes = core::mem::zeroed();
+        attrs.override_redirect = 1;
+        attrs.event_mask =
+            EXPOSURE_MASK | KEY_PRESS_MASK | BUTTON_PRESS_MASK | BUTTON_RELEASE_MASK | POINTER_MOTION_MASK;
+
+        let win = x_create_win(
+            dpy,
+            root,
+            sx,
+            sy,
+            w,
+            h,
+            0,
+            depth,
+            1,
+            visual,
+            CW_OVERRIDE_REDIRECT | CW_EVENT_MASK,
+            &mut attrs,
+        );
+        let gc = x_create_gc(dpy, win, 0, ptr::null_mut());
+        super::x11::apply_x11_rounded_shape(dpy, win, w, h, 12);
+        let _ = x_map_raised(dpy, win);
+        let _ = x_grab_kb(dpy, win, 1, 1, 1, 0);
+
+        let mut st = ShortcutDialogState::new();
+        let mut buf = vec![0xFF18_1A1Fu32; (w as usize) * (h as usize)];
+        let mut needs_redraw = true;
+        let mut running = true;
+        let mut saved = false;
+        let mut dragging: Option<(i32, i32)> = None;
+        let fd = x_fd(dpy);
+
+        while running {
+            if needs_redraw {
+                render_shortcuts_window(&mut buf, w, h, &st, 1.0);
+                let labels = collect_shortcut_labels(cfg, &st, 1.0);
+                for lbl in &labels {
+                    let mut entry = TextGlyphEntry {
+                        text: String::from(lbl.text),
+                        font_size: 13,
+                        font_family: FontFamily::Sans,
+                        bold: lbl.bold,
+                        italic: false,
+                        angle_mdeg: 0,
+                        centered: false,
+                        width: 0,
+                        height: 0,
+                        alpha: alloc::boxed::Box::new([]),
+                    };
+                    rasterize_text_entry(&mut entry);
+                    if entry.width > 0 && entry.height > 0 {
+                        let gx0 = if lbl.centered {
+                            lbl.rect.x + ((lbl.rect.w as i32) - (entry.width as i32)) / 2
+                        } else {
+                            lbl.rect.x
+                        };
+                        let gy0 = lbl.rect.y + ((lbl.rect.h as i32) - (entry.height as i32)) / 2;
+                        let rgb = lbl.color & 0x00FF_FFFF;
+                        let gw = entry.width as usize;
+                        for row in 0..entry.height as i32 {
+                            let py = gy0 + row;
+                            if py < 0 || py >= h as i32 { continue; }
+                            let dst_row = (py as usize) * (w as usize);
+                            let src_row = (row as usize) * gw;
+                            for col in 0..entry.width as i32 {
+                                let px = gx0 + col;
+                                if px < lbl.rect.x || px >= lbl.rect.x + lbl.rect.w as i32 || px < 0 || px >= w as i32 {
+                                    continue;
+                                }
+                                let a = entry.alpha[src_row + col as usize] as u32;
+                                if a > 0 {
+                                    buf[dst_row + px as usize] =
+                                        blend_pixel(buf[dst_row + px as usize], (a << 24) | rgb);
+                                }
+                            }
+                        }
+                    }
+                }
+                let ximg = x_create_img(
+                    dpy,
+                    visual,
+                    depth as c_uint,
+                    ZPIXMAP,
+                    0,
+                    buf.as_mut_ptr().cast::<c_char>(),
+                    w,
+                    h,
+                    32,
+                    (w * 4) as c_int,
+                );
+                if !ximg.is_null() {
+                    let _ = x_put_img(dpy, win, gc, ximg, 0, 0, 0, 0, w, h);
+                    (*ximg).data = ptr::null_mut();
+                    if let Some(destroy) = (*ximg).f_destroy_image {
+                        let _ = destroy(ximg);
+                    }
+                }
+                let _ = x_flush(dpy);
+                needs_redraw = false;
+            }
+
+            if x_pending(dpy) == 0 {
+                let mut pfd = PollFd { fd, events: POLLIN, revents: 0 };
+                if poll(&mut pfd, 1, -1) < 0 {
+                    break;
+                }
+            }
+
+            while x_pending(dpy) > 0 {
+                let mut ev: XEvent = core::mem::zeroed();
+                let _ = x_next_ev(dpy, &mut ev);
+                match ev.ev_type {
+                    EV_EXPOSE => needs_redraw = true,
+                    EV_MOTION_NOTIFY => {
+                        let m = ev.motion;
+                        if let Some((ox, oy)) = dragging {
+                            let _ = x_move_win(dpy, win, m.x_root - ox, m.y_root - oy);
+                            let _ = x_flush(dpy);
+                        } else if st.handle_mouse_move(m.x, m.y, 1.0) {
+                            needs_redraw = true;
+                        }
+                    }
+                    EV_BUTTON_PRESS => {
+                        let b = ev.button;
+                        if b.button == 1 {
+                            if ShortcutDialogState::hit_test(b.x, b.y, 1.0) == ShortcutHit::Drag {
+                                dragging = Some((b.x, b.y));
+                                if st.listening.take().is_some() {
+                                    needs_redraw = true;
+                                }
+                            } else {
+                                match st.handle_click(b.x, b.y, 1.0, cfg) {
+                                    Some(ShortcutOutcome::Save) => {
+                                        saved = true;
+                                        running = false;
+                                        break;
+                                    }
+                                    Some(ShortcutOutcome::Cancel) => {
+                                        saved = false;
+                                        running = false;
+                                        break;
+                                    }
+                                    None => needs_redraw = true,
+                                }
+                            }
+                        }
+                    }
+                    EV_BUTTON_RELEASE => dragging = None,
+                    EV_KEY_PRESS => {
+                        let mut k = ev.key;
+                        let sym = x_lookup_ks(&mut k, 0);
+                        if sym == XK_ESCAPE {
+                            if st.listening.take().is_some() {
+                                needs_redraw = true;
+                            } else {
+                                saved = false;
+                                running = false;
+                                break;
+                            }
+                        } else if st.listening.is_some() {
+                            if let Some(name) = keysym_to_name(sym) {
+                                let ctrl = (k.state & CONTROL_MASK) != 0;
+                                let alt = (k.state & MOD1_MASK) != 0;
+                                let shift = (k.state & SHIFT_MASK) != 0;
+                                if st.assign_key(cfg, ctrl, alt, shift, name) {
+                                    needs_redraw = true;
+                                }
+                            }
+                        } else if sym == XK_RETURN {
+                            cfg.sync_hotkeys_from_shortcuts();
+                            saved = true;
+                            running = false;
+                            break;
                         }
                     }
                     _ => {}

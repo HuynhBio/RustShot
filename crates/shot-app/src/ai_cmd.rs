@@ -1,0 +1,267 @@
+//! CLI `RustShot ai [status | install [lite|standard|multilingual] | remove]` manager.
+//!
+//! Zero `std::fmt` macros; uses streaming HTTPS downloads (`PlatformBackend::download_url_to_file`)
+//! and chunked `shot_core::ai::Sha256` verification before renaming `.part` files into `models/`.
+
+use shot_core::ai::{
+    sha256_to_hex, AiProfile, Sha256, DICT_OCR_MULTI, DICT_OCR_VI_EN, MODEL_OCR_DET,
+    MODEL_OCR_REC_MULTI, MODEL_OCR_REC_VI_EN, MODEL_RMBG14, MODEL_U2NETP,
+};
+use shot_core::fmt_ascii::format_u64;
+use shot_core::AppConfig;
+use shot_platform::ai_exec::{
+    default_install_models_dir, file_exists_nonempty, find_model_file, find_ort_library,
+};
+use shot_platform::ort::{join_native_path, ort_library_filename};
+use shot_platform::PlatformBackend;
+
+use crate::cli::AiCliAction;
+
+#[cfg(windows)]
+use shot_platform::win32::io::{write_stderr, write_stdout};
+
+#[cfg(target_os = "linux")]
+use shot_platform::linux::io::{write_stderr, write_stdout};
+
+struct ModelAsset {
+    filename: &'static str,
+    url: &'static str,
+    /// Optional 64-char lowercase hex SHA-256 checksum (empty = verify non-empty only).
+    sha256_hex: &'static str,
+}
+
+fn assets_for_profile(profile: AiProfile) -> &'static [ModelAsset] {
+    const LITE: &[ModelAsset] = &[
+        ModelAsset {
+            filename: MODEL_U2NETP,
+            url: "https://github.com/danielgatis/rembg/releases/download/v0.0.0/u2netp.onnx",
+            sha256_hex: "",
+        },
+        ModelAsset {
+            filename: MODEL_OCR_DET,
+            url: "https://huggingface.co/monkt/paddleocr-onnx/resolve/main/detection/v5/det.onnx",
+            sha256_hex: "",
+        },
+        ModelAsset {
+            filename: MODEL_OCR_REC_VI_EN,
+            url: "https://huggingface.co/monkt/paddleocr-onnx/resolve/main/languages/latin/rec.onnx",
+            sha256_hex: "",
+        },
+        ModelAsset {
+            filename: DICT_OCR_VI_EN,
+            url: "https://huggingface.co/monkt/paddleocr-onnx/resolve/main/languages/latin/dict.txt",
+            sha256_hex: "",
+        },
+    ];
+    const STANDARD: &[ModelAsset] = &[
+        ModelAsset {
+            filename: MODEL_RMBG14,
+            url: "https://huggingface.co/briaai/RMBG-1.4/resolve/main/onnx/model_quantized.onnx",
+            sha256_hex: "",
+        },
+        ModelAsset {
+            filename: MODEL_OCR_DET,
+            url: "https://huggingface.co/monkt/paddleocr-onnx/resolve/main/detection/v5/det.onnx",
+            sha256_hex: "",
+        },
+        ModelAsset {
+            filename: MODEL_OCR_REC_VI_EN,
+            url: "https://huggingface.co/monkt/paddleocr-onnx/resolve/main/languages/latin/rec.onnx",
+            sha256_hex: "",
+        },
+        ModelAsset {
+            filename: DICT_OCR_VI_EN,
+            url: "https://huggingface.co/monkt/paddleocr-onnx/resolve/main/languages/latin/dict.txt",
+            sha256_hex: "",
+        },
+    ];
+    const MULTI: &[ModelAsset] = &[
+        ModelAsset {
+            filename: MODEL_RMBG14,
+            url: "https://huggingface.co/briaai/RMBG-1.4/resolve/main/onnx/model_quantized.onnx",
+            sha256_hex: "",
+        },
+        ModelAsset {
+            filename: MODEL_OCR_DET,
+            url: "https://huggingface.co/monkt/paddleocr-onnx/resolve/main/detection/v5/det.onnx",
+            sha256_hex: "",
+        },
+        ModelAsset {
+            filename: MODEL_OCR_REC_MULTI,
+            url: "https://huggingface.co/monkt/paddleocr-onnx/resolve/main/languages/chinese/rec.onnx",
+            sha256_hex: "",
+        },
+        ModelAsset {
+            filename: DICT_OCR_MULTI,
+            url: "https://huggingface.co/monkt/paddleocr-onnx/resolve/main/languages/chinese/dict.txt",
+            sha256_hex: "",
+        },
+    ];
+    match profile {
+        AiProfile::Lite => LITE,
+        AiProfile::Standard => STANDARD,
+        AiProfile::Multilingual => MULTI,
+    }
+}
+
+fn print_status_line(label: &[u8], found: Option<&str>) {
+    let _ = write_stdout(b"  ");
+    let _ = write_stdout(label);
+    if let Some(p) = found {
+        let _ = write_stdout(b": [OK] ");
+        let _ = write_stdout(p.as_bytes());
+        let _ = write_stdout(b"\n");
+    } else {
+        let _ = write_stdout(b": [MISSING]\n");
+    }
+}
+
+fn verify_file_sha256(path: &str, expected_hex: &str) -> bool {
+    use std::io::Read;
+    let Ok(mut f) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 65_536];
+    let mut total = 0u64;
+    loop {
+        match f.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                total += n as u64;
+                hasher.update(&buf[..n]);
+            }
+            Err(_) => return false,
+        }
+    }
+    if total == 0 {
+        return false;
+    }
+    if expected_hex.is_empty() {
+        return true;
+    }
+    let hex = sha256_to_hex(&hasher.finalize());
+    hex.as_slice() == expected_hex.as_bytes()
+}
+
+/// Executes `RustShot ai status | install [profile] | remove` and returns process exit code.
+pub fn run_ai_command(
+    backend: &impl PlatformBackend,
+    action: AiCliAction,
+    cfg: &AppConfig,
+) -> i32 {
+    let install_dir = default_install_models_dir(&cfg.ai, cfg.portable);
+    match action {
+        AiCliAction::Status => {
+            let _ = write_stdout(b"RustShot CPU AI Status\n");
+            let _ = write_stdout(b"  models_dir : ");
+            let _ = write_stdout(install_dir.as_bytes());
+            let _ = write_stdout(b"\n  ai_profile : ");
+            let _ = write_stdout(cfg.ai.profile.as_str().as_bytes());
+            let _ = write_stdout(b"\n  bg_engine  : ");
+            let _ = write_stdout(cfg.ai.bg_engine.as_str().as_bytes());
+            let _ = write_stdout(b"\n  ocr_engine : ");
+            let _ = write_stdout(cfg.ai.ocr_engine.as_str().as_bytes());
+            let _ = write_stdout(b"\n\nInstalled Runtime & Models:\n");
+            print_status_line(
+                ort_library_filename().as_bytes(),
+                find_ort_library(&cfg.ai).as_deref(),
+            );
+            for name in [
+                MODEL_U2NETP,
+                MODEL_RMBG14,
+                MODEL_OCR_DET,
+                MODEL_OCR_REC_VI_EN,
+                DICT_OCR_VI_EN,
+                MODEL_OCR_REC_MULTI,
+                DICT_OCR_MULTI,
+            ] {
+                print_status_line(name.as_bytes(), find_model_file(&cfg.ai, name).as_deref());
+            }
+            #[cfg(windows)]
+            let _ = write_stdout(b"  Windows Native OCR (WinRT): [OK] Built-in fallback\n");
+            0
+        }
+        AiCliAction::Install(profile_opt) => {
+            let profile = profile_opt.unwrap_or(cfg.ai.profile);
+            if std::fs::create_dir_all(&install_dir).is_err() {
+                let _ = write_stderr(b"error: cannot create models directory\n");
+                return 1;
+            }
+            let _ = write_stdout(b"Installing RustShot CPU AI pack [");
+            let _ = write_stdout(profile.as_str().as_bytes());
+            let _ = write_stdout(b"] into: ");
+            let _ = write_stdout(install_dir.as_bytes());
+            let _ = write_stdout(b"\n");
+
+            let mut failed = false;
+            for asset in assets_for_profile(profile) {
+                let dest = join_native_path(&install_dir, asset.filename);
+                if file_exists_nonempty(&dest) {
+                    let _ = write_stdout(b"  [SKIP] ");
+                    let _ = write_stdout(asset.filename.as_bytes());
+                    let _ = write_stdout(b" (already present)\n");
+                    continue;
+                }
+                let mut part = dest.clone();
+                part.push_str(".part");
+                let _ = write_stdout(b"  [GET]  ");
+                let _ = write_stdout(asset.filename.as_bytes());
+                let _ = write_stdout(b" ... ");
+                let mut last_mb = 0u64;
+                let dl = backend.download_url_to_file(asset.url, &part, &mut |done, _total| {
+                    let mb = done / (1024 * 1024);
+                    if mb > last_mb {
+                        last_mb = mb;
+                        let mut nb = [0u8; 20];
+                        let _ = write_stdout(format_u64(mb, &mut nb));
+                        let _ = write_stdout(b"MB ");
+                    }
+                });
+                if dl.is_ok() && verify_file_sha256(&part, asset.sha256_hex) {
+                    let _ = std::fs::rename(&part, &dest);
+                    let _ = write_stdout(b"OK\n");
+                } else {
+                    let _ = std::fs::remove_file(&part);
+                    let _ = write_stdout(b"FAILED\n");
+                    failed = true;
+                }
+            }
+            if find_ort_library(&cfg.ai).is_none() {
+                let _ = write_stdout(b"\nNote: Place ");
+                let _ = write_stdout(ort_library_filename().as_bytes());
+                let _ = write_stdout(b" (ONNX Runtime v1.17+) inside:\n  ");
+                let _ = write_stdout(install_dir.as_bytes());
+                let _ = write_stdout(b"\n");
+            }
+            if failed { 1 } else { 0 }
+        }
+        AiCliAction::Remove => {
+            let mut removed = 0u64;
+            for name in [
+                ort_library_filename(),
+                MODEL_U2NETP,
+                MODEL_RMBG14,
+                MODEL_OCR_DET,
+                MODEL_OCR_REC_VI_EN,
+                DICT_OCR_VI_EN,
+                MODEL_OCR_REC_MULTI,
+                DICT_OCR_MULTI,
+            ] {
+                let p = join_native_path(&install_dir, name);
+                if std::fs::remove_file(&p).is_ok() {
+                    removed += 1;
+                }
+            }
+            let _ = std::fs::remove_dir(&install_dir);
+            let mut nb = [0u8; 20];
+            let _ = write_stdout(b"Removed ");
+            let _ = write_stdout(format_u64(removed, &mut nb));
+            let _ = write_stdout(b" AI files from ");
+            let _ = write_stdout(install_dir.as_bytes());
+            let _ = write_stdout(b"\n");
+            0
+        }
+    }
+}
+

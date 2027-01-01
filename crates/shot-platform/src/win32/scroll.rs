@@ -52,7 +52,7 @@ const BORDER_PX: i32 = 2;
 const KEY_MAGENTA: u32 = 0x00FF_00FF;
 const COL_ORANGE_REF: u32 = 0x000C_58EA;
 const TIMER_ID: usize = 2;
-const SCROLL_STEP_MS: u32 = 280;
+const SCROLL_STEP_MS: u32 = 150;
 const HTCLIENT: LRESULT = 1;
 const HTCAPTION: LRESULT = 2;
 
@@ -62,6 +62,7 @@ struct ScrollCtx {
     bar: ScrollBarState,
     bar_buf: Vec<u32>,
     stale_ticks: u32,
+    auto_tick_div: u8,
     save_requested: bool,
     cancelled: bool,
 }
@@ -233,10 +234,21 @@ unsafe extern "system" fn bar_wnd_proc(
             let x = (lparam & 0xFFFF) as i16 as i32;
             let y = ((lparam >> 16) & 0xFFFF) as i16 as i32;
             match ScrollBarState::hit_test(x, y) {
-                ScrollBarHit::ToggleAuto => {
-                    ctx.bar.auto_scroll = !ctx.bar.auto_scroll;
-                    ctx.stale_ticks = 0;
-                    InvalidateRect(hwnd, ptr::null(), 0);
+                ScrollBarHit::SetAuto => {
+                    if !ctx.bar.auto_scroll {
+                        ctx.bar.auto_scroll = true;
+                        ctx.stale_ticks = 0;
+                        ctx.auto_tick_div = 0;
+                        send_wheel_down(ctx.region);
+                        InvalidateRect(hwnd, ptr::null(), 0);
+                    }
+                }
+                ScrollBarHit::SetManual => {
+                    if ctx.bar.auto_scroll {
+                        ctx.bar.auto_scroll = false;
+                        ctx.stale_ticks = 0;
+                        InvalidateRect(hwnd, ptr::null(), 0);
+                    }
                 }
                 ScrollBarHit::Save => {
                     ctx.save_requested = true;
@@ -263,7 +275,7 @@ unsafe extern "system" fn bar_wnd_proc(
                     StitchOutcome::EndOfScroll => {
                         if ctx.bar.auto_scroll {
                             ctx.stale_ticks += 1;
-                            if ctx.stale_ticks >= 2 {
+                            if ctx.stale_ticks >= 4 {
                                 ctx.save_requested = true;
                                 PostQuitMessage(0);
                                 return 0;
@@ -278,7 +290,10 @@ unsafe extern "system" fn bar_wnd_proc(
                 }
             }
             if ctx.bar.auto_scroll {
-                send_wheel_down(ctx.region);
+                ctx.auto_tick_div = ctx.auto_tick_div.wrapping_add(1);
+                if (ctx.auto_tick_div & 1) == 0 {
+                    send_wheel_down(ctx.region);
+                }
             }
             InvalidateRect(hwnd, ptr::null(), 0);
             0
@@ -320,10 +335,12 @@ pub fn run_scroll_capture(region: Rect) -> Result<Option<RawImage>, i32> {
 
     let mut ctx = ScrollCtx {
         region,
-        bar: ScrollBarState::new(true, stitcher.total_height().max(region.h)),
+        // Start in Manual mode so the user can immediately scroll by hand OR click AUTO.
+        bar: ScrollBarState::new(false, stitcher.total_height().max(region.h)),
         stitcher: Some(stitcher),
         bar_buf: vec![0xFF18_1A1Fu32; (SCROLL_BAR_W as usize) * (SCROLL_BAR_H as usize)],
         stale_ticks: 0,
+        auto_tick_div: 0,
         save_requested: false,
         cancelled: false,
     };
@@ -417,8 +434,7 @@ pub fn run_scroll_capture(region: Rect) -> Result<Option<RawImage>, i32> {
         ShowWindow(hwnd_bar, SW_SHOWNOACTIVATE);
         InvalidateRect(hwnd_bar, ptr::null(), 0);
 
-        // Kick off first auto-scroll notch immediately, then capture + scroll on timer.
-        send_wheel_down(region);
+        // Start responsive capture timer (Manual scroll listens immediately; AUTO button starts auto-scroll).
         SetTimer(hwnd_bar, TIMER_ID, SCROLL_STEP_MS, None);
 
         let mut msg: MSG = core::mem::zeroed();

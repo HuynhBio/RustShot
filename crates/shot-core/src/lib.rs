@@ -3,6 +3,7 @@
 
 extern crate alloc;
 
+pub mod ai;
 pub mod annotation;
 pub mod compositor;
 pub mod dirty;
@@ -15,14 +16,17 @@ pub mod raster;
 pub mod rec_ui;
 pub mod scroll;
 pub mod settings_bar;
+pub mod shortcuts;
 pub mod state;
 pub mod theme;
 pub mod toolbar;
 
 use alloc::boxed::Box;
 
+pub use ai::{AiConfig, AiProfile, BgEnginePref, OcrEnginePref};
 pub use annotation::{Annotation, AnnotationStore, FontFamily, TextGlyphEntry, ToolKind};
 pub use dirty::{DirtyRegion, SCRATCH_BUF_PIXELS};
+pub use filter::BgRemoveMode;
 pub use ini::{AppConfig, DefaultCaptureMode, Language};
 pub use state::{AppState, CursorKind, KeyCode, Modifiers, OverlayAction, OverlayConfig, ResizeHandle};
 pub use toolbar::ToolbarButton;

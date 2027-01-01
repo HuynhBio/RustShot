@@ -4,6 +4,7 @@
 //!
 //! Avoids `std::fmt` / `println!` / `eprintln!` completely to keep binary size minimal.
 
+mod ai_cmd;
 mod cli;
 mod pin;
 
@@ -11,7 +12,7 @@ use cli::{parse_args, usage_bytes, CliOptions, Command, VERSION_BYTES};
 use shot_core::filter::detect_window_rects;
 use shot_core::fmt_ascii::format_i32;
 use shot_core::ini::{format_timestamp_filename, AppConfig};
-use shot_core::raster::bake_annotations_for_export;
+use shot_core::raster::bake_export_with_mask;
 use shot_core::rec_ui::RecordFormat;
 use shot_core::{AppState, DefaultCaptureMode, OverlayAction, OverlayConfig, RawImage, Rect};
 use shot_platform::io::{sleep_ms, write_file_bytes, write_stderr, write_stdout};
@@ -315,6 +316,25 @@ fn run() -> i32 {
                 }
             }
         }
+        Command::Shortcuts => {
+            let mut edit_cfg = cfg.clone();
+            edit_cfg.language = active_lang;
+            match backend.run_shortcuts_dialog(&mut edit_cfg) {
+                Ok(true) => {
+                    if let Err(code) = save_app_config(&edit_cfg) {
+                        write_err_code(b"error: save config failed: ", code);
+                        return 1;
+                    }
+                    0
+                }
+                Ok(false) => 0,
+                Err(code) => {
+                    write_err_code(b"error: shortcuts dialog failed: ", code);
+                    1
+                }
+            }
+        }
+        Command::Ai(action) => ai_cmd::run_ai_command(&backend, action, &cfg),
         Command::Gui => {
             // Enumerate visible windows BEFORE opening the overlay so hover-to-select snaps cleanly.
             let raw_windows = backend.enumerate_windows();
@@ -350,6 +370,9 @@ fn run() -> i32 {
                 language: active_lang,
             };
             let mut state = AppState::with_config(ovl_cfg, bg.width, bg.height);
+            state.shortcuts = cfg.shortcuts.clone();
+            state.ai_config = cfg.ai.clone();
+            state.ai_bg_available = backend.has_ai_bg_model(&cfg.ai);
             state.set_window_rects(local_windows);
             state.active_color = cfg.default_color;
             state.thickness = cfg.default_thickness;
@@ -368,13 +391,28 @@ fn run() -> i32 {
                 save_last_region(&cfg, last);
             }
 
+            let cached_mask = |rect: Rect| -> Option<&shot_core::filter::BgRemoveMask> {
+                if state.bg_remove_mode.is_active() && state.bg_remove_cache_rect == Some(rect) {
+                    Some(&state.bg_remove_mask)
+                } else {
+                    None
+                }
+            };
+
             match action {
                 OverlayAction::Cancel => 0,
                 OverlayAction::Save(rect) => {
-                    if state.store.is_empty() {
+                    if state.store.is_empty() && !state.bg_remove_mode.is_active() {
                         export_capture(&backend, bg, rect, &opts, &cfg, false)
                     } else {
-                        let baked = bake_annotations_for_export(&bg, rect, &state.store);
+                        let baked = bake_export_with_mask(
+                            &bg,
+                            rect,
+                            &state.store,
+                            state.bg_remove_mode,
+                            state.bg_remove_tolerance,
+                            cached_mask(rect),
+                        );
                         drop(bg);
                         let full = baked.full_rect();
                         export_capture(&backend, baked, full, &opts, &cfg, false)
@@ -393,27 +431,49 @@ fn run() -> i32 {
                     save_opts.path = Some(chosen);
                     save_opts.clipboard = false;
                     save_opts.raw_stdout = false;
-                    if state.store.is_empty() {
+                    if state.store.is_empty() && !state.bg_remove_mode.is_active() {
                         export_capture(&backend, bg, rect, &save_opts, &cfg, false)
                     } else {
-                        let baked = bake_annotations_for_export(&bg, rect, &state.store);
+                        let baked = bake_export_with_mask(
+                            &bg,
+                            rect,
+                            &state.store,
+                            state.bg_remove_mode,
+                            state.bg_remove_tolerance,
+                            cached_mask(rect),
+                        );
                         drop(bg);
                         let full = baked.full_rect();
                         export_capture(&backend, baked, full, &save_opts, &cfg, false)
                     }
                 }
                 OverlayAction::Copy(rect) => {
-                    if state.store.is_empty() {
+                    if state.store.is_empty() && !state.bg_remove_mode.is_active() {
                         export_capture(&backend, bg, rect, &opts, &cfg, true)
                     } else {
-                        let baked = bake_annotations_for_export(&bg, rect, &state.store);
+                        let baked = bake_export_with_mask(
+                            &bg,
+                            rect,
+                            &state.store,
+                            state.bg_remove_mode,
+                            state.bg_remove_tolerance,
+                            cached_mask(rect),
+                        );
                         drop(bg);
                         let full = baked.full_rect();
                         export_capture(&backend, baked, full, &opts, &cfg, true)
                     }
                 }
                 OverlayAction::Pin(rect) => {
-                    if let Err(code) = pin::open_pinned_region(&backend, bg, rect, &state.store) {
+                    if let Err(code) = pin::open_pinned_region(
+                        &backend,
+                        bg,
+                        rect,
+                        &state.store,
+                        state.bg_remove_mode,
+                        state.bg_remove_tolerance,
+                        cached_mask(rect),
+                    ) {
                         write_err_code(b"error: pin window failed: ", code);
                         return 1;
                     }
@@ -488,10 +548,17 @@ fn run() -> i32 {
                     }
                 }
                 OverlayAction::Upload(rect) => {
-                    let png = if state.store.is_empty() {
+                    let png = if state.store.is_empty() && !state.bg_remove_mode.is_active() {
                         backend.encode_png(&bg, rect)
                     } else {
-                        let baked = bake_annotations_for_export(&bg, rect, &state.store);
+                        let baked = bake_export_with_mask(
+                            &bg,
+                            rect,
+                            &state.store,
+                            state.bg_remove_mode,
+                            state.bg_remove_tolerance,
+                            cached_mask(rect),
+                        );
                         backend.encode_png(&baked, baked.full_rect())
                     };
                     drop(bg);
@@ -522,10 +589,17 @@ fn run() -> i32 {
                     }
                 }
                 OverlayAction::OpenExternal(rect) => {
-                    let png = if state.store.is_empty() {
+                    let png = if state.store.is_empty() && !state.bg_remove_mode.is_active() {
                         backend.encode_png(&bg, rect)
                     } else {
-                        let baked = bake_annotations_for_export(&bg, rect, &state.store);
+                        let baked = bake_export_with_mask(
+                            &bg,
+                            rect,
+                            &state.store,
+                            state.bg_remove_mode,
+                            state.bg_remove_tolerance,
+                            cached_mask(rect),
+                        );
                         backend.encode_png(&baked, baked.full_rect())
                     };
                     drop(bg);

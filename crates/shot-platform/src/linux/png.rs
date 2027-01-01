@@ -14,6 +14,7 @@ use super::dl::DynLib;
 
 const PNG_LIBPNG_VER_STRING: &[u8] = b"1.6.0\0";
 const PNG_COLOR_TYPE_RGB: c_int = 2;
+const PNG_COLOR_TYPE_RGBA: c_int = 6;
 const PNG_INTERLACE_NONE: c_int = 0;
 const PNG_COMPRESSION_TYPE_DEFAULT: c_int = 0;
 const PNG_FILTER_TYPE_DEFAULT: c_int = 0;
@@ -118,7 +119,19 @@ pub fn encode_png(img: &RawImage, crop: Rect) -> Result<Vec<u8>, i32> {
         let mut ctx = WriteCtx {
             out: Vec::with_capacity((crop.w as usize) * (crop.h as usize) / 2),
         };
-        let mut row_rgb = vec![0u8; (crop.w as usize) * 3];
+        let stride = img.width as usize;
+        let mut has_alpha = false;
+        'alpha_scan: for y in 0..crop.h {
+            let src_row_start = ((crop.y as usize) + (y as usize)) * stride + (crop.x as usize);
+            for &px in &img.pixels[src_row_start..src_row_start + (crop.w as usize)] {
+                if (px >> 24) < 0xFF {
+                    has_alpha = true;
+                    break 'alpha_scan;
+                }
+            }
+        }
+        let channels = if has_alpha { 4usize } else { 3usize };
+        let mut row_buf = vec![0u8; (crop.w as usize) * channels];
 
         // Install libpng longjmp error recovery so internal errors return `Err` instead of aborting.
         if let Some(set_lj) = set_longjmp {
@@ -142,7 +155,11 @@ pub fn encode_png(img: &RawImage, crop: Rect) -> Result<Vec<u8>, i32> {
             crop.w,
             crop.h,
             8,
-            PNG_COLOR_TYPE_RGB,
+            if has_alpha {
+                PNG_COLOR_TYPE_RGBA
+            } else {
+                PNG_COLOR_TYPE_RGB
+            },
             PNG_INTERLACE_NONE,
             PNG_COMPRESSION_TYPE_DEFAULT,
             PNG_FILTER_TYPE_DEFAULT,
@@ -150,20 +167,33 @@ pub fn encode_png(img: &RawImage, crop: Rect) -> Result<Vec<u8>, i32> {
 
         write_info(png_ptr, info_ptr);
 
-        let stride = img.width as usize;
         for y in 0..crop.h {
             let src_row_start = ((crop.y as usize) + (y as usize)) * stride + (crop.x as usize);
             let src_slice = &img.pixels[src_row_start..src_row_start + (crop.w as usize)];
-            for (x, &px) in src_slice.iter().enumerate() {
-                let b = (px & 0xFF) as u8;
-                let g = ((px >> 8) & 0xFF) as u8;
-                let r = ((px >> 16) & 0xFF) as u8;
-                let o = x * 3;
-                row_rgb[o] = r;
-                row_rgb[o + 1] = g;
-                row_rgb[o + 2] = b;
+            if has_alpha {
+                for (x, &px) in src_slice.iter().enumerate() {
+                    let b = (px & 0xFF) as u8;
+                    let g = ((px >> 8) & 0xFF) as u8;
+                    let r = ((px >> 16) & 0xFF) as u8;
+                    let a = ((px >> 24) & 0xFF) as u8;
+                    let o = x * 4;
+                    row_buf[o] = r;
+                    row_buf[o + 1] = g;
+                    row_buf[o + 2] = b;
+                    row_buf[o + 3] = a;
+                }
+            } else {
+                for (x, &px) in src_slice.iter().enumerate() {
+                    let b = (px & 0xFF) as u8;
+                    let g = ((px >> 8) & 0xFF) as u8;
+                    let r = ((px >> 16) & 0xFF) as u8;
+                    let o = x * 3;
+                    row_buf[o] = r;
+                    row_buf[o + 1] = g;
+                    row_buf[o + 2] = b;
+                }
             }
-            write_row(png_ptr, row_rgb.as_ptr());
+            write_row(png_ptr, row_buf.as_ptr());
         }
 
         write_end(png_ptr, info_ptr);

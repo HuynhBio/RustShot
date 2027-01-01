@@ -13,6 +13,10 @@ use core::ptr;
 use shot_core::settings_bar::{
     render_settings_bar, BarVariant, SettingsBarState, SettingsHit, SettingsOutcome,
 };
+use shot_core::shortcuts::{
+    collect_shortcut_labels, render_shortcuts_window, ShortcutDialogState, ShortcutHit,
+    ShortcutOutcome,
+};
 use shot_core::{err, AppConfig, DefaultCaptureMode, Language};
 use windows_sys::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
@@ -486,6 +490,335 @@ fn run_bar_dialog(cfg: &mut AppConfig, variant: BarVariant) -> Result<bool, i32>
             DeleteObject(font_bold);
         }
 
+        Ok(ctx.saved)
+    }
+}
+
+const SHORTCUTS_CLASS_W: &[u16] = &[
+    b'R' as u16,
+    b'S' as u16,
+    b'S' as u16,
+    b'h' as u16,
+    b'o' as u16,
+    b'r' as u16,
+    b't' as u16,
+    b'c' as u16,
+    b'u' as u16,
+    b't' as u16,
+    0,
+];
+
+struct ShortcutCtx<'a> {
+    cfg: &'a mut AppConfig,
+    st: ShortcutDialogState,
+    saved: bool,
+    dpi_scale: f32,
+    w: u32,
+    h: u32,
+    buf: Vec<u32>,
+    font_reg: HFONT,
+    font_bold: HFONT,
+}
+
+unsafe fn paint_shortcuts(hwnd: HWND, ctx: &mut ShortcutCtx<'_>) {
+    render_shortcuts_window(&mut ctx.buf, ctx.w, ctx.h, &ctx.st, ctx.dpi_scale);
+
+    let mut ps: PAINTSTRUCT = core::mem::zeroed();
+    let hdc = BeginPaint(hwnd, &mut ps);
+    if hdc.is_null() {
+        return;
+    }
+
+    let mem_dc = CreateCompatibleDC(hdc);
+    let bmp = if !mem_dc.is_null() {
+        CreateCompatibleBitmap(hdc, ctx.w as i32, ctx.h as i32)
+    } else {
+        ptr::null_mut()
+    };
+
+    if !mem_dc.is_null() && !bmp.is_null() {
+        let old_bmp = SelectObject(mem_dc, bmp);
+        let mut bmi: BITMAPINFO = core::mem::zeroed();
+        bmi.bmiHeader = BITMAPINFOHEADER {
+            biSize: core::mem::size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: ctx.w as i32,
+            biHeight: -(ctx.h as i32),
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB,
+            biSizeImage: 0,
+            biXPelsPerMeter: 0,
+            biYPelsPerMeter: 0,
+            biClrUsed: 0,
+            biClrImportant: 0,
+        };
+        SetDIBitsToDevice(
+            mem_dc,
+            0,
+            0,
+            ctx.w,
+            ctx.h,
+            0,
+            0,
+            0,
+            ctx.h,
+            ctx.buf.as_ptr().cast::<c_void>(),
+            &bmi,
+            DIB_RGB_COLORS,
+        );
+
+        SetBkMode(mem_dc, TRANSPARENT as i32);
+        let labels = collect_shortcut_labels(ctx.cfg, &ctx.st, ctx.dpi_scale);
+        let mut wide: Vec<u16> = Vec::with_capacity(64);
+        for lbl in labels {
+            let font = if lbl.bold { ctx.font_bold } else { ctx.font_reg };
+            if !font.is_null() {
+                SelectObject(mem_dc, font);
+            }
+            SetTextColor(mem_dc, argb_to_colorref(lbl.color));
+            wide.clear();
+            wide.extend(lbl.text.encode_utf16());
+            let mut rc = RECT {
+                left: lbl.rect.x,
+                top: lbl.rect.y,
+                right: lbl.rect.x + lbl.rect.w as i32,
+                bottom: lbl.rect.y + lbl.rect.h as i32,
+            };
+            let align = if lbl.centered { DT_CENTER } else { DT_LEFT };
+            DrawTextW(
+                mem_dc,
+                wide.as_ptr(),
+                wide.len() as i32,
+                &mut rc,
+                align | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+            );
+        }
+
+        BitBlt(hdc, 0, 0, ctx.w as i32, ctx.h as i32, mem_dc, 0, 0, SRCCOPY);
+        SelectObject(mem_dc, old_bmp);
+    }
+
+    if !bmp.is_null() {
+        DeleteObject(bmp);
+    }
+    if !mem_dc.is_null() {
+        DeleteDC(mem_dc);
+    }
+    EndPaint(hwnd, &ps);
+}
+
+unsafe extern "system" fn shortcuts_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if msg == WM_NCCREATE {
+        let cs = &*(lparam as *const CREATESTRUCTW);
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, cs.lpCreateParams as isize);
+        return DefWindowProcW(hwnd, msg, wparam, lparam);
+    }
+    let ptr_val = GetWindowLongPtrW(hwnd, GWLP_USERDATA);
+    if ptr_val == 0 {
+        return DefWindowProcW(hwnd, msg, wparam, lparam);
+    }
+    let ctx = &mut *(ptr_val as *mut ShortcutCtx<'_>);
+
+    match msg {
+        WM_ERASEBKGND => 1,
+        WM_PAINT => {
+            paint_shortcuts(hwnd, ctx);
+            0
+        }
+        WM_NCHITTEST => {
+            let sx = (lparam & 0xFFFF) as i16 as i32;
+            let sy = ((lparam >> 16) & 0xFFFF) as i16 as i32;
+            let mut wr: RECT = core::mem::zeroed();
+            GetWindowRect(hwnd, &mut wr);
+            if ShortcutDialogState::hit_test(sx - wr.left, sy - wr.top, ctx.dpi_scale)
+                == ShortcutHit::Drag
+            {
+                HTCAPTION
+            } else {
+                HTCLIENT
+            }
+        }
+        WM_SETCURSOR => {
+            let idc = if ctx.st.hovered.is_some() {
+                IDC_HAND
+            } else {
+                IDC_ARROW
+            };
+            let hcur = LoadCursorW(ptr::null_mut(), idc);
+            if !hcur.is_null() {
+                SetCursor(hcur);
+            }
+            1
+        }
+        WM_MOUSEMOVE => {
+            let x = (lparam & 0xFFFF) as i16 as i32;
+            let y = ((lparam >> 16) & 0xFFFF) as i16 as i32;
+            if ctx.st.handle_mouse_move(x, y, ctx.dpi_scale) {
+                InvalidateRect(hwnd, ptr::null(), 0);
+            }
+            0
+        }
+        WM_MOUSELEAVE => {
+            if ctx.st.hovered.take().is_some() {
+                InvalidateRect(hwnd, ptr::null(), 0);
+            }
+            0
+        }
+        WM_LBUTTONDOWN => {
+            let x = (lparam & 0xFFFF) as i16 as i32;
+            let y = ((lparam >> 16) & 0xFFFF) as i16 as i32;
+            match ctx.st.handle_click(x, y, ctx.dpi_scale, ctx.cfg) {
+                Some(ShortcutOutcome::Save) => {
+                    ctx.saved = true;
+                    PostQuitMessage(0);
+                }
+                Some(ShortcutOutcome::Cancel) => {
+                    ctx.saved = false;
+                    PostQuitMessage(0);
+                }
+                None => {
+                    InvalidateRect(hwnd, ptr::null(), 0);
+                }
+            }
+            0
+        }
+        WM_KEYDOWN | WM_SYSKEYDOWN => {
+            let vk = wparam as u16;
+            if vk == VK_ESCAPE {
+                if ctx.st.listening.take().is_some() {
+                    InvalidateRect(hwnd, ptr::null(), 0);
+                } else {
+                    ctx.saved = false;
+                    PostQuitMessage(0);
+                }
+                return 0;
+            }
+            if ctx.st.listening.is_some() {
+                if let Some(name) = vk_to_key_name(vk) {
+                    let ctrl = (GetKeyState(VK_CONTROL as i32) as u16 & 0x8000) != 0;
+                    let alt = (GetKeyState(VK_MENU as i32) as u16 & 0x8000) != 0;
+                    let shift = (GetKeyState(VK_SHIFT as i32) as u16 & 0x8000) != 0;
+                    if ctx.st.assign_key(ctx.cfg, ctrl, alt, shift, name) {
+                        InvalidateRect(hwnd, ptr::null(), 0);
+                    }
+                }
+                return 0;
+            }
+            if vk == VK_RETURN {
+                ctx.cfg.sync_hotkeys_from_shortcuts();
+                ctx.saved = true;
+                PostQuitMessage(0);
+            }
+            0
+        }
+        WM_CLOSE => {
+            ctx.saved = false;
+            PostQuitMessage(0);
+            0
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+/// Opens the native Keyboard Shortcuts configuration window (`RustShot shortcut`) on Windows.
+pub fn run_shortcuts_dialog(cfg: &mut AppConfig) -> Result<bool, i32> {
+    cfg.sync_shortcuts_from_hotkeys();
+    let monitors = enumerate_monitors();
+    let dpi_scale = monitors
+        .iter()
+        .find(|m| m.primary)
+        .or_else(|| monitors.first())
+        .map_or(1.0f32, |m| (m.scale_milli as f32 / 1000.0).clamp(1.0, 4.0));
+    let (w, h) = ShortcutDialogState::physical_size(dpi_scale);
+
+    // SAFETY: Standard Win32 window + GDI lifecycle; all handles freed before return.
+    unsafe {
+        let hinstance: HINSTANCE = GetModuleHandleW(ptr::null());
+        let wc = WNDCLASSW {
+            style: 0,
+            lpfnWndProc: Some(shortcuts_wnd_proc),
+            cbClsExtra: 0,
+            cbWndExtra: 0,
+            hInstance: hinstance,
+            hIcon: ptr::null_mut(),
+            hCursor: LoadCursorW(ptr::null_mut(), IDC_ARROW),
+            hbrBackground: ptr::null_mut(),
+            lpszMenuName: ptr::null(),
+            lpszClassName: SHORTCUTS_CLASS_W.as_ptr(),
+        };
+        RegisterClassW(&wc);
+
+        let font_h = -((13.0 * dpi_scale + 0.5) as i32);
+        let face: [u16; 9] = [
+            b'S' as u16, b'e' as u16, b'g' as u16, b'o' as u16, b'e' as u16, b' ' as u16,
+            b'U' as u16, b'I' as u16, 0,
+        ];
+        let font_reg = CreateFontW(font_h, 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, face.as_ptr());
+        let font_bold = CreateFontW(font_h, 0, 0, 0, 600, 0, 0, 0, 1, 0, 0, 5, 0, face.as_ptr());
+
+        let mut ctx = ShortcutCtx {
+            cfg,
+            st: ShortcutDialogState::new(),
+            saved: false,
+            dpi_scale,
+            w,
+            h,
+            buf: vec![0xFF18_1A1Fu32; (w as usize) * (h as usize)],
+            font_reg,
+            font_bold,
+        };
+
+        let sx = (GetSystemMetrics(SM_CXSCREEN) - w as i32).max(0) / 2;
+        let sy = (GetSystemMetrics(SM_CYSCREEN) - h as i32).max(0) / 2;
+        let empty = [0u16; 1];
+
+        let hwnd = CreateWindowExW(
+            WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
+            SHORTCUTS_CLASS_W.as_ptr(),
+            empty.as_ptr(),
+            WS_POPUP | WS_VISIBLE,
+            sx,
+            sy,
+            w as i32,
+            h as i32,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            hinstance,
+            (&mut ctx as *mut ShortcutCtx<'_>).cast::<c_void>(),
+        );
+        if hwnd.is_null() {
+            if !font_reg.is_null() { DeleteObject(font_reg); }
+            if !font_bold.is_null() { DeleteObject(font_bold); }
+            UnregisterClassW(SHORTCUTS_CLASS_W.as_ptr(), hinstance);
+            return Err(err::ERR_CAPTURE_FAILED);
+        }
+
+        let corner = (24.0 * dpi_scale + 0.5) as i32;
+        let rgn = CreateRoundRectRgn(0, 0, w as i32 + 1, h as i32 + 1, corner, corner);
+        if !rgn.is_null() && SetWindowRgn(hwnd, rgn, 1) == 0 {
+            DeleteObject(rgn);
+        }
+
+        ShowWindow(hwnd, SW_SHOW);
+        SetForegroundWindow(hwnd);
+        SetFocus(hwnd);
+        InvalidateRect(hwnd, ptr::null(), 0);
+
+        let mut msg: MSG = core::mem::zeroed();
+        while GetMessageW(&mut msg, ptr::null_mut(), 0, 0) > 0 {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+
+        DestroyWindow(hwnd);
+        UnregisterClassW(SHORTCUTS_CLASS_W.as_ptr(), hinstance);
+        if !font_reg.is_null() { DeleteObject(font_reg); }
+        if !font_bold.is_null() { DeleteObject(font_bold); }
         Ok(ctx.saved)
     }
 }

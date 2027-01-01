@@ -676,7 +676,13 @@ unsafe extern "C" fn ptr_button(
     } else if button == BTN_LEFT {
         if pressed {
             if !ctx.state.pick_color_at(ctx.bg, x, y) {
-                if let Some(act) = ctx.state.handle_mouse_down(x, y, ctx.bg.width, ctx.bg.height) {
+                if let Some(act) = ctx.state.handle_mouse_down_with_mods(
+                    x,
+                    y,
+                    ctx.mods,
+                    ctx.bg.width,
+                    ctx.bg.height,
+                ) {
                     ctx.result = act;
                     ctx.running = false;
                 }
@@ -717,17 +723,7 @@ fn map_xkb_sym(sym: u32) -> Option<KeyCode> {
         0xff52 => Some(KeyCode::Up),
         0xff53 => Some(KeyCode::Right),
         0xff54 => Some(KeyCode::Down),
-        0x61 | 0x41 => Some(KeyCode::KeyA),
-        0x62 | 0x42 => Some(KeyCode::KeyB),
-        0x63 | 0x43 => Some(KeyCode::KeyC),
-        0x67 | 0x47 => Some(KeyCode::KeyG),
-        0x69 | 0x49 => Some(KeyCode::KeyI),
-        0x6f | 0x4f => Some(KeyCode::KeyO),
-        0x70 | 0x50 => Some(KeyCode::KeyP),
-        0x72 | 0x52 => Some(KeyCode::KeyR),
-        0x73 | 0x53 => Some(KeyCode::KeyS),
-        0x75 | 0x55 => Some(KeyCode::KeyU),
-        0x7a | 0x5a => Some(KeyCode::KeyZ),
+        0x30..=0x39 | 0x41..=0x5A | 0x61..=0x7A => KeyCode::from_ascii(sym as u8),
         _ => None,
     }
 }
@@ -743,17 +739,42 @@ fn map_evdev_key(key: u32) -> Option<KeyCode> {
         103 => Some(KeyCode::Up),
         106 => Some(KeyCode::Right),
         108 => Some(KeyCode::Down),
-        30 => Some(KeyCode::KeyA),
-        48 => Some(KeyCode::KeyB),
-        46 => Some(KeyCode::KeyC),
-        34 => Some(KeyCode::KeyG),
+        2 => Some(KeyCode::Digit1),
+        3 => Some(KeyCode::Digit2),
+        4 => Some(KeyCode::Digit3),
+        5 => Some(KeyCode::Digit4),
+        6 => Some(KeyCode::Digit5),
+        7 => Some(KeyCode::Digit6),
+        8 => Some(KeyCode::Digit7),
+        9 => Some(KeyCode::Digit8),
+        10 => Some(KeyCode::Digit9),
+        11 => Some(KeyCode::Digit0),
+        16 => Some(KeyCode::KeyQ),
+        17 => Some(KeyCode::KeyW),
+        18 => Some(KeyCode::KeyE),
+        19 => Some(KeyCode::KeyR),
+        20 => Some(KeyCode::KeyT),
+        21 => Some(KeyCode::KeyY),
+        22 => Some(KeyCode::KeyU),
         23 => Some(KeyCode::KeyI),
         24 => Some(KeyCode::KeyO),
         25 => Some(KeyCode::KeyP),
-        19 => Some(KeyCode::KeyR),
+        30 => Some(KeyCode::KeyA),
         31 => Some(KeyCode::KeyS),
-        22 => Some(KeyCode::KeyU),
+        32 => Some(KeyCode::KeyD),
+        33 => Some(KeyCode::KeyF),
+        34 => Some(KeyCode::KeyG),
+        35 => Some(KeyCode::KeyH),
+        36 => Some(KeyCode::KeyJ),
+        37 => Some(KeyCode::KeyK),
+        38 => Some(KeyCode::KeyL),
         44 => Some(KeyCode::KeyZ),
+        45 => Some(KeyCode::KeyX),
+        46 => Some(KeyCode::KeyC),
+        47 => Some(KeyCode::KeyV),
+        48 => Some(KeyCode::KeyB),
+        49 => Some(KeyCode::KeyN),
+        50 => Some(KeyCode::KeyM),
         _ => None,
     }
 }
@@ -1226,6 +1247,17 @@ pub fn run_overlay(bg: &RawImage, state: &mut AppState) -> Result<OverlayAction,
                 let flush_dirty = |ctx: &mut WlOverlayCtx<'_>,
                                    shm_pixels: &mut [u32],
                                    scratch: &mut [u32]| {
+                    if ctx.state.bg_remove_needs_ai {
+                        if let Some(sel) = ctx.state.selection {
+                            let mask =
+                                crate::ai_exec::run_ai_remove_bg(bg, sel, &ctx.state.ai_config)
+                                    .ok()
+                                    .flatten();
+                            ctx.state.apply_ai_bg_remove_mask(sel, mask, bg);
+                        } else {
+                            ctx.state.bg_remove_needs_ai = false;
+                        }
+                    }
                     if let Some(tid) = ctx.state.text_needs_raster.take() {
                         ctx.state.mark_text_dirty(tid);
                         if let Some(entry) = ctx.state.store.text_entry_mut(tid) {
@@ -1234,6 +1266,7 @@ pub fn run_overlay(bg: &RawImage, state: &mut AppState) -> Result<OverlayAction,
                         ctx.state.mark_text_dirty(tid);
                     }
                     if let Some(dirty) = ctx.state.dirty.take_clamped(bg.width, bg.height) {
+                        ctx.state.sync_bg_remove_cache(bg);
                         DirtyRegion::for_each_band(dirty, SCRATCH_BUF_PIXELS, |band| {
                             composite_band(bg, ctx.state, band, scratch);
                             let bw = band.w as usize;

@@ -4,6 +4,7 @@
 
 use alloc::string::String;
 
+use crate::ai::{AiProfile, BgEnginePref, OcrEnginePref};
 use crate::ini::{AppConfig, DefaultCaptureMode, Language};
 use crate::raster::{
     blend_pixel, draw_capsule_aa, draw_circle_fill_aa, draw_circle_ring_aa,
@@ -15,6 +16,7 @@ use crate::{theme, Rect};
 pub const BAR_LOGICAL_W: u32 = 924;
 pub const COMPACT_LOGICAL_W: u32 = 326;
 pub const BAR_LOGICAL_H: u32 = 52;
+pub const BAR_FULL_LOGICAL_H: u32 = 92;
 
 /// Layout variant: full 5-group Settings Bar (`--setting`) or 3-group Compact Mode Bar (`gui`).
 #[repr(u8)]
@@ -55,6 +57,9 @@ pub enum SettingsHit {
     Language,
     SaveDir,
     Hotkey(HotkeySlot),
+    AiProfile,
+    AiBgEngine,
+    AiOcrEngine,
     Cancel,
     Save,
 }
@@ -117,14 +122,11 @@ impl SettingsBarState {
     #[must_use]
     pub fn physical_size_for(variant: BarVariant, dpi_scale: f32) -> (u32, u32) {
         let s = dpi_scale.clamp(1.0, 4.0);
-        let lw = match variant {
-            BarVariant::FullSettings => BAR_LOGICAL_W,
-            BarVariant::CompactMode => COMPACT_LOGICAL_W,
+        let (lw, lh) = match variant {
+            BarVariant::FullSettings => (BAR_LOGICAL_W, BAR_FULL_LOGICAL_H),
+            BarVariant::CompactMode => (COMPACT_LOGICAL_W, BAR_LOGICAL_H),
         };
-        (
-            (lw as f32 * s + 0.5) as u32,
-            (BAR_LOGICAL_H as f32 * s + 0.5) as u32,
-        )
+        ((lw as f32 * s + 0.5) as u32, (lh as f32 * s + 0.5) as u32)
     }
 
     /// Computes physical pixel `(width, height)` for the full Settings Bar.
@@ -256,6 +258,21 @@ impl SettingsBarState {
                 };
                 None
             }
+            SettingsHit::AiProfile => {
+                self.listening = None;
+                cfg.ai.profile = cfg.ai.profile.cycle();
+                None
+            }
+            SettingsHit::AiBgEngine => {
+                self.listening = None;
+                cfg.ai.bg_engine = cfg.ai.bg_engine.cycle();
+                None
+            }
+            SettingsHit::AiOcrEngine => {
+                self.listening = None;
+                cfg.ai.ocr_engine = cfg.ai.ocr_engine.cycle();
+                None
+            }
             SettingsHit::Cancel => {
                 self.listening = None;
                 Some(SettingsOutcome::Cancel)
@@ -325,9 +342,9 @@ impl SettingsBarState {
         s
     }
 
-    /// Returns the text labels (Language, Save Folder, 3 Hotkeys, Cancel, Save) in physical pixels.
+    /// Returns the text labels (Row 1 + Row 2 AI configuration pills) in physical pixels.
     #[must_use]
-    pub fn text_labels<'a>(&self, cfg: &'a AppConfig, dpi_scale: f32) -> [SettingsLabel<'a>; 7] {
+    pub fn text_labels<'a>(&self, cfg: &'a AppConfig, dpi_scale: f32) -> [SettingsLabel<'a>; 10] {
         let s = dpi_scale.clamp(1.0, 4.0);
         let to_rect = |x: f32, y: f32, w: f32, h: f32| {
             Rect::new(
@@ -402,8 +419,40 @@ impl SettingsBarState {
                 empty,
                 empty,
                 empty,
+                empty,
+                empty,
+                empty,
             ];
         }
+
+        let ai_profile_lbl = match (cfg.language, cfg.ai.profile) {
+            (Language::Vi, AiProfile::Lite) => "Gói AI: Siêu nhẹ (Lite)",
+            (Language::Vi, AiProfile::Standard) => "Gói AI: Tiêu chuẩn (Std)",
+            (Language::Vi, AiProfile::Multilingual) => "Gói AI: Đa ngôn ngữ (CJK)",
+            (Language::En, AiProfile::Lite) => "AI Pack: Lite (<20MB)",
+            (Language::En, AiProfile::Standard) => "AI Pack: Standard",
+            (Language::En, AiProfile::Multilingual) => "AI Pack: Multilingual",
+        };
+        let ai_bg_lbl = match (cfg.language, cfg.ai.bg_engine) {
+            (Language::Vi, BgEnginePref::Auto) => "Tách nền: Tự động (AI)",
+            (Language::Vi, BgEnginePref::LiteU2NetP) => "Tách nền: U2-Netp Lite",
+            (Language::Vi, BgEnginePref::QualityRmbg14) => "Tách nền: RMBG-1.4",
+            (Language::Vi, BgEnginePref::FastAlgoV2) => "Tách nền: Nhanh V2",
+            (Language::En, BgEnginePref::Auto) => "BG: Auto (AI -> V2)",
+            (Language::En, BgEnginePref::LiteU2NetP) => "BG: U2-Netp Lite",
+            (Language::En, BgEnginePref::QualityRmbg14) => "BG: RMBG-1.4 Quality",
+            (Language::En, BgEnginePref::FastAlgoV2) => "BG: Fast Algo V2",
+        };
+        let ai_ocr_lbl = match (cfg.language, cfg.ai.ocr_engine) {
+            (Language::Vi, OcrEnginePref::Auto) => "OCR: Tự động (VI/EN)",
+            (Language::Vi, OcrEnginePref::ViEn) => "OCR: ONNX Việt / Anh",
+            (Language::Vi, OcrEnginePref::MultilingualCjk) => "OCR: Đa ngôn ngữ CJK",
+            (Language::Vi, OcrEnginePref::OsNative) => "OCR: Hệ điều hành",
+            (Language::En, OcrEnginePref::Auto) => "OCR: Auto (ONNX/OS)",
+            (Language::En, OcrEnginePref::ViEn) => "OCR: ONNX VI / EN",
+            (Language::En, OcrEnginePref::MultilingualCjk) => "OCR: Multi + CJK",
+            (Language::En, OcrEnginePref::OsNative) => "OCR: OS Native",
+        };
 
         [
             SettingsLabel {
@@ -459,6 +508,39 @@ impl SettingsBarState {
                 bold: true,
                 centered: true,
             },
+            SettingsLabel {
+                rect: to_rect(57.0, 52.0, 260.0, 30.0),
+                text: ai_profile_lbl,
+                color: if self.hovered == Some(SettingsHit::AiProfile) {
+                    theme::WHITE
+                } else {
+                    theme::ACCENT_ORANGE
+                },
+                bold: false,
+                centered: true,
+            },
+            SettingsLabel {
+                rect: to_rect(329.0, 52.0, 260.0, 30.0),
+                text: ai_bg_lbl,
+                color: if self.hovered == Some(SettingsHit::AiBgEngine) {
+                    theme::WHITE
+                } else {
+                    theme::ICON_DEFAULT
+                },
+                bold: false,
+                centered: true,
+            },
+            SettingsLabel {
+                rect: to_rect(601.0, 52.0, 260.0, 30.0),
+                text: ai_ocr_lbl,
+                color: if self.hovered == Some(SettingsHit::AiOcrEngine) {
+                    theme::WHITE
+                } else {
+                    theme::ICON_DEFAULT
+                },
+                bold: false,
+                centered: true,
+            },
         ]
     }
 }
@@ -479,7 +561,7 @@ fn short_dir_label(path: &str, lang: Language) -> &str {
 }
 
 // Logical control rectangles `(x, y, w, h)` at `dpi_scale = 1.0`.
-const CONTROL_RECTS: [(SettingsHit, (f32, f32, f32, f32)); 10] = [
+const CONTROL_RECTS: [(SettingsHit, (f32, f32, f32, f32)); 13] = [
     (SettingsHit::ModeRegion, (59.0, 12.0, 30.0, 28.0)),
     (SettingsHit::ModeFullscreen, (91.0, 12.0, 30.0, 28.0)),
     (SettingsHit::ModeWindow, (123.0, 12.0, 30.0, 28.0)),
@@ -490,6 +572,9 @@ const CONTROL_RECTS: [(SettingsHit, (f32, f32, f32, f32)); 10] = [
     (SettingsHit::Hotkey(HotkeySlot::Window), (632.0, 10.0, 124.0, 32.0)),
     (SettingsHit::Cancel, (777.0, 10.0, 66.0, 32.0)),
     (SettingsHit::Save, (851.0, 10.0, 62.0, 32.0)),
+    (SettingsHit::AiProfile, (57.0, 52.0, 260.0, 30.0)),
+    (SettingsHit::AiBgEngine, (329.0, 52.0, 260.0, 30.0)),
+    (SettingsHit::AiOcrEngine, (601.0, 52.0, 260.0, 30.0)),
 ];
 
 // Compact 3-group Mode Bar rectangles (`326×52` logical px, `theme-gui.md`).
@@ -708,6 +793,42 @@ pub fn render_settings_bar(
                 COL_ICON_MUTED
             };
             draw_mode_icon(buf, band, (px + 9.0) * s, 19.5 * s, 13.0 * s, mode, icon_col);
+        }
+
+        // Row 2: Subtle horizontal divider + 3 AI configuration pills (Profile, BG Engine, OCR Engine).
+        let div_y = (47.0 * s + 0.5) as i32;
+        if div_y >= 0 && (div_y as u32) < h {
+            let x0 = (16.0 * s) as usize;
+            let x1 = ((w as f32 - 16.0 * s) as usize).min(w as usize);
+            let row_off = (div_y as usize) * (w as usize);
+            for x in x0..x1 {
+                buf[row_off + x] = blend_pixel(buf[row_off + x], COL_DIVIDER);
+            }
+        }
+        for &(hit, rx) in &[
+            (SettingsHit::AiProfile, 57.0f32),
+            (SettingsHit::AiBgEngine, 329.0),
+            (SettingsHit::AiOcrEngine, 601.0),
+        ] {
+            let is_hover = state.hovered == Some(hit);
+            let bg = if is_hover { COL_PILL_HOVER } else { COL_PILL_BG };
+            let border = if hit == SettingsHit::AiProfile {
+                theme::ACCENT_ORANGE
+            } else {
+                COL_BAR_BORDER
+            };
+            draw_rounded_rect_fill_aa(buf, band, rx * s, 52.0 * s, 260.0 * s, 30.0 * s, 8.0 * s, bg);
+            draw_rounded_rect_stroke_aa(
+                buf,
+                band,
+                rx * s,
+                52.0 * s,
+                260.0 * s,
+                30.0 * s,
+                8.0 * s,
+                0.5 * s,
+                border,
+            );
         }
     }
 

@@ -173,3 +173,171 @@ pub fn upload_imgur(png_bytes: &[u8], client_id: &str) -> Result<String, i32> {
     }
 }
 
+/// Streams an HTTPS GET response directly to `dest_path` in 64 KB chunks (zero RAM spike).
+pub fn download_url_to_file(
+    url: &str,
+    dest_path: &str,
+    on_progress: &mut dyn FnMut(u64, u64),
+) -> Result<(), i32> {
+    let rest = url
+        .strip_prefix("https://")
+        .ok_or(err::ERR_INVALID_ARG)?;
+    let (host_str, path_str) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, "/"),
+    };
+    if host_str.is_empty() {
+        return Err(err::ERR_INVALID_ARG);
+    }
+
+    type WinHttpQueryHeadersFn = unsafe extern "system" fn(
+        *mut c_void,
+        u32,
+        *const u16,
+        *mut c_void,
+        *mut u32,
+        *mut u32,
+    ) -> i32;
+    const WINHTTP_QUERY_STATUS_CODE: u32 = 19;
+    const WINHTTP_QUERY_CONTENT_LENGTH: u32 = 5;
+    const WINHTTP_QUERY_FLAG_NUMBER: u32 = 0x2000_0000;
+
+    // SAFETY: Standard WinHTTP streaming download with guaranteed cleanup.
+    unsafe {
+        let dll = LoadLibraryA(b"winhttp.dll\0".as_ptr());
+        if dll.is_null() {
+            return Err(err::ERR_LIBRARY_LOAD);
+        }
+        let res = (|| -> Result<(), i32> {
+            let open: WinHttpOpenFn = core::mem::transmute(
+                GetProcAddress(dll, b"WinHttpOpen\0".as_ptr()).ok_or(err::ERR_LIBRARY_LOAD)?,
+            );
+            let connect: WinHttpConnectFn = core::mem::transmute(
+                GetProcAddress(dll, b"WinHttpConnect\0".as_ptr()).ok_or(err::ERR_LIBRARY_LOAD)?,
+            );
+            let open_req: WinHttpOpenRequestFn = core::mem::transmute(
+                GetProcAddress(dll, b"WinHttpOpenRequest\0".as_ptr())
+                    .ok_or(err::ERR_LIBRARY_LOAD)?,
+            );
+            let send_req: WinHttpSendRequestFn = core::mem::transmute(
+                GetProcAddress(dll, b"WinHttpSendRequest\0".as_ptr())
+                    .ok_or(err::ERR_LIBRARY_LOAD)?,
+            );
+            let recv_resp: WinHttpReceiveResponseFn = core::mem::transmute(
+                GetProcAddress(dll, b"WinHttpReceiveResponse\0".as_ptr())
+                    .ok_or(err::ERR_LIBRARY_LOAD)?,
+            );
+            let query_hdrs: WinHttpQueryHeadersFn = core::mem::transmute(
+                GetProcAddress(dll, b"WinHttpQueryHeaders\0".as_ptr())
+                    .ok_or(err::ERR_LIBRARY_LOAD)?,
+            );
+            let read_data: WinHttpReadDataFn = core::mem::transmute(
+                GetProcAddress(dll, b"WinHttpReadData\0".as_ptr()).ok_or(err::ERR_LIBRARY_LOAD)?,
+            );
+            let close: WinHttpCloseHandleFn = core::mem::transmute(
+                GetProcAddress(dll, b"WinHttpCloseHandle\0".as_ptr())
+                    .ok_or(err::ERR_LIBRARY_LOAD)?,
+            );
+
+            let agent = to_wide_nul("RustShot/0.1");
+            let host = to_wide_nul(host_str);
+            let verb = to_wide_nul("GET");
+            let path = to_wide_nul(path_str);
+
+            let h_sess = open(
+                agent.as_ptr(),
+                WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+                ptr::null(),
+                ptr::null(),
+                0,
+            );
+            if h_sess.is_null() {
+                return Err(err::ERR_IO_FAILED);
+            }
+            let h_conn = connect(h_sess, host.as_ptr(), INTERNET_DEFAULT_HTTPS_PORT, 0);
+            if h_conn.is_null() {
+                let _ = close(h_sess);
+                return Err(err::ERR_IO_FAILED);
+            }
+            let h_req = open_req(
+                h_conn,
+                verb.as_ptr(),
+                path.as_ptr(),
+                ptr::null(),
+                ptr::null(),
+                ptr::null(),
+                WINHTTP_FLAG_SECURE,
+            );
+            if h_req.is_null() {
+                let _ = close(h_conn);
+                let _ = close(h_sess);
+                return Err(err::ERR_IO_FAILED);
+            }
+
+            let mut ok = false;
+            if send_req(h_req, ptr::null(), 0, ptr::null(), 0, 0, 0) != 0
+                && recv_resp(h_req, ptr::null_mut()) != 0
+            {
+                let mut status: u32 = 0;
+                let mut slen: u32 = 4;
+                let _ = query_hdrs(
+                    h_req,
+                    WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                    ptr::null(),
+                    (&mut status as *mut u32).cast::<c_void>(),
+                    &mut slen,
+                    ptr::null_mut(),
+                );
+                let mut total_len: u32 = 0;
+                let mut clen: u32 = 4;
+                let _ = query_hdrs(
+                    h_req,
+                    WINHTTP_QUERY_CONTENT_LENGTH | WINHTTP_QUERY_FLAG_NUMBER,
+                    ptr::null(),
+                    (&mut total_len as *mut u32).cast::<c_void>(),
+                    &mut clen,
+                    ptr::null_mut(),
+                );
+                if (200..300).contains(&status) {
+                    if let Ok(mut file) = std::fs::File::create(dest_path) {
+                        use std::io::Write;
+                        let mut buf = alloc::vec![0u8; 65_536];
+                        let mut written = 0u64;
+                        ok = true;
+                        loop {
+                            let mut got = 0u32;
+                            if read_data(
+                                h_req,
+                                buf.as_mut_ptr().cast::<c_void>(),
+                                buf.len() as u32,
+                                &mut got,
+                            ) == 0
+                            {
+                                ok = false;
+                                break;
+                            }
+                            if got == 0 {
+                                break;
+                            }
+                            if file.write_all(&buf[..got as usize]).is_err() {
+                                ok = false;
+                                break;
+                            }
+                            written += got as u64;
+                            on_progress(written, total_len as u64);
+                        }
+                    }
+                }
+            }
+
+            let _ = close(h_req);
+            let _ = close(h_conn);
+            let _ = close(h_sess);
+            if ok { Ok(()) } else { Err(err::ERR_IO_FAILED) }
+        })();
+
+        FreeLibrary(dll);
+        res
+    }
+}
+

@@ -499,17 +499,7 @@ fn map_keysym(sym: c_ulong) -> Option<KeyCode> {
         XK_RIGHT => Some(KeyCode::Right),
         XK_UP => Some(KeyCode::Up),
         XK_DOWN => Some(KeyCode::Down),
-        0x61 | 0x41 => Some(KeyCode::KeyA),
-        0x62 | 0x42 => Some(KeyCode::KeyB),
-        0x63 | 0x43 => Some(KeyCode::KeyC),
-        0x67 | 0x47 => Some(KeyCode::KeyG),
-        0x69 | 0x49 => Some(KeyCode::KeyI),
-        0x6f | 0x4f => Some(KeyCode::KeyO),
-        0x70 | 0x50 => Some(KeyCode::KeyP),
-        0x72 | 0x52 => Some(KeyCode::KeyR),
-        0x73 | 0x53 => Some(KeyCode::KeyS),
-        0x75 | 0x55 => Some(KeyCode::KeyU),
-        0x7a | 0x5a => Some(KeyCode::KeyZ),
+        0x30..=0x39 | 0x41..=0x5A | 0x61..=0x7A => KeyCode::from_ascii(sym as u8),
         _ => None,
     }
 }
@@ -623,6 +613,16 @@ pub fn run_overlay(bg: &RawImage, state: &mut AppState) -> Result<OverlayAction,
         };
 
         let mut flush_dirty = |state: &mut AppState| {
+            if state.bg_remove_needs_ai {
+                if let Some(sel) = state.selection {
+                    let mask = crate::ai_exec::run_ai_remove_bg(bg, sel, &state.ai_config)
+                        .ok()
+                        .flatten();
+                    state.apply_ai_bg_remove_mask(sel, mask, bg);
+                } else {
+                    state.bg_remove_needs_ai = false;
+                }
+            }
             if let Some(tid) = state.text_needs_raster.take() {
                 state.mark_text_dirty(tid);
                 if let Some(entry) = state.store.text_entry_mut(tid) {
@@ -631,6 +631,7 @@ pub fn run_overlay(bg: &RawImage, state: &mut AppState) -> Result<OverlayAction,
                 state.mark_text_dirty(tid);
             }
             if let Some(dirty) = state.dirty.take_clamped(bg.width, bg.height) {
+                state.sync_bg_remove_cache(bg);
                 DirtyRegion::for_each_band(dirty, SCRATCH_BUF_PIXELS, |band| {
                     if let Some(ref mut strip) = shm_strip {
                         composite_band(bg, state, band, strip.pixels_mut());
@@ -778,10 +779,18 @@ pub fn run_overlay(bg: &RawImage, state: &mut AppState) -> Result<OverlayAction,
                         } else if b.button == 5 {
                             state.handle_mouse_wheel(-120);
                         } else if b.button == 1 {
+                            let mods = Modifiers {
+                                shift: (b.state & SHIFT_MASK) != 0,
+                                ctrl: (b.state & CONTROL_MASK) != 0,
+                            };
                             if !state.pick_color_at(bg, b.x, b.y) {
-                                if let Some(act) =
-                                    state.handle_mouse_down(b.x, b.y, bg.width, bg.height)
-                                {
+                                if let Some(act) = state.handle_mouse_down_with_mods(
+                                    b.x,
+                                    b.y,
+                                    mods,
+                                    bg.width,
+                                    bg.height,
+                                ) {
                                     result = act;
                                     running = false;
                                     break;

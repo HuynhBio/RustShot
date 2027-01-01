@@ -1334,7 +1334,8 @@ pub fn run_recording_session(
         // Transparent InputOnly drawing catcher over `ui_region` (mapped ONLY while Live Draw is ON).
         let mut draw_attrs: XSetWindowAttributes = core::mem::zeroed();
         draw_attrs.override_redirect = 1;
-        draw_attrs.event_mask = BUTTON_PRESS_MASK | BUTTON_RELEASE_MASK | POINTER_MOTION_MASK;
+        draw_attrs.event_mask =
+            KEY_PRESS_MASK | BUTTON_PRESS_MASK | BUTTON_RELEASE_MASK | POINTER_MOTION_MASK;
         let draw_win = x_create_win(
             dpy,
             root,
@@ -1555,6 +1556,8 @@ pub fn run_recording_session(
                                 m.y
                             };
                             session.live_draw.update_stroke(sx, sy);
+                        } else if session.handle_color_picker_drag(m.x, m.y) {
+                            needs_redraw = true;
                         } else if let Some((ox, oy)) = dragging {
                             let _ = x_move_win(dpy, bar_win, m.x_root - ox, m.y_root - oy);
                             let _ = x_flush(dpy);
@@ -1564,7 +1567,13 @@ pub fn run_recording_session(
                     }
                     EV_BUTTON_PRESS => {
                         let b = ev.button;
-                        if b.window == draw_win && b.button == 1 && session.live_draw.enabled {
+                        if b.button == 3 && session.live_draw.enabled {
+                            session.live_draw.color_picker_open =
+                                !session.live_draw.color_picker_open;
+                            session.live_draw.popup_color_pos = None;
+                            session.live_draw.color_drag = shot_core::rec_ui::LiveColorDrag::None;
+                            needs_redraw = true;
+                        } else if b.window == draw_win && b.button == 1 && session.live_draw.enabled {
                             let sx = if ui_region.w > 0 {
                                 ((b.x as i64) * (region.w as i64) / (ui_region.w as i64)) as i32
                             } else {
@@ -1577,78 +1586,111 @@ pub fn run_recording_session(
                             };
                             session.live_draw.begin_stroke(sx, sy);
                         } else if b.button == 1 {
-                            let hit = session.hit_test_for(b.x, b.y);
-                            if session.apply_fx_click(hit) {
+                            if session.handle_color_picker_down(b.x, b.y) {
                                 needs_redraw = true;
                             } else {
-                                match hit {
-                                    RecBarHit::Drag => dragging = Some((b.x, b.y)),
-                                    RecBarHit::ToggleFormat => {
-                                        session.toggle_format();
-                                        if session.phase != RecordPhase::Idle {
-                                            pw_reader = None;
-                                            enc = None;
-                                            start_enc(
-                                                &mut session,
-                                                &mut enc,
-                                                &mut pw_reader,
-                                                &mut last_frame_elapsed_us,
-                                                canvas,
-                                            );
+                                let hit = session.hit_test_for(b.x, b.y);
+                                if session.apply_fx_click(hit) {
+                                    needs_redraw = true;
+                                } else {
+                                    match hit {
+                                        RecBarHit::Drag => dragging = Some((b.x, b.y)),
+                                        RecBarHit::ToggleFormat => {
+                                            session.toggle_format();
+                                            if session.phase != RecordPhase::Idle {
+                                                pw_reader = None;
+                                                enc = None;
+                                                start_enc(
+                                                    &mut session,
+                                                    &mut enc,
+                                                    &mut pw_reader,
+                                                    &mut last_frame_elapsed_us,
+                                                    canvas,
+                                                );
+                                            }
+                                            needs_redraw = true;
                                         }
-                                        needs_redraw = true;
-                                    }
-                                    RecBarHit::ToggleSystemAudio => {
-                                        session.toggle_system_audio();
-                                        if let Some(ref mut e) = enc {
-                                            e.sync_audio(
-                                                session.capture_system_audio,
-                                                session.capture_mic,
-                                            );
+                                        RecBarHit::ToggleSystemAudio => {
+                                            session.toggle_system_audio();
+                                            if let Some(ref mut e) = enc {
+                                                e.sync_audio(
+                                                    session.capture_system_audio,
+                                                    session.capture_mic,
+                                                );
+                                            }
+                                            needs_redraw = true;
                                         }
-                                        needs_redraw = true;
-                                    }
-                                    RecBarHit::ToggleMic => {
-                                        session.toggle_mic();
-                                        if let Some(ref mut e) = enc {
-                                            e.sync_audio(
-                                                session.capture_system_audio,
-                                                session.capture_mic,
-                                            );
+                                        RecBarHit::ToggleMic => {
+                                            session.toggle_mic();
+                                            if let Some(ref mut e) = enc {
+                                                e.sync_audio(
+                                                    session.capture_system_audio,
+                                                    session.capture_mic,
+                                                );
+                                            }
+                                            needs_redraw = true;
                                         }
-                                        needs_redraw = true;
-                                    }
-                                    RecBarHit::PauseResume => {
-                                        if session.phase == RecordPhase::Idle {
-                                            start_enc(
-                                                &mut session,
-                                                &mut enc,
-                                                &mut pw_reader,
-                                                &mut last_frame_elapsed_us,
-                                                canvas,
-                                            );
-                                        } else {
-                                            session.toggle_pause(monotonic_micros());
+                                        RecBarHit::PauseResume => {
+                                            if session.phase == RecordPhase::Idle {
+                                                start_enc(
+                                                    &mut session,
+                                                    &mut enc,
+                                                    &mut pw_reader,
+                                                    &mut last_frame_elapsed_us,
+                                                    canvas,
+                                                );
+                                            } else {
+                                                session.toggle_pause(monotonic_micros());
+                                            }
+                                            needs_redraw = true;
                                         }
-                                        needs_redraw = true;
+                                        RecBarHit::Stop => {
+                                            session.request_stop();
+                                            break;
+                                        }
+                                        _ => {}
                                     }
-                                    RecBarHit::Stop => {
-                                        session.request_stop();
-                                        break;
-                                    }
-                                    _ => {}
                                 }
                             }
                         }
                     }
                     EV_BUTTON_RELEASE => {
                         dragging = None;
+                        session.end_color_picker_drag();
                         session.live_draw.end_stroke();
                     }
                     EV_KEY_PRESS => {
                         let mut k = ev.key;
                         let sym = x_lookup_ks(&mut k, 0);
-                        if sym == XK_ESCAPE {
+                        if session.live_draw.can_accept_text_input() {
+                            if sym == XK_ESCAPE || sym == XK_RETURN {
+                                session.live_draw.finish_text_edit();
+                            } else if sym == 0xff08 {
+                                session.live_draw.handle_backspace();
+                            } else if sym == 0xff09 {
+                                session.live_draw.cycle_text_font();
+                            } else if (0x20..=0x7e).contains(&sym) {
+                                let ch = [sym as u8];
+                                if let Ok(s) = core::str::from_utf8(&ch) {
+                                    session.live_draw.handle_text_input(s);
+                                }
+                            }
+                            if let Some(tid) = session.live_draw.text_needs_raster.take() {
+                                if let Some(entry) = session.live_draw.store.text_entry_mut(tid) {
+                                    super::freetype::rasterize_text_entry(entry);
+                                }
+                            }
+                        } else if session.live_draw.enabled && (sym == 0xffff || sym == 0xff08) && session.live_draw.selected_ann.is_some() {
+                            session.live_draw.delete_selected();
+                        } else if session.live_draw.enabled && (sym == 0x72 || sym == 0x52) && session.live_draw.selected_ann.is_some() {
+                            session.live_draw.rotate_selected((k.state & 1) != 0);
+                        } else if session.live_draw.enabled && (sym == 0x7a || sym == 0x5a) && (k.state & 4) != 0 {
+                            if (k.state & 1) != 0 {
+                                session.live_draw.redo();
+                            } else {
+                                session.live_draw.undo();
+                            }
+                        } else if sym == XK_ESCAPE {
                             session.request_stop();
                             break;
                         } else if session.phase == RecordPhase::Idle

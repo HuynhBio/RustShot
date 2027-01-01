@@ -7,6 +7,8 @@ mod com;
 pub mod dialog;
 pub mod http;
 pub mod mp4;
+pub mod ocr_dialog;
+pub mod ocr_winrt;
 pub mod pin;
 pub mod record;
 pub mod scroll;
@@ -19,7 +21,10 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::ptr;
 use shot_core::rec_ui::RecordFormat;
-use shot_core::{err, AppConfig, AppState, DefaultCaptureMode, OverlayAction, RawImage, Rect};
+use shot_core::{
+    err, AiConfig, AppConfig, AppState, DefaultCaptureMode, Language, OcrEnginePref, OverlayAction,
+    RawImage, Rect,
+};
 use windows_sys::Win32::Foundation::{FreeLibrary, HWND};
 use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryA};
 
@@ -173,6 +178,10 @@ impl PlatformBackend for Win32Backend {
         settings::run_settings_dialog(cfg)
     }
 
+    fn run_shortcuts_dialog(&self, cfg: &mut AppConfig) -> Result<bool, i32> {
+        settings::run_shortcuts_dialog(cfg)
+    }
+
     fn run_mode_picker(&self, cfg: &mut AppConfig) -> Result<Option<DefaultCaptureMode>, i32> {
         settings::run_mode_picker(cfg)
     }
@@ -194,6 +203,33 @@ impl PlatformBackend for Win32Backend {
         _canvas_size: (u32, u32),
     ) -> Result<Option<RawImage>, i32> {
         scroll::run_scroll_capture(region_virtual)
+    }
+
+    fn recognize_text(&self, img: &RawImage, crop: Rect, cfg: &AiConfig) -> Result<String, i32> {
+        if cfg.ocr_engine != OcrEnginePref::OsNative {
+            if let Ok(Some(text)) = crate::ai_exec::run_ai_ocr_onnx(img, crop, cfg) {
+                return Ok(text);
+            }
+        }
+        ocr_winrt::recognize_text_winrt(img, crop)
+    }
+
+    fn run_ocr_preview_dialog(
+        &self,
+        initial_text: &str,
+        default_dir: &str,
+        lang: Language,
+    ) -> Result<(), i32> {
+        ocr_dialog::run_ocr_preview_dialog(initial_text, default_dir, lang)
+    }
+
+    fn download_url_to_file(
+        &self,
+        url: &str,
+        dest_path: &str,
+        on_progress: &mut dyn FnMut(u64, u64),
+    ) -> Result<(), i32> {
+        http::download_url_to_file(url, dest_path, on_progress)
     }
 }
 

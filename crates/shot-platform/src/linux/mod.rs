@@ -4,6 +4,7 @@ pub mod clipboard;
 pub mod dl;
 pub mod freetype;
 pub mod http;
+pub mod ocr_dialog;
 pub mod overlay_wayland;
 pub mod overlay_x11;
 pub mod pin;
@@ -22,7 +23,7 @@ use core::ffi::{c_char, c_int, c_long};
 use core::ptr;
 use shot_core::rec_ui::RecordFormat;
 use shot_core::settings_bar::BarVariant;
-use shot_core::{err, AppConfig, AppState, DefaultCaptureMode, OverlayAction, RawImage, Rect};
+use shot_core::{err, AppConfig, AppState, DefaultCaptureMode, Language, OverlayAction, RawImage, Rect};
 
 use crate::PlatformBackend;
 
@@ -317,6 +318,13 @@ impl PlatformBackend for LinuxBackend {
         Err(err::ERR_NO_DISPLAY)
     }
 
+    fn run_shortcuts_dialog(&self, cfg: &mut AppConfig) -> Result<bool, i32> {
+        if has_env(b"DISPLAY\0") {
+            return settings::run_shortcuts_dialog(cfg);
+        }
+        Err(err::ERR_NO_DISPLAY)
+    }
+
     fn run_mode_picker(&self, cfg: &mut AppConfig) -> Result<Option<DefaultCaptureMode>, i32> {
         if has_env(b"WAYLAND_DISPLAY\0") {
             if let Ok(confirmed) =
@@ -375,6 +383,24 @@ impl PlatformBackend for LinuxBackend {
             return scroll::run_scroll_capture(region_virtual, canvas_size);
         }
         Err(err::ERR_NO_DISPLAY)
+    }
+
+    fn run_ocr_preview_dialog(
+        &self,
+        initial_text: &str,
+        default_dir: &str,
+        lang: Language,
+    ) -> Result<(), i32> {
+        ocr_dialog::run_ocr_preview_dialog(initial_text, default_dir, lang)
+    }
+
+    fn download_url_to_file(
+        &self,
+        url: &str,
+        dest_path: &str,
+        on_progress: &mut dyn FnMut(u64, u64),
+    ) -> Result<(), i32> {
+        http::download_url_to_file(url, dest_path, on_progress)
     }
 }
 

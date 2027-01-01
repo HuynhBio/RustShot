@@ -3,8 +3,10 @@
 
 use alloc::string::String;
 
+use crate::ai::{AiConfig, AiProfile, BgEnginePref, OcrEnginePref};
 use crate::annotation::FontFamily;
 use crate::fmt_ascii::{format_u64, parse_u32_ascii};
+use crate::shortcuts::{ShortcutAction, ShortcutMap};
 use crate::toolbar::WHEEL_COLORS;
 
 /// Default capture mode when launching `RustShot` without an explicit subcommand.
@@ -95,6 +97,10 @@ pub struct AppConfig {
     pub hidden_buttons_mask: u32,
     /// When `true`, pressing `Enter` uploads to Imgur instead of saving locally.
     pub enter_uploads: bool,
+    /// Complete customizable keyboard shortcuts for all 30 application actions.
+    pub shortcuts: ShortcutMap,
+    /// CPU AI Remove Background & OCR preferences (`[AI]` section).
+    pub ai: AiConfig,
 }
 
 impl Default for AppConfig {
@@ -116,11 +122,35 @@ impl Default for AppConfig {
             imgur_client_id: String::new(),
             hidden_buttons_mask: 0,
             enter_uploads: false,
+            shortcuts: ShortcutMap::new(),
+            ai: AiConfig::default(),
         }
     }
 }
 
 impl AppConfig {
+    /// Keeps legacy `hotkey_*` fields synchronized with `shortcuts` after editing in Shortcuts UI.
+    pub fn sync_hotkeys_from_shortcuts(&mut self) {
+        self.hotkey_region.clear();
+        self.hotkey_region
+            .push_str(self.shortcuts.get(ShortcutAction::CaptureRegion));
+        self.hotkey_full.clear();
+        self.hotkey_full
+            .push_str(self.shortcuts.get(ShortcutAction::CaptureFullscreen));
+        self.hotkey_window.clear();
+        self.hotkey_window
+            .push_str(self.shortcuts.get(ShortcutAction::CaptureWindow));
+    }
+
+    /// Keeps `shortcuts` capture entries synchronized when edited from the Settings Bar.
+    pub fn sync_shortcuts_from_hotkeys(&mut self) {
+        let r = self.hotkey_region.clone();
+        let f = self.hotkey_full.clone();
+        let w = self.hotkey_window.clone();
+        self.shortcuts.set(ShortcutAction::CaptureRegion, &r);
+        self.shortcuts.set(ShortcutAction::CaptureFullscreen, &f);
+        self.shortcuts.set(ShortcutAction::CaptureWindow, &w);
+    }
     /// Parses `rustshot.ini` text without regex or serde.
     #[must_use]
     pub fn parse(input: &str) -> Self {
@@ -161,14 +191,17 @@ impl AppConfig {
                 "hotkey_region" => {
                     cfg.hotkey_region.clear();
                     cfg.hotkey_region.push_str(val);
+                    cfg.shortcuts.set(ShortcutAction::CaptureRegion, val);
                 }
                 "hotkey_full" | "hotkey_fullscreen" => {
                     cfg.hotkey_full.clear();
                     cfg.hotkey_full.push_str(val);
+                    cfg.shortcuts.set(ShortcutAction::CaptureFullscreen, val);
                 }
                 "hotkey_window" => {
                     cfg.hotkey_window.clear();
                     cfg.hotkey_window.push_str(val);
+                    cfg.shortcuts.set(ShortcutAction::CaptureWindow, val);
                 }
                 "default_color" | "color" => {
                     if let Some(c) = parse_hex_color(val) {
@@ -216,7 +249,28 @@ impl AppConfig {
                         cfg.enter_uploads = b;
                     }
                 }
-                _ => {}
+                "ai_profile" => {
+                    if let Some(p) = AiProfile::parse(val) {
+                        cfg.ai.profile = p;
+                    }
+                }
+                "bg_engine" => {
+                    if let Some(b) = BgEnginePref::parse(val) {
+                        cfg.ai.bg_engine = b;
+                    }
+                }
+                "ocr_engine" => {
+                    if let Some(o) = OcrEnginePref::parse(val) {
+                        cfg.ai.ocr_engine = o;
+                    }
+                }
+                "models_dir" => {
+                    cfg.ai.models_dir.clear();
+                    cfg.ai.models_dir.push_str(val);
+                }
+                _ => {
+                    let _ = cfg.shortcuts.apply_ini_kv(key, val);
+                }
             }
         }
         cfg
@@ -297,6 +351,28 @@ impl AppConfig {
         out.push_str("hotkey_window = ");
         out.push_str(&self.hotkey_window);
         out.push('\n');
+        out.push_str("\n[Shortcuts]\n");
+        for action in ShortcutAction::ALL.iter().skip(3) {
+            out.push_str(action.ini_key());
+            out.push_str(" = ");
+            out.push_str(self.shortcuts.get(*action));
+            out.push('\n');
+        }
+        out.push_str("\n[AI]\n");
+        out.push_str("ai_profile = ");
+        out.push_str(self.ai.profile.as_str());
+        out.push('\n');
+        out.push_str("bg_engine = ");
+        out.push_str(self.ai.bg_engine.as_str());
+        out.push('\n');
+        out.push_str("ocr_engine = ");
+        out.push_str(self.ai.ocr_engine.as_str());
+        out.push('\n');
+        if !self.ai.models_dir.is_empty() {
+            out.push_str("models_dir = ");
+            out.push_str(&self.ai.models_dir);
+            out.push('\n');
+        }
         out
     }
 }
@@ -497,6 +573,12 @@ hide_buttons = pin, blur, cancel
         custom.hotkey_region = String::from("Ctrl+Shift+A");
         custom.hotkey_full = String::from("Ctrl+Shift+F");
         custom.hotkey_window = String::from("Ctrl+Shift+W");
+        custom.sync_shortcuts_from_hotkeys();
+        custom.shortcuts.set(ShortcutAction::Save, "Ctrl+Shift+S");
+        custom.ai.profile = AiProfile::Multilingual;
+        custom.ai.bg_engine = BgEnginePref::QualityRmbg14;
+        custom.ai.ocr_engine = OcrEnginePref::MultilingualCjk;
+        custom.ai.models_dir = String::from("C:\\Models");
         let serialized = custom.to_ini_string();
         assert_eq!(AppConfig::parse(&serialized), custom);
     }

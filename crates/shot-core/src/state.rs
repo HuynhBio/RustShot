@@ -2,14 +2,19 @@
 
 use alloc::vec::Vec;
 
+use crate::ai::{AiConfig, BgEnginePref};
 use crate::annotation::{Annotation, AnnotationStore, FontFamily};
 use crate::compositor::{
     dimension_badge_rect, text_bold_btn_rect, text_color_btn_rect, text_font_pill_rect,
     text_italic_btn_rect,
 };
 use crate::dirty::DirtyRegion;
+use crate::filter::{
+    compute_bg_remove_mask, BgRemoveMask, BgRemoveMode, BG_REMOVE_DEFAULT_TOLERANCE,
+};
 use crate::ini::Language;
 use crate::raster::snap_angle_45;
+use crate::shortcuts::{ShortcutAction, ShortcutMap};
 use crate::toolbar::{
     self, ColorPickerHit, ToolbarButton, COLOR_POPUP_H, COLOR_POPUP_W, WHEEL_COLORS,
 };
@@ -91,17 +96,89 @@ pub enum KeyCode {
     Right,
     Up,
     Down,
+    Digit0,
+    Digit1,
+    Digit2,
+    Digit3,
+    Digit4,
+    Digit5,
+    Digit6,
+    Digit7,
+    Digit8,
+    Digit9,
     KeyA,
     KeyB,
     KeyC,
+    KeyD,
+    KeyE,
+    KeyF,
     KeyG,
+    KeyH,
     KeyI,
+    KeyJ,
+    KeyK,
+    KeyL,
+    KeyM,
+    KeyN,
     KeyO,
     KeyP,
+    KeyQ,
     KeyR,
     KeyS,
+    KeyT,
     KeyU,
+    KeyV,
+    KeyW,
+    KeyX,
+    KeyY,
     KeyZ,
+}
+
+impl KeyCode {
+    /// Maps an ASCII digit (`'0'..='9'`) or letter (`'a'..='z'`, `'A'..='Z'`) to `KeyCode`.
+    #[inline]
+    #[must_use]
+    pub const fn from_ascii(b: u8) -> Option<Self> {
+        match b.to_ascii_uppercase() {
+            b'0' => Some(Self::Digit0),
+            b'1' => Some(Self::Digit1),
+            b'2' => Some(Self::Digit2),
+            b'3' => Some(Self::Digit3),
+            b'4' => Some(Self::Digit4),
+            b'5' => Some(Self::Digit5),
+            b'6' => Some(Self::Digit6),
+            b'7' => Some(Self::Digit7),
+            b'8' => Some(Self::Digit8),
+            b'9' => Some(Self::Digit9),
+            b'A' => Some(Self::KeyA),
+            b'B' => Some(Self::KeyB),
+            b'C' => Some(Self::KeyC),
+            b'D' => Some(Self::KeyD),
+            b'E' => Some(Self::KeyE),
+            b'F' => Some(Self::KeyF),
+            b'G' => Some(Self::KeyG),
+            b'H' => Some(Self::KeyH),
+            b'I' => Some(Self::KeyI),
+            b'J' => Some(Self::KeyJ),
+            b'K' => Some(Self::KeyK),
+            b'L' => Some(Self::KeyL),
+            b'M' => Some(Self::KeyM),
+            b'N' => Some(Self::KeyN),
+            b'O' => Some(Self::KeyO),
+            b'P' => Some(Self::KeyP),
+            b'Q' => Some(Self::KeyQ),
+            b'R' => Some(Self::KeyR),
+            b'S' => Some(Self::KeyS),
+            b'T' => Some(Self::KeyT),
+            b'U' => Some(Self::KeyU),
+            b'V' => Some(Self::KeyV),
+            b'W' => Some(Self::KeyW),
+            b'X' => Some(Self::KeyX),
+            b'Y' => Some(Self::KeyY),
+            b'Z' => Some(Self::KeyZ),
+            _ => None,
+        }
+    }
 }
 
 /// Eight resize handles positioned on the corners and edge midpoints of `selection`.
@@ -238,12 +315,14 @@ pub struct AppState {
     /// Index of the currently selected drawn annotation (Select mode: move, resize endpoints,
     /// rotate with `R`/`Shift+R`, recolor, resize stroke, or delete with `Delete`/`Backspace`).
     pub selected_ann: Option<usize>,
-    /// Optional `(x, y)` anchor armed right after drawing an Arrow or Rectangle so the user can
-    /// start typing a caption immediately without switching tools.
-    pub pending_caption_anchor: Option<(i32, i32)>,
+    /// Optional `(x, y, angle_mdeg, centered)` anchor armed right after drawing an Arrow/Line/Shape
+    /// so the user can type a centered, shaft-aligned caption immediately without switching tools.
+    pub pending_caption_anchor: Option<(i32, i32, i32, bool)>,
     /// Signals platform layer to rasterize this text entry via GDI / FreeType.
     pub text_needs_raster: Option<u16>,
     pub config: OverlayConfig,
+    /// Active customizable keyboard shortcuts loaded from `rustshot.ini`.
+    pub shortcuts: ShortcutMap,
     pub dirty: DirtyRegion,
     pub hovered_button: Option<ToolbarButton>,
     pub cursor_pos: Option<(i32, i32)>,
@@ -251,6 +330,23 @@ pub struct AppState {
     pub window_rects: Vec<Rect>,
     /// Window currently highlighted under the pointer before a selection is created.
     pub hovered_window: Option<Rect>,
+    /// Algorithmic/AI Remove Background mode (`Off` / `Transparent` / `White`).
+    pub bg_remove_mode: BgRemoveMode,
+    /// Color-distance tolerance (`8..=120`) for algorithmic background removal V2.
+    pub bg_remove_tolerance: u8,
+    /// Cached selection rect, tolerance & engine flag for `bg_remove_mask`.
+    pub bg_remove_cache_rect: Option<Rect>,
+    pub bg_remove_cache_tol: u8,
+    pub bg_remove_cache_ai: bool,
+    pub bg_remove_mask: BgRemoveMask,
+    /// CPU AI configuration loaded from `rustshot.ini` `[AI]`.
+    pub ai_config: AiConfig,
+    /// Set by the platform layer when ONNX Runtime + an AI BG model are installed.
+    pub ai_bg_available: bool,
+    /// `true` when the active BG removal uses ONNX AI (vs fast Algo V2).
+    pub bg_remove_uses_ai: bool,
+    /// Signals the platform overlay loop to run AI BG inference for `self.selection`.
+    pub bg_remove_needs_ai: bool,
     drag: DragMode,
     rotate_origin: Option<RotateOrigin>,
     pencil_resize_origin: Vec<(i16, i16)>,
@@ -280,11 +376,22 @@ impl Default for AppState {
             pending_caption_anchor: None,
             text_needs_raster: None,
             config: OverlayConfig::default(),
+            shortcuts: ShortcutMap::new(),
             dirty: DirtyRegion::new(),
             hovered_button: None,
             cursor_pos: None,
             window_rects: Vec::new(),
             hovered_window: None,
+            bg_remove_mode: BgRemoveMode::Off,
+            bg_remove_tolerance: BG_REMOVE_DEFAULT_TOLERANCE,
+            bg_remove_cache_rect: None,
+            bg_remove_cache_tol: 0,
+            bg_remove_cache_ai: false,
+            bg_remove_mask: BgRemoveMask::default(),
+            ai_config: AiConfig::default(),
+            ai_bg_available: false,
+            bg_remove_uses_ai: false,
+            bg_remove_needs_ai: false,
             drag: DragMode::Idle,
             rotate_origin: None,
             pencil_resize_origin: Vec::new(),
@@ -674,7 +781,8 @@ impl AppState {
         None
     }
 
-    /// Handles mouse wheel scroll: adjusts Text font size, Counter number, or stroke thickness.
+    /// Handles mouse wheel scroll: adjusts Text font size, selected annotation stroke/font size,
+    /// Counter number, or active tool stroke thickness.
     pub fn handle_mouse_wheel(&mut self, delta: i32) {
         if delta == 0 {
             return;
@@ -693,9 +801,43 @@ impl AppState {
                     self.mark_text_dirty(tid);
                 }
             }
+        } else if let Some(sel_idx) = self.selected_ann {
+            if let Some(old_ann) = self.store.get(sel_idx).copied() {
+                let ob = self.store.bounds(&old_ann);
+                if old_ann.kind == ToolKind::Text {
+                    let tid = old_ann.extra_id;
+                    if let Some(entry) = self.store.text_entry_mut(tid) {
+                        let next = (entry.font_size as i32 + step * 2).clamp(12, 96) as u16;
+                        entry.font_size = next;
+                        self.text_font_size = next;
+                    }
+                    self.text_needs_raster = Some(tid);
+                } else if let Some(ann) = self.store.get_mut(sel_idx) {
+                    let next = (ann.thickness as i32 + step).clamp(1, 24) as u8;
+                    ann.thickness = next;
+                    self.thickness = next;
+                }
+                self.dirty
+                    .mark(Rect::new(ob.x - 12, ob.y - 12, ob.w + 24, ob.h + 24));
+                if let Some(new_ann) = self.store.get(sel_idx).copied() {
+                    let nb = self.store.bounds(&new_ann);
+                    self.dirty
+                        .mark(Rect::new(nb.x - 12, nb.y - 12, nb.w + 24, nb.h + 24));
+                }
+            }
         } else if self.active_tool == ToolKind::Counter {
             let next = (self.counter_next as i32 + step).clamp(1, 99) as u16;
             self.counter_next = next;
+        } else if self.active_tool == ToolKind::Select && self.bg_remove_mode.is_active() {
+            let next = (self.bg_remove_tolerance as i32 + step * 4).clamp(8, 120) as u8;
+            if next != self.bg_remove_tolerance {
+                self.bg_remove_tolerance = next;
+                if let Some(sel) = self.selection {
+                    self.dirty.mark(sel);
+                    self.dirty
+                        .mark(Rect::new(sel.x - 8, sel.y - 40, sel.w + 16, 48));
+                }
+            }
         } else {
             let old_brush = self.brush_preview_rect();
             let next = (self.thickness as i32 + step).clamp(1, 24) as u8;
@@ -707,6 +849,109 @@ impl AppState {
                 self.dirty.mark(r);
             }
         }
+    }
+
+    /// Ensures the cached background-removal alpha mask matches `(self.selection, self.bg_remove_tolerance)`.
+    /// Releases the mask buffer immediately when `bg_remove_mode == Off` (0 B overhead when unused).
+    pub fn sync_bg_remove_cache(&mut self, bg: &RawImage) {
+        if !self.bg_remove_mode.is_active() {
+            if !self.bg_remove_mask.alpha.is_empty() {
+                self.bg_remove_mask = BgRemoveMask::default();
+                self.bg_remove_cache_rect = None;
+                self.bg_remove_cache_ai = false;
+            }
+            self.bg_remove_needs_ai = false;
+            return;
+        }
+        let Some(sel) = self.selection else {
+            if !self.bg_remove_mask.alpha.is_empty() {
+                self.bg_remove_mask = BgRemoveMask::default();
+                self.bg_remove_cache_rect = None;
+                self.bg_remove_cache_ai = false;
+            }
+            self.bg_remove_needs_ai = false;
+            return;
+        };
+        if self.bg_remove_uses_ai {
+            // Keep precomputed AI mask intact when selection hasn't changed.
+            if self.bg_remove_cache_ai
+                && self.bg_remove_cache_rect == Some(sel)
+                && self.bg_remove_mask.alpha.len() == (sel.w as usize) * (sel.h as usize)
+            {
+                return;
+            }
+            // Selection resized while AI mode is active -> request fresh AI pass.
+            self.bg_remove_needs_ai = true;
+            return;
+        }
+        if !self.bg_remove_cache_ai
+            && self.bg_remove_cache_rect == Some(sel)
+            && self.bg_remove_cache_tol == self.bg_remove_tolerance
+            && self.bg_remove_mask.alpha.len() == (sel.w as usize) * (sel.h as usize)
+        {
+            return;
+        }
+        self.bg_remove_mask = compute_bg_remove_mask(bg, sel, self.bg_remove_tolerance);
+        self.bg_remove_cache_rect = Some(sel);
+        self.bg_remove_cache_tol = self.bg_remove_tolerance;
+        self.bg_remove_cache_ai = false;
+    }
+
+    /// Applies an AI-computed `BgRemoveMask` from the platform layer, or falls back cleanly to Algo V2.
+    pub fn apply_ai_bg_remove_mask(&mut self, rect: Rect, mask: Option<BgRemoveMask>, bg: &RawImage) {
+        self.bg_remove_needs_ai = false;
+        if let Some(m) = mask {
+            if m.alpha.len() == (rect.w as usize) * (rect.h as usize) {
+                self.bg_remove_mask = m;
+                self.bg_remove_cache_rect = Some(rect);
+                self.bg_remove_cache_ai = true;
+                self.dirty.mark(rect);
+                return;
+            }
+        }
+        // Fallback to fast Algo V2 cleanly without breaking the user flow.
+        self.bg_remove_uses_ai = false;
+        self.bg_remove_cache_ai = false;
+        self.bg_remove_mask = compute_bg_remove_mask(bg, rect, self.bg_remove_tolerance);
+        self.bg_remove_cache_rect = Some(rect);
+        self.bg_remove_cache_tol = self.bg_remove_tolerance;
+        self.dirty.mark(rect);
+    }
+
+    /// Triggers the unified Remove-Background toggle (prefers AI when installed; `force_algo_v2`
+    /// forces instant algorithmic V2).
+    pub fn toggle_bg_remove(&mut self, force_algo_v2: bool, screen_w: u32, screen_h: u32) {
+        let Some(sel) = self.selection else {
+            return;
+        };
+        let want_ai = !force_algo_v2
+            && self.ai_bg_available
+            && self.ai_config.bg_engine != BgEnginePref::FastAlgoV2;
+        if self.bg_remove_mode.is_active() && self.bg_remove_uses_ai != want_ai {
+            // Switching engine (e.g. Shift-click to drop from AI -> V2) keeps current mode active.
+            self.bg_remove_uses_ai = want_ai;
+            self.bg_remove_needs_ai = want_ai;
+        } else {
+            self.bg_remove_mode = self.bg_remove_mode.cycle();
+            if self.bg_remove_mode.is_active() {
+                self.bg_remove_uses_ai = want_ai;
+                if want_ai
+                    && !(self.bg_remove_cache_ai
+                        && self.bg_remove_cache_rect == Some(sel)
+                        && self.bg_remove_mask.alpha.len() == (sel.w as usize) * (sel.h as usize))
+                {
+                    self.bg_remove_needs_ai = true;
+                }
+            } else {
+                self.bg_remove_uses_ai = false;
+                self.bg_remove_needs_ai = false;
+            }
+        }
+        self.dirty.mark(sel);
+        self.dirty
+            .mark(Rect::new(sel.x - 8, sel.y - 40, sel.w + 16, 48));
+        self.dirty
+            .mark(toolbar::toolbar_visual_rect(sel, screen_w, screen_h));
     }
 
     /// Cycles the active Text font family (`Sans` → `Serif` → `Mono`) and re-rasterizes live.
@@ -763,11 +1008,24 @@ impl AppState {
         }
     }
 
-    /// Handles left mouse button press.
+    /// Handles left mouse button press (default no modifiers).
     pub fn handle_mouse_down(
         &mut self,
         x: i32,
         y: i32,
+        screen_w: u32,
+        screen_h: u32,
+    ) -> Option<OverlayAction> {
+        self.handle_mouse_down_with_mods(x, y, Modifiers::default(), screen_w, screen_h)
+    }
+
+    /// Handles left mouse button press with keyboard modifiers (`Shift` overrides AI BG -> Fast V2
+    /// and opens OCR preview window).
+    pub fn handle_mouse_down_with_mods(
+        &mut self,
+        x: i32,
+        y: i32,
+        mods: Modifiers,
         screen_w: u32,
         screen_h: u32,
     ) -> Option<OverlayAction> {
@@ -886,6 +1144,10 @@ impl AppState {
                             self.perform_redo();
                             self.dirty
                                 .mark(toolbar::toolbar_visual_rect(sel, screen_w, screen_h));
+                            return None;
+                        }
+                        ToolbarButton::RemoveBg => {
+                            self.toggle_bg_remove(mods.shift, screen_w, screen_h);
                             return None;
                         }
                         _ => return btn.to_action(sel),
@@ -1380,46 +1642,31 @@ impl AppState {
         let was_creating = self.is_creating();
         self.drag = DragMode::Idle;
 
-        // Arm an instant caption anchor right after drawing an Arrow or Rectangle/Frame so the
-        // user can immediately type a note without switching to the Text tool.
+        // Arm an instant centered & angle-aligned caption anchor right after drawing an Arrow,
+        // Dimension bar, Line, or Shape so the user can immediately type a note.
         if matches!(
             finished_draw_tool,
             Some(
                 ToolKind::Arrow
                     | ToolKind::Dimension
+                    | ToolKind::Line
                     | ToolKind::RectOutline
                     | ToolKind::RectFilled
+                    | ToolKind::Circle
                     | ToolKind::CircleFilled
             )
         ) {
             if let Some(ann) = self.store.active().last().copied() {
-                let fh = self.text_font_size as i32;
-                let anchor = if ann.kind == ToolKind::Dimension {
-                    // Place measurement label (e.g. `1200 mm`) centered right above the shaft.
-                    let mx = ((ann.p1.0 as i32) + (ann.p2.0 as i32)) / 2 - 28;
-                    let my = ((ann.p1.1 as i32) + (ann.p2.1 as i32)) / 2 - fh - 6;
-                    (
-                        mx.clamp(4, (screen_w as i32 - 60).max(4)),
-                        my.clamp(4, (screen_h as i32 - fh - 4).max(4)),
-                    )
-                } else if ann.kind == ToolKind::Arrow {
-                    let (tx, ty) = (ann.p1.0 as i32, ann.p1.1 as i32);
-                    let ay = if ty >= fh + 10 { ty - fh - 6 } else { ty + 8 };
-                    (
-                        tx.clamp(4, (screen_w as i32 - 40).max(4)),
-                        ay.clamp(4, (screen_h as i32 - fh - 4).max(4)),
-                    )
-                } else {
-                    let bx = (ann.p1.0.min(ann.p2.0)) as i32;
-                    let by = (ann.p1.1.min(ann.p2.1)) as i32;
-                    let ay = if by >= fh + 12 { by - fh - 8 } else { by + 6 };
-                    let ax = if by >= fh + 12 { bx } else { bx + 6 };
-                    (
-                        ax.clamp(4, (screen_w as i32 - 40).max(4)),
-                        ay.clamp(4, (screen_h as i32 - fh - 4).max(4)),
-                    )
-                };
-                self.pending_caption_anchor = Some(anchor);
+                if let Some((ax, ay, angle_mdeg, centered)) =
+                    crate::annotation::caption_anchor_for_shape(&ann, self.text_font_size)
+                {
+                    self.pending_caption_anchor = Some((
+                        ax.clamp(8, (screen_w as i32 - 8).max(8)),
+                        ay.clamp(8, (screen_h as i32 - 8).max(8)),
+                        angle_mdeg,
+                        centered,
+                    ));
+                }
             }
         }
 
@@ -1458,13 +1705,17 @@ impl AppState {
         }
         let id = if let Some(existing) = self.editing_text_id {
             existing
-        } else if let Some((ax, ay)) = self.pending_caption_anchor.take() {
+        } else if let Some((ax, ay, angle_mdeg, centered)) = self.pending_caption_anchor.take() {
             let new_id = self.store.alloc_text(
                 self.text_font_size,
                 self.text_font_family,
                 self.text_bold,
                 self.text_italic,
             );
+            if let Some(entry) = self.store.text_entry_mut(new_id) {
+                entry.angle_mdeg = angle_mdeg;
+                entry.centered = centered;
+            }
             let pt = (
                 ax.clamp(i16::MIN as i32, i16::MAX as i32) as i16,
                 ay.clamp(i16::MIN as i32, i16::MAX as i32) as i16,
@@ -1562,6 +1813,181 @@ impl AppState {
                 }
                 _ => return None,
             }
+        }
+
+        // Check customizable shortcuts from `rustshot.ini` first so user rebindings take effect.
+        if self.shortcuts.matches(ShortcutAction::SaveAs, key, mods) {
+            return self.selection.filter(|s| !s.is_empty()).map(OverlayAction::SaveAs);
+        }
+        if self.shortcuts.matches(ShortcutAction::Save, key, mods) {
+            return self.selection.filter(|s| !s.is_empty()).map(OverlayAction::Save);
+        }
+        if self.shortcuts.matches(ShortcutAction::Copy, key, mods) {
+            return self.selection.filter(|s| !s.is_empty()).map(OverlayAction::Copy);
+        }
+        if self.shortcuts.matches(ShortcutAction::Pin, key, mods) {
+            return self.selection.filter(|s| !s.is_empty()).map(OverlayAction::Pin);
+        }
+        if self.shortcuts.matches(ShortcutAction::UploadImgur, key, mods) {
+            return self.selection.filter(|s| !s.is_empty()).map(OverlayAction::Upload);
+        }
+        if self.shortcuts.matches(ShortcutAction::OpenExternal, key, mods) {
+            return self
+                .selection
+                .filter(|s| !s.is_empty())
+                .map(OverlayAction::OpenExternal);
+        }
+        if self.shortcuts.matches(ShortcutAction::Record, key, mods) {
+            return self.selection.filter(|s| !s.is_empty()).map(OverlayAction::Record);
+        }
+        if self.shortcuts.matches(ShortcutAction::ScrollCapture, key, mods) {
+            return self.selection.filter(|s| !s.is_empty()).map(OverlayAction::Scroll);
+        }
+        if self.shortcuts.matches(ShortcutAction::SelectAll, key, mods) {
+            let old_hw = self.hovered_window.take();
+            self.mark_window_hover_dirty(old_hw, screen_w, screen_h);
+            let prev = self.selection;
+            self.mark_selection_visuals(prev, screen_w, screen_h);
+            self.selection = Some(Rect::new(0, 0, screen_w, screen_h));
+            self.dirty.mark_full(screen_w, screen_h);
+            return None;
+        }
+        if self.shortcuts.matches(ShortcutAction::Redo, key, mods) {
+            self.perform_redo();
+            return None;
+        }
+        if self.shortcuts.matches(ShortcutAction::Undo, key, mods) {
+            self.perform_undo();
+            return None;
+        }
+        if self.shortcuts.matches(ShortcutAction::Eyedropper, key, mods) {
+            self.color_picker_active = !self.color_picker_active;
+            return None;
+        }
+        if self.shortcuts.matches(ShortcutAction::ColorPicker, key, mods) {
+            if let Some(sel) = self.selection {
+                if !sel.is_empty() {
+                    let bar = toolbar::toolbar_rect(sel, screen_w, screen_h);
+                    let br = toolbar::button_rect(bar, ToolbarButton::ColorSwatch);
+                    let wx = br.x + (br.w as i32) / 2;
+                    let off = COLOR_POPUP_H / 2 + 10;
+                    let wy = if bar.y >= COLOR_POPUP_H + 16 {
+                        bar.y - off
+                    } else {
+                        bar.y + bar.h as i32 + off
+                    };
+                    let _ = self.handle_right_click(wx, wy, screen_w, screen_h);
+                }
+            }
+            return None;
+        }
+        // All 12 drawing tool shortcuts (toggle tool <-> Select cursor).
+        const TOOL_SHORTCUTS: [(ShortcutAction, ToolKind); 12] = [
+            (ShortcutAction::ToolPencil, ToolKind::Pencil),
+            (ShortcutAction::ToolLine, ToolKind::Line),
+            (ShortcutAction::ToolArrow, ToolKind::Arrow),
+            (ShortcutAction::ToolDimension, ToolKind::Dimension),
+            (ShortcutAction::ToolMarker, ToolKind::Marker),
+            (ShortcutAction::ToolRectOutline, ToolKind::RectOutline),
+            (ShortcutAction::ToolRectFilled, ToolKind::RectFilled),
+            (ShortcutAction::ToolCircle, ToolKind::Circle),
+            (ShortcutAction::ToolCircleFilled, ToolKind::CircleFilled),
+            (ShortcutAction::ToolCounter, ToolKind::Counter),
+            (ShortcutAction::ToolPixelate, ToolKind::Pixelate),
+            (ShortcutAction::ToolText, ToolKind::Text),
+        ];
+        for &(act, tool) in &TOOL_SHORTCUTS {
+            if self.shortcuts.matches(act, key, mods) {
+                if let Some(sel) = self.selection {
+                    if !sel.is_empty() {
+                        let old_brush = self.brush_preview_rect();
+                        self.finish_text_edit();
+                        self.active_tool = if self.active_tool == tool {
+                            ToolKind::Select
+                        } else {
+                            tool
+                        };
+                        if let Some(r) = old_brush {
+                            self.dirty.mark(r);
+                        }
+                        if let Some(r) = self.brush_preview_rect() {
+                            self.dirty.mark(r);
+                        }
+                        self.dirty
+                            .mark(toolbar::toolbar_visual_rect(sel, screen_w, screen_h));
+                    }
+                }
+                return None;
+            }
+        }
+        if self.shortcuts.matches(ShortcutAction::DeleteShape, key, mods) {
+            if let Some(sel_idx) = self.selected_ann.take() {
+                self.rotate_origin = None;
+                if let Some(removed) = self.store.remove_at(sel_idx) {
+                    let b = self.store.bounds(&removed);
+                    self.dirty.mark(Rect::new(b.x - 10, b.y - 10, b.w + 20, b.h + 20));
+                }
+            }
+            return None;
+        }
+        if self.shortcuts.matches(
+            ShortcutAction::RotateShape,
+            key,
+            Modifiers { ctrl: mods.ctrl, shift: false },
+        ) {
+            if let Some(sel_idx) = self.selected_ann {
+                if let Some(old_ann) = self.store.get(sel_idx).copied() {
+                    let ob = self.store.bounds(&old_ann);
+                    let need_new = self
+                        .rotate_origin
+                        .as_ref()
+                        .map_or(true, |o| o.idx != sel_idx);
+                    if need_new {
+                        let tb = if old_ann.kind == ToolKind::Pencil {
+                            self.store
+                                .pencil_tight_bounds(old_ann.extra_id)
+                                .unwrap_or(ob)
+                        } else {
+                            ob
+                        };
+                        let cx = tb.x as f32 + (tb.w as f32 - 1.0) * 0.5;
+                        let cy = tb.y as f32 + (tb.h as f32 - 1.0) * 0.5;
+                        let pencil_pts = if old_ann.kind == ToolKind::Pencil {
+                            self.store.pencil_points(old_ann.extra_id).to_vec()
+                        } else {
+                            Vec::new()
+                        };
+                        self.rotate_origin = Some(RotateOrigin {
+                            idx: sel_idx,
+                            deg: 0,
+                            cx,
+                            cy,
+                            p1: old_ann.p1,
+                            p2: old_ann.p2,
+                            pencil_pts,
+                        });
+                    }
+                    if let Some(ref mut orig) = self.rotate_origin {
+                        let delta = if mods.shift { -15 } else { 15 };
+                        orig.deg = (orig.deg + delta).rem_euclid(360);
+                        self.store.apply_rotation_from_snapshot(
+                            sel_idx,
+                            orig.p1,
+                            orig.p2,
+                            &orig.pencil_pts,
+                            orig.cx,
+                            orig.cy,
+                            orig.deg,
+                        );
+                    }
+                    self.dirty.mark(Rect::new(ob.x - 10, ob.y - 10, ob.w + 20, ob.h + 20));
+                    if let Some(new_ann) = self.store.get(sel_idx).copied() {
+                        let nb = self.store.bounds(&new_ann);
+                        self.dirty.mark(Rect::new(nb.x - 8, nb.y - 8, nb.w + 16, nb.h + 16));
+                    }
+                }
+            }
+            return None;
         }
 
         match key {
@@ -2177,6 +2603,12 @@ mod tests {
         st.set_active_color(0xFF00_FF00, 1920, 1080);
         assert_eq!(st.store.get(0).unwrap().color, 0xFF00_FF00);
 
+        let before_t = st.store.get(0).unwrap().thickness;
+        st.handle_mouse_wheel(120);
+        assert_eq!(st.store.get(0).unwrap().thickness, before_t + 1);
+        st.handle_mouse_wheel(-120);
+        assert_eq!(st.store.get(0).unwrap().thickness, before_t);
+
         st.handle_key_down(KeyCode::Delete, Modifiers::default(), 1920, 1080);
         assert_eq!(st.store.len(), 0);
         assert_eq!(st.selected_ann, None);
@@ -2230,5 +2662,40 @@ mod tests {
             st.handle_key_down(KeyCode::Escape, Modifiers::default(), 1920, 1080),
             Some(OverlayAction::Cancel)
         );
+    }
+
+    #[test]
+    fn remove_bg_prefers_ai_caches_across_modes_and_shift_forces_v2() {
+        let mut st = AppState::default();
+        let sel = Rect::new(10, 10, 20, 20);
+        st.selection = Some(sel);
+        st.ai_bg_available = true;
+        let bg = RawImage::new(64, 64, alloc::vec![0xFFFF_FFFFu32; 64 * 64].into_boxed_slice());
+
+        // 1. Normal click -> AI Transparent, requests inference once.
+        st.toggle_bg_remove(false, 64, 64);
+        assert_eq!(st.bg_remove_mode, BgRemoveMode::Transparent);
+        assert!(st.bg_remove_uses_ai);
+        assert!(st.bg_remove_needs_ai);
+
+        // Simulate platform returning AI mask.
+        let fake_mask = BgRemoveMask {
+            bg_rgb: (255, 255, 255),
+            alpha: alloc::vec![128u8; 20 * 20],
+        };
+        st.apply_ai_bg_remove_mask(sel, Some(fake_mask), &bg);
+        assert!(!st.bg_remove_needs_ai);
+        assert!(st.bg_remove_cache_ai);
+
+        // 2. Second normal click -> AI White, reuses cached mask (0 ms, no re-inference!).
+        st.toggle_bg_remove(false, 64, 64);
+        assert_eq!(st.bg_remove_mode, BgRemoveMode::White);
+        assert!(!st.bg_remove_needs_ai);
+
+        // 3. Shift-click while active -> drops to Fast Algo V2 keeping White active.
+        st.toggle_bg_remove(true, 64, 64);
+        assert_eq!(st.bg_remove_mode, BgRemoveMode::White);
+        assert!(!st.bg_remove_uses_ai);
+        assert!(!st.bg_remove_needs_ai);
     }
 }
