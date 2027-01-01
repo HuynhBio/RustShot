@@ -27,10 +27,96 @@ const DBUS_TYPE_DICT_ENTRY: c_int = b'e' as c_int;
 const O_RDONLY: c_int = 0;
 
 extern "C" {
+    fn getenv(name: *const c_char) -> *const c_char;
+    fn fork() -> c_int;
+    fn waitpid(pid: c_int, status: *mut c_int, options: c_int) -> c_int;
+    fn execlp(file: *const c_char, arg0: *const c_char, ...) -> c_int;
+    fn _exit(status: c_int) -> !;
     fn open(path: *const c_char, oflag: c_int, ...) -> c_int;
     fn read(fd: c_int, buf: *mut c_void, count: usize) -> isize;
     fn close(fd: c_int) -> c_int;
     fn unlink(path: *const c_char) -> c_int;
+}
+
+fn is_kde_session() -> bool {
+    // SAFETY: NUL-terminated env var names.
+    unsafe {
+        if !getenv(b"KDE_FULL_SESSION\0".as_ptr().cast::<c_char>()).is_null() {
+            return true;
+        }
+        let de = getenv(b"XDG_CURRENT_DESKTOP\0".as_ptr().cast::<c_char>());
+        if !de.is_null() {
+            let bytes = cstr_bytes(de);
+            if bytes.windows(3).any(|w| w.eq_ignore_ascii_case(b"kde")) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Silent KDE Plasma Wayland capture via `spectacle` in background/no-notify mode (`-b -n`):
+/// - `pick_window = false`: `spectacle -f -b -n -o <tmp>` (instant fullscreen, 0 dialogs).
+/// - `pick_window = true`:  `spectacle -u -w -b -n -o <tmp>` (click any window with crosshair,
+///   0 Spectacle GUI, `Esc` returns `ERR_CANCELLED`).
+fn capture_kde_spectacle(pick_window: bool) -> Result<RawImage, i32> {
+    if !is_kde_session() {
+        return Err(err::ERR_UNSUPPORTED);
+    }
+    let tmp_path: &[u8] = if pick_window {
+        b"/tmp/rustshot_kde_win.png\0"
+    } else {
+        b"/tmp/rustshot_kde_full.png\0"
+    };
+    // SAFETY: Standard POSIX `unlink` + `fork` + `execlp("spectacle")` + `waitpid`.
+    unsafe {
+        let _ = unlink(tmp_path.as_ptr().cast::<c_char>());
+        let pid = fork();
+        if pid < 0 {
+            return Err(err::ERR_UNSUPPORTED);
+        }
+        if pid == 0 {
+            let cmd = b"spectacle\0".as_ptr().cast::<c_char>();
+            if pick_window {
+                execlp(
+                    cmd,
+                    cmd,
+                    b"-u\0".as_ptr().cast::<c_char>(),
+                    b"-w\0".as_ptr().cast::<c_char>(),
+                    b"-b\0".as_ptr().cast::<c_char>(),
+                    b"-n\0".as_ptr().cast::<c_char>(),
+                    b"-o\0".as_ptr().cast::<c_char>(),
+                    tmp_path.as_ptr().cast::<c_char>(),
+                    ptr::null::<c_char>(),
+                );
+            } else {
+                execlp(
+                    cmd,
+                    cmd,
+                    b"-f\0".as_ptr().cast::<c_char>(),
+                    b"-b\0".as_ptr().cast::<c_char>(),
+                    b"-n\0".as_ptr().cast::<c_char>(),
+                    b"-o\0".as_ptr().cast::<c_char>(),
+                    tmp_path.as_ptr().cast::<c_char>(),
+                    ptr::null::<c_char>(),
+                );
+            }
+            _exit(127);
+        }
+        let mut status: c_int = 0;
+        let _ = waitpid(pid, &mut status, 0);
+        let code = (status >> 8) & 0xFF;
+        if code == 127 {
+            return Err(err::ERR_UNSUPPORTED);
+        }
+        let data = read_all_file_cstr(tmp_path);
+        let _ = unlink(tmp_path.as_ptr().cast::<c_char>());
+        match data {
+            Ok(bytes) if !bytes.is_empty() => decode_png(&bytes),
+            _ if pick_window => Err(err::ERR_CANCELLED),
+            _ => Err(err::ERR_CAPTURE_FAILED),
+        }
+    }
 }
 
 /// Generous 8-byte aligned storage for `DBusError` (40 bytes on x86_64).
@@ -323,9 +409,13 @@ fn capture_shell_dbus(window_only: bool) -> Result<RawImage, i32> {
     }
 }
 
-/// Captures the full Wayland desktop silently: tries compositor D-Bus (`org.gnome.Shell.Screenshot`)
-/// first (zero dialog on Cinnamon/GNOME), falling back to non-interactive `xdg-desktop-portal`.
+/// Captures the full Wayland desktop silently: tries KDE `spectacle -f -b -n`, then compositor
+/// D-Bus (`org.cinnamon.Screenshot` / `org.gnome.Shell.Screenshot`), falling back to non-interactive
+/// `xdg-desktop-portal`.
 pub fn capture_portal(_screen_index: Option<usize>) -> Result<RawImage, i32> {
+    if let Ok(img) = capture_kde_spectacle(false) {
+        return Ok(img);
+    }
     if let Ok(img) = capture_shell_dbus(false) {
         return Ok(img);
     }
@@ -1125,11 +1215,16 @@ pub fn capture_area_silent(region: Rect) -> Result<RawImage, i32> {
     }
 }
 
-/// Captures a user-selected Wayland window via Cinnamon's click-to-pick `SelectWindow` +
-/// `ScreenshotWindowById` (zero OS dialog). Returns `ERR_UNSUPPORTED` on other Wayland DEs/WMs
-/// so `shot-app` opens RustShot's own 1-click hover-to-snap overlay instead of auto-capturing
-/// the terminal.
+/// Captures a user-selected Wayland window silently:
+/// - KDE Plasma Wayland: `spectacle -u -w -b -n` (click any window, 0 GUI/dialog).
+/// - Cinnamon Wayland: `org.cinnamon.Screenshot.SelectWindow` + `ScreenshotWindowById`.
+/// - Other Wayland DEs/WMs: returns `ERR_UNSUPPORTED` so `shot-app` opens RustShot's own overlay.
 pub fn capture_active_window_silent() -> Result<RawImage, i32> {
+    match capture_kde_spectacle(true) {
+        Ok(img) => return Ok(img),
+        Err(code) if code == err::ERR_CANCELLED => return Err(err::ERR_CANCELLED),
+        Err(_) => {}
+    }
     capture_cinnamon_select_window()
 }
 
