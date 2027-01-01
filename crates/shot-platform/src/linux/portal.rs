@@ -1229,13 +1229,12 @@ fn is_gnome_session() -> bool {
     false
 }
 
-/// Captures a user-selected Wayland window:
+/// Captures a user-selected Wayland window silently (NEVER opens OS screenshot UI):
 /// - KDE Plasma Wayland: `spectacle -u -w -b -n` (click any window, 0 GUI/dialog).
 /// - Cinnamon Wayland: `org.cinnamon.Screenshot.SelectWindow` + `ScreenshotWindowById` (0 dialog).
-/// - GNOME Wayland: `org.gnome.Shell.ScreenshotWindow` -> fallback `xdg-desktop-portal` interactive
-///   picker (GNOME Mutter blocks all non-portal window geometry queries).
-/// - Hyprland / Sway / other wlroots: returns `ERR_UNSUPPORTED` so `shot-app` opens RustShot's own
-///   1-click hover-to-snap overlay using `hyprctl` / `swaymsg`.
+/// - GNOME Wayland: tries silent `org.gnome.Shell.ScreenshotWindow`; if restricted by Mutter,
+///   returns `ERR_UNSUPPORTED` so `shot-app` opens RustShot's own 1-drag overlay (0 GNOME UI).
+/// - Hyprland / Sway: returns `ERR_UNSUPPORTED` so `shot-app` opens RustShot's 1-click hover overlay.
 pub fn capture_active_window_silent() -> Result<RawImage, i32> {
     match capture_kde_spectacle(true) {
         Ok(img) => return Ok(img),
@@ -1251,7 +1250,6 @@ pub fn capture_active_window_silent() -> Result<RawImage, i32> {
         if let Ok(img) = capture_shell_dbus(true) {
             return Ok(img);
         }
-        return capture_portal_ex(true);
     }
     Err(err::ERR_UNSUPPORTED)
 }
