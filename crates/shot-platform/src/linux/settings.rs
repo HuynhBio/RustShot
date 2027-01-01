@@ -178,7 +178,7 @@ extern "C" {
     fn execlp(file: *const c_char, arg0: *const c_char, ...) -> c_int;
 }
 
-fn pick_folder_linux(lang: Language) -> Option<String> {
+pub(super) fn pick_folder_linux(lang: Language) -> Option<String> {
     let mut fds = [0 as c_int; 2];
     // SAFETY: Standard POSIX pipe + fork + execlp("zenity").
     unsafe {
@@ -337,7 +337,7 @@ fn keysym_to_name(sym: c_ulong) -> Option<&'static str> {
     }
 }
 
-fn composite_labels_freetype(
+pub(super) fn composite_labels_freetype(
     buf: &mut [u32],
     w: u32,
     h: u32,

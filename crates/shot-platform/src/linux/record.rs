@@ -191,19 +191,19 @@ extern "C" {
 }
 
 /// Zero-flash Wayland PipeWire frame reader (`Muffin/Mutter ScreenCast` + `gst-launch-1.0 pipewiresrc`).
-struct PipeWireFrameReader {
+pub(super) struct PipeWireFrameReader {
     _session: ScreenCastSession,
     pid: c_int,
-    stdout_fd: c_int,
+    pub(super) stdout_fd: c_int,
     frame_bytes: usize,
     acc: alloc::vec::Vec<u8>,
-    latest: alloc::vec::Vec<u32>,
-    has_frame: bool,
-    eof: bool,
+    pub(super) latest: alloc::vec::Vec<u32>,
+    pub(super) has_frame: bool,
+    pub(super) eof: bool,
 }
 
 impl PipeWireFrameReader {
-    fn try_open(region: Rect, canvas: Rect) -> Option<Self> {
+    pub(super) fn try_open(region: Rect, canvas: Rect) -> Option<Self> {
         let session = ScreenCastSession::open_area(region).ok()?;
         let area_cropped = session.area_cropped;
         let mut fds = [0 as c_int; 2];
@@ -353,7 +353,7 @@ impl PipeWireFrameReader {
 
     /// Non-blockingly drains all complete BGRA frames currently queued from PipeWire.
     /// Returns `true` if at least one fresh frame arrived.
-    fn drain_latest(&mut self) -> bool {
+    pub(super) fn drain_latest(&mut self) -> bool {
         let mut got = false;
         let mut tmp = [0u8; 65536];
         // SAFETY: Non-blocking read from `gst-launch-1.0` stdout pipe.
@@ -407,7 +407,7 @@ impl Drop for PipeWireFrameReader {
 }
 
 /// RAII child-process pipe streaming raw BGRA frames (plus optional PipeWire/PulseAudio) to `ffmpeg`.
-struct FfmpegPipe {
+pub(super) struct FfmpegPipe {
     pid: c_int,
     stdin_fd: c_int,
     path: String,
@@ -600,13 +600,13 @@ impl Drop for FfmpegPipe {
     }
 }
 
-enum LinuxEncoder {
+pub(super) enum LinuxEncoder {
     Mp4(FfmpegPipe),
     Gif { writer: GifEncoder, path: String },
 }
 
 impl LinuxEncoder {
-    fn open(
+    pub(super) fn open(
         base_no_ext: &str,
         region: Rect,
         format: RecordFormat,
@@ -633,14 +633,14 @@ impl LinuxEncoder {
         }
     }
 
-    fn actual_format(&self) -> RecordFormat {
+    pub(super) fn actual_format(&self) -> RecordFormat {
         match self {
             Self::Mp4(_) => RecordFormat::Mp4,
             Self::Gif { .. } => RecordFormat::Gif,
         }
     }
 
-    fn push_frame(&mut self, pixels: &[u32], delay_cs: u16, base_no_ext: &str, region: Rect) {
+    pub(super) fn push_frame(&mut self, pixels: &[u32], delay_cs: u16, base_no_ext: &str, region: Rect) {
         let fell_back = match self {
             Self::Mp4(ff) => !ff.push_frame(pixels),
             Self::Gif { writer, .. } => {
@@ -658,7 +658,7 @@ impl LinuxEncoder {
         }
     }
 
-    fn finish(self) -> Result<Option<String>, i32> {
+    pub(super) fn finish(self) -> Result<Option<String>, i32> {
         match self {
             Self::Mp4(ff) => ff.finish(),
             Self::Gif { writer, path } => {
@@ -781,7 +781,7 @@ fn crop_from_full(full: &RawImage, region: Rect) -> RawImage {
 /// Captures one recording frame on both Wayland (`zwlr_screencopy` / silent fullscreen
 /// `Screenshot` + crop — avoids Cinnamon `ScreenshotArea`'s hardcoded white flashspot)
 /// and X11 (`XShmGetImage`).
-fn capture_record_frame(region: Rect, on_wayland: bool) -> Result<RawImage, i32> {
+pub(super) fn capture_record_frame(region: Rect, on_wayland: bool) -> Result<RawImage, i32> {
     if on_wayland {
         if let Ok(full) = wayland::capture_screen(None) {
             return Ok(crop_from_full(&full, region));

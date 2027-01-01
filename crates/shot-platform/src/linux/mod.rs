@@ -11,6 +11,7 @@ pub mod png;
 pub mod portal;
 pub mod record;
 pub mod settings;
+pub mod ui_wayland;
 pub mod wayland;
 pub mod x11;
 
@@ -19,6 +20,7 @@ use alloc::vec::Vec;
 use core::ffi::{c_char, c_int, c_long};
 use core::ptr;
 use shot_core::rec_ui::RecordFormat;
+use shot_core::settings_bar::BarVariant;
 use shot_core::{err, AppConfig, AppState, DefaultCaptureMode, OverlayAction, RawImage, Rect};
 
 use crate::PlatformBackend;
@@ -52,7 +54,7 @@ extern "C" {
     fn localtime_r(timep: *const c_long, result: *mut Tm) -> *mut Tm;
 }
 
-fn has_env(name_nul: &[u8]) -> bool {
+pub(super) fn has_env(name_nul: &[u8]) -> bool {
     // SAFETY: Caller passes NUL-terminated ASCII env var name.
     let ptr = unsafe { getenv(name_nul.as_ptr().cast::<c_char>()) };
     !ptr.is_null() && unsafe { *ptr != 0 }
@@ -113,7 +115,15 @@ impl PlatformBackend for LinuxBackend {
     }
 
     fn open_pin_window(&self, img: RawImage, pos: (i32, i32)) -> Result<(), i32> {
-        pin::open_pin_window(img, pos)
+        if has_env(b"WAYLAND_DISPLAY\0") {
+            if ui_wayland::open_pin_window_wayland(&img).is_ok() {
+                return Ok(());
+            }
+        }
+        if has_env(b"DISPLAY\0") {
+            return pin::open_pin_window(img, pos);
+        }
+        Err(err::ERR_NO_DISPLAY)
     }
 
     fn upload_imgur(&self, png_bytes: &[u8], client_id: &str) -> Result<String, i32> {
@@ -293,11 +303,35 @@ impl PlatformBackend for LinuxBackend {
     }
 
     fn run_settings_dialog(&self, cfg: &mut AppConfig) -> Result<bool, i32> {
-        settings::run_settings_dialog(cfg)
+        if has_env(b"WAYLAND_DISPLAY\0") {
+            if let Ok(saved) =
+                ui_wayland::run_settings_bar_wayland(cfg, BarVariant::FullSettings)
+            {
+                return Ok(saved);
+            }
+        }
+        if has_env(b"DISPLAY\0") {
+            return settings::run_settings_dialog(cfg);
+        }
+        Err(err::ERR_NO_DISPLAY)
     }
 
     fn run_mode_picker(&self, cfg: &mut AppConfig) -> Result<Option<DefaultCaptureMode>, i32> {
-        settings::run_mode_picker(cfg)
+        if has_env(b"WAYLAND_DISPLAY\0") {
+            if let Ok(confirmed) =
+                ui_wayland::run_settings_bar_wayland(cfg, BarVariant::CompactMode)
+            {
+                return Ok(if confirmed {
+                    Some(cfg.default_mode)
+                } else {
+                    None
+                });
+            }
+        }
+        if has_env(b"DISPLAY\0") {
+            return settings::run_mode_picker(cfg);
+        }
+        Err(err::ERR_NO_DISPLAY)
     }
 
     fn run_recording_session(
@@ -308,13 +342,27 @@ impl PlatformBackend for LinuxBackend {
         initial_format: RecordFormat,
         fps: u32,
     ) -> Result<Option<String>, i32> {
-        record::run_recording_session(
-            region_virtual,
-            canvas_size,
-            output_base_no_ext,
-            initial_format,
-            fps,
-        )
+        if has_env(b"WAYLAND_DISPLAY\0") {
+            if let Ok(res) = ui_wayland::run_recording_session_wayland(
+                region_virtual,
+                canvas_size,
+                output_base_no_ext,
+                initial_format,
+                fps,
+            ) {
+                return Ok(res);
+            }
+        }
+        if has_env(b"DISPLAY\0") {
+            return record::run_recording_session(
+                region_virtual,
+                canvas_size,
+                output_base_no_ext,
+                initial_format,
+                fps,
+            );
+        }
+        Err(err::ERR_NO_DISPLAY)
     }
 }
 
