@@ -193,15 +193,15 @@ fn capture_shell_dbus(window_only: bool) -> Result<RawImage, i32> {
             b"Screenshot\0"
         };
 
-        // Try `org.gnome.Shell.Screenshot` (Cinnamon Muffin + GNOME) then `org.Cinnamon`.
+        // Try `org.cinnamon.Screenshot` (Cinnamon Wayland/X11) first, then `org.gnome.Shell.Screenshot`.
         let targets: [(&[u8], &[u8], &[u8]); 2] = [
             (
-                b"org.gnome.Shell.Screenshot\0",
-                b"/org/gnome/Shell/Screenshot\0",
-                b"org.gnome.Shell.Screenshot\0",
+                b"org.cinnamon.Screenshot\0",
+                b"/org/cinnamon/Screenshot\0",
+                b"org.cinnamon.Screenshot\0",
             ),
             (
-                b"org.Cinnamon\0",
+                b"org.gnome.Shell.Screenshot\0",
                 b"/org/gnome/Shell/Screenshot\0",
                 b"org.gnome.Shell.Screenshot\0",
             ),
