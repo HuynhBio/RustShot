@@ -13,9 +13,11 @@ Phiên bản phát hành đầu tiên của **RustShot** — công cụ chụp m
 #### Chụp màn hình & CLI
 - **Chụp màn hình đa nền tảng & đa màn hình:**
   - Windows: DXGI Desktop Duplication (kèm fallback BitBlt) và xuất PNG qua WIC (`windowscodecs.dll`).
-  - Linux: tải động (`dlopen`) Wayland (`zwlr_screencopy` / portal fallback), X11 (`XShmGetImage`) và `libpng`.
+  - Linux: tải động (`dlopen`) Wayland (`zwlr_screencopy`, `org.cinnamon.Screenshot`, KDE `spectacle -f -b -n`, và `org.freedesktop.portal.Screenshot` qua `libdbus-1.so.3` + tự dọn file tạm portal), X11 (`XShmGetImage` / `XGetImage`) và `libpng` (mã hóa & giải mã BGRA).
   - Hỗ trợ chuẩn tọa độ âm trên đa màn hình và tỷ lệ HiDPI.
-- **Đa chế độ chụp:** Chọn vùng tương tác (`gui`), chụp toàn màn hình (`full` / `Ctrl+A`), chụp theo chỉ số màn hình (`screen [index]`), chụp riêng 1 cửa sổ đang mở (`window` và rê chuột tự bắt khung cửa sổ trên overlay).
+- **Đa chế độ chụp & Chụp riêng 1 cửa sổ đa DE/WM:**
+  - Chọn vùng tương tác (`gui`), chụp toàn màn hình (`full` / `Ctrl+A`), chụp theo chỉ số màn hình (`screen [index]`), chụp riêng 1 cửa sổ (`window`).
+  - Hỗ trợ bấm 1 chạm chọn cửa sổ không bật hộp thoại hệ thống trên Windows, Cinnamon (`SelectWindow` + `ScreenshotWindowById`), KDE Plasma Wayland (`spectacle -u -w -b -n`), Hyprland (`hyprctl clients -j`), Sway (`swaymsg -t get_tree`), mọi DE/WM X11 (`XGrabPointer` + `XGrabKeyboard`), và tự nhận diện khung cửa sổ thuần `#![no_std]` từ ảnh nền (`detect_window_rects`) cho GNOME Wayland.
 - **Bộ phân tích CLI thủ công không phụ thuộc ngoài:** Hỗ trợ `gui`, `full`, `screen`, `window`, `setting`, `-p/--path`, `-d/--delay`, `-c/--clipboard`, `-r/--raw`, `--accept-on-select`, `--last-region`, `--lang <en|vi>`, `-v/--version`, `-h/--help`.
 - **Xuất ảnh, Clipboard, Ghim cửa sổ & Tải lên Imgur:**
   - Lưu nhanh (`Ctrl+S`) và hộp thoại **Save As** gốc của hệ điều hành (`Ctrl+Shift+S`, Win32 `comdlg32` & Linux portal/dialog).
@@ -37,7 +39,7 @@ Phiên bản phát hành đầu tiên của **RustShot** — công cụ chụp m
 - **Khung viền Click-Through & Thanh điều khiển nổi (Milestone 1A):** Khung viền cam `#EA580C` vẽ ngoài vùng quay (chuột xuyên qua hoàn toàn, không dính viền vào video), bộ mã hóa **GIF89a + LZW** tích hợp sẵn trong `shot-core` (`#![no_std]`, không dùng crate ngoài), và trạng thái chờ `READY` cho phép chọn định dạng `MP4`/`GIF` trước khi quay.
 - **Quay MP4 tăng tốc phần cứng (Milestone 1B):**
   - Windows: mã hóa H.264 MP4 phần cứng qua **Windows Media Foundation** (`IMFSinkWriter` + chuyển đổi BT.601 BGRA→NV12 căn chẵn kích thước).
-  - Linux: truyền luồng khung hình sang `ffmpeg` và tự động fallback sạch sang GIF tích hợp nếu thiếu `ffmpeg`.
+  - Linux: hỗ trợ quay 30 FPS qua **PipeWire** (`org.cinnamon.Muffin.ScreenCast` v3 `RecordMonitor`, `org.gnome.Mutter.ScreenCast`, và chuẩn `org.freedesktop.portal.ScreenCast` + `OpenPipeWireRemote` kèm lưu `restore_token` `persist_mode=2` tại `~/.cache/rustshot_pw_token` để bỏ qua hộp thoại chọn màn hình từ lần quay thứ 2 trên KDE/GNOME), `zwlr_screencopy` (wlroots) và X11 `XShmGetImage`; chuẩn hóa tỷ lệ HiDPI trước `videocrop`, poll song song X11 fd + PipeWire fd (`1 MB` pipe buffer) và truyền sang `ffmpeg` (fallback mượt sang GIF tích hợp nếu thiếu `ffmpeg`).
 - **Thu âm thanh tùy chọn & Đồng bộ A/V (Milestone 2):**
   - Thêm 2 nút bật/tắt **Âm thanh hệ thống (Loa)** và **Micro** (mặc định tắt) trên thanh điều khiển nổi.
   - Windows: thu âm **WASAPI Loopback** + **WASAPI Capture** (48 kHz stereo 16-bit PCM, xả gói đồng bộ không dùng luồng nền để loại bỏ hoàn toàn deadlock) và mã hóa luồng **AAC 128 kbps** vào MP4.
@@ -56,9 +58,15 @@ Phiên bản phát hành đầu tiên của **RustShot** — công cụ chụp m
 - **Kiểm toán toàn diện (`AUDIT_REPORT.md` & Recording Audit):**
   - Khắc phục triệt để các lỗi Critical/High/Medium/Low về COM/Win32/X11/Wayland RAII cleanup và truyền cấu hình `dim_alpha`, `hidden_buttons_mask`, `enter_uploads` từ `rustshot.ini`.
   - Chống rò rỉ COM `a_out_raw` khi khởi tạo luồng AAC thất bại một phần, chống PTS nhảy lùi trên `IMFSinkWriter`, bảo vệ `SIGPIPE` trên Linux khi pipe `ffmpeg` bị ngắt, và khóa đổi nguồn âm thanh khi không có luồng AAC đang mở.
+- **Ổn định Linux Wayland / X11 thực tế (Manjaro Cinnamon, KDE Plasma 6, Debian GNOME):**
+  - Sửa lỗi `SIGSEGV` khi `XCloseDisplay` gọi callback `libXext` sau `dlclose` bằng `RTLD_NODELETE` (`dl.rs`).
+  - Sửa lỗi `BadShmSeg` trên XWayland bằng cách cấp phát `Box<XShmSegmentInfo>` trên heap, gọi `XSync` trước `IPC_RMID` và bẫy lỗi MIT-SHM để fallback sạch sang `XPutImage`.
+  - Sửa lỗi giải mã `libpng` (`PNG_FORMAT_BGRA = 0x13`), xóa ngay file ảnh fullscreen tạm do `xdg-desktop-portal-gnome` tạo ra, và đặt thư mục lưu mặc định sang `~/Pictures` / `%USERPROFILE%\Pictures` khi `save_dir` rỗng.
+  - Bổ sung đường dẫn Noto variable font (`NotoSans[wdth,wght].ttf`) và tự động quét `/usr/share/fonts` trong `freetype.rs` để thanh Settings/Mode Bar hiển thị chữ sắc nét trên KDE/Arch/Debian.
+  - Ngăn `XQueryTree` của XWayland làm nhiễu danh sách cửa sổ trên Wayland và xử lý chuẩn phím `Esc` hủy sạch khi chọn cửa sổ.
 
 ### Kiến trúc & Build (Build & Tooling)
 - Ghim phiên bản Rust Nightly ổn định trong `rust-toolchain.toml` (`nightly-2026-12-29` + `rust-src`) và bổ sung alias `cargo check-linux` trong `.cargo/config.toml`.
-- Bổ sung bộ script tự động kiểm tra phụ thuộc, xác minh chính sách Zero-Bloat, chạy unit test và build `release-min` cho cả Windows (`scripts/build.ps1`) và Linux (`scripts/build.sh`), tự động nhận diện cờ `-Z panic-immediate-abort`.
+- Bổ sung bộ script tự động kiểm tra phụ thuộc, xác minh chính sách Zero-Bloat, chạy unit test và build `release-min` cho cả Windows (`scripts/build.ps1`) và Linux (`scripts/build.sh`, cấp sẵn quyền thực thi `100755`, tự tìm `/sbin/ldconfig` trên Debian, kiểm tra `ffmpeg/libx264`, `libdbus-1`, `gst-launch-1.0 + pipewiresrc`, highlight cảnh báo màu ANSI kèm khung tóm tắt phụ thuộc còn thiếu).
 - Bổ sung tài liệu hướng dẫn chi tiết bằng tiếng Việt ([README.md](README.md)).
 

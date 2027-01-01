@@ -64,7 +64,14 @@ RustShot/
   - Khi đang quay: hiển thị bộ đếm `MM:SS`, nút **Tạm dừng / Tiếp tục (Pause/Resume)** và **Dừng & Lưu (Stop / Esc)**.
 - **Mã hóa tối ưu theo nền tảng:**
   - **Windows:** Quay **MP4 (H.264)** tăng tốc phần cứng qua **Windows Media Foundation** (`IMFSinkWriter` + NV12); thu âm **WASAPI Loopback** (âm thanh hệ thống) + **WASAPI Capture** (Micro), trộn PCM stereo 48 kHz và mã hóa **AAC 128 kbps** với bộ đồng bộ PTS chống lệch tiếng khi Pause/Resume.
-  - **Linux:** Truyền luồng khung hình sang `ffmpeg` (H.264 + âm thanh **PipeWire / PulseAudio** AAC); nếu máy không cài `ffmpeg` sẽ tự động chuyển mượt sang bộ mã hóa **GIF89a + LZW** tích hợp sẵn trong `shot-core`.
+  - **Linux:**
+    - **Wayland:** Quay 30 FPS qua **PipeWire** (`org.cinnamon.Muffin.ScreenCast` / `org.gnome.Mutter.ScreenCast` / `org.freedesktop.portal.ScreenCast` + `gst-launch-1.0 pipewiresrc`, tự chuẩn hóa HiDPI và tự lưu `restore_token` tại `~/.cache/rustshot_pw_token` để bỏ qua hộp thoại chọn màn hình từ lần quay thứ 2) hoặc `zwlr_screencopy` (Sway/Hyprland).
+    - **X11:** Chụp trực tiếp qua `XShmGetImage` / `XGetImage`.
+    - Truyền luồng sang `ffmpeg` (H.264 + âm thanh **PipeWire / PulseAudio** AAC); nếu thiếu `ffmpeg` sẽ tự động fallback mượt sang bộ mã hóa **GIF89a + LZW** tích hợp sẵn trong `shot-core`.
+
+### Tương thích Linux DE / WM (Wayland & X11)
+- **Chụp cửa sổ bấm 1 chạm (`RustShot window`):** Hỗ trợ đầy đủ không bật hộp thoại chụp ảnh hệ điều hành trên **Cinnamon** (`SelectWindow`), **KDE Plasma Wayland** (`spectacle -u -w -b -n`), **Hyprland / Sway** (`hyprctl` / `swaymsg`), **mọi DE/WM X11** (`XGrabPointer`), và tự nhận diện khung cửa sổ từ ảnh nền thuần `#![no_std]` (`detect_window_rects`) trên **GNOME Wayland**.
+- **Thư mục lưu mặc định:** Khi `save_dir` trong `rustshot.ini` để trống, ảnh/video mặc định lưu vào **`~/Pictures`** (Linux) hoặc **`%USERPROFILE%\Pictures`** (Windows) và in rõ đường dẫn file ra `stdout`.
 
 ### Cài đặt gọn nhẹ & Đa ngôn ngữ
 - Cửa sổ cài đặt nổi (`RustShot --setting`) cho phép chọn: **Chế độ chụp mặc định**, **Ngôn ngữ (`EN`/`VI`)**, **Phím tắt** và **Thư mục lưu file mặc định**.
@@ -196,14 +203,18 @@ client_id=
 #### Trên Linux
 1. **Rustup** ([https://rustup.rs](https://rustup.rs)) — tự động kích hoạt `rust-toolchain.toml`.
 2. **Trình biên dịch C / Linker:** `gcc` hoặc `clang` (`build-essential` trên Ubuntu/Debian, `base-devel` trên Arch).
-3. **Thư viện hệ thống runtime (tải động qua `dlopen`, không cần gói `-dev` khi biên dịch):**
+3. **Thư viện & công cụ hệ thống runtime (tải động qua `dlopen`, không cần gói `-dev` khi biên dịch):**
    - Bắt buộc cho ảnh/chữ: `libpng16`, `libfreetype6`.
-   - Tùy phiên desktop: `libx11`, `libxext` (X11) và/hoặc `libwayland-client` (Wayland).
-   - Tùy chọn: `libcurl4` (tải lên Imgur), `ffmpeg` + PipeWire-Pulse / PulseAudio (quay MP4 kèm âm thanh; nếu thiếu sẽ tự fallback sang GIF tích hợp).
+   - Tùy phiên desktop: `libx11`, `libxext` (X11), `libwayland-client`, `libdbus-1` (Wayland portal / ScreenCast).
+   - Quay màn hình MP4 & Wayland PipeWire: `ffmpeg` (có `libx264`), `gstreamer1.0-tools` + `gstreamer1.0-plugins-base` + `gstreamer1.0-plugins-good` + `gstreamer1.0-pipewire` (trên Arch/Manjaro: `ffmpeg gstreamer gst-plugins-base gst-plugins-good gst-plugin-pipewire`). Nếu thiếu `ffmpeg`, RustShot tự fallback sang GIF tích hợp.
+   - Tùy chọn: `libcurl4` (tải lên Imgur).
 
 ```bash
-# Ví dụ cài nhanh thư viện runtime trên Ubuntu / Debian
-sudo apt update && sudo apt install -y build-essential libpng16-16 libfreetype6 libx11-6 libxext6 libwayland-client0 libcurl4 ffmpeg
+# Ví dụ cài nhanh phụ thuộc runtime trên Ubuntu / Debian
+sudo apt update && sudo apt install -y build-essential libpng16-16 libfreetype6 libx11-6 libxext6 libwayland-client0 libdbus-1-3 libcurl4 ffmpeg gstreamer1.0-tools gstreamer1.0-plugins-base gstreamer1.0-plugins-good gstreamer1.0-pipewire
+
+# Ví dụ trên Arch / Manjaro
+sudo pacman -S --needed base-devel libpng freetype2 libx11 libxext wayland dbus curl ffmpeg gstreamer gst-plugins-base gst-plugins-good gst-plugin-pipewire
 ```
 
 ---
