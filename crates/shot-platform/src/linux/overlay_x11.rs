@@ -9,6 +9,7 @@ use alloc::boxed::Box;
 use alloc::vec;
 use core::ffi::{c_char, c_int, c_long, c_short, c_uint, c_ulong, c_void};
 use core::ptr;
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use shot_core::compositor::composite_band;
 use shot_core::{
@@ -243,6 +244,15 @@ type XShmPutImageFn = unsafe extern "C" fn(
     c_int,
 ) -> c_int;
 type XSyncFn = unsafe extern "C" fn(*mut c_void, c_int) -> c_int;
+type XErrorHandlerFn = unsafe extern "C" fn(*mut c_void, *mut c_void) -> c_int;
+type XSetErrorHandlerFn = unsafe extern "C" fn(Option<XErrorHandlerFn>) -> Option<XErrorHandlerFn>;
+
+static XSHM_ATTACH_ERR: AtomicBool = AtomicBool::new(false);
+
+unsafe extern "C" fn xshm_error_handler(_dpy: *mut c_void, _ev: *mut c_void) -> c_int {
+    XSHM_ATTACH_ERR.store(true, Ordering::SeqCst);
+    0
+}
 type XCreateFontCursorFn = unsafe extern "C" fn(*mut c_void, c_uint) -> c_ulong;
 type XDefineCursorFn = unsafe extern "C" fn(*mut c_void, c_ulong, c_ulong) -> c_int;
 type XFreeCursorFn = unsafe extern "C" fn(*mut c_void, c_ulong) -> c_int;
@@ -280,13 +290,20 @@ struct XShmStrip {
 }
 
 impl XShmStrip {
-    unsafe fn try_create(dpy: *mut c_void, visual: *mut c_void, depth: c_int) -> Option<Self> {
+    unsafe fn try_create(
+        x11: &DynLib,
+        dpy: *mut c_void,
+        visual: *mut c_void,
+        depth: c_int,
+    ) -> Option<Self> {
         let xext = DynLib::open_any(&[b"libXext.so.6\0", b"libXext.so\0"]).ok()?;
         let query_ext: XShmQueryExtensionFn = xext.symbol(b"XShmQueryExtension\0").ok()?;
         let create_img: XShmCreateImageFn = xext.symbol(b"XShmCreateImage\0").ok()?;
         let shm_attach: XShmAttachFn = xext.symbol(b"XShmAttach\0").ok()?;
         let shm_detach: XShmDetachFn = xext.symbol(b"XShmDetach\0").ok()?;
         let shm_put: XShmPutImageFn = xext.symbol(b"XShmPutImage\0").ok()?;
+        let x_sync: XSyncFn = x11.symbol(b"XSync\0").ok()?;
+        let x_set_err: XSetErrorHandlerFn = x11.symbol(b"XSetErrorHandler\0").ok()?;
 
         if query_ext(dpy) == 0 {
             return None;
@@ -318,8 +335,8 @@ impl XShmStrip {
         }
 
         let addr = shmat(shminfo.shmid, ptr::null(), 0);
-        let _ = shmctl(shminfo.shmid, IPC_RMID, ptr::null_mut());
         if addr as isize == -1 {
+            let _ = shmctl(shminfo.shmid, IPC_RMID, ptr::null_mut());
             if let Some(d) = (*ximg).f_destroy_image {
                 let _ = d(ximg);
             }
@@ -330,7 +347,16 @@ impl XShmStrip {
         shminfo.read_only = 0;
         (*ximg).data = shminfo.shmaddr;
 
-        if shm_attach(dpy, &mut shminfo) == 0 {
+        // Sync after `XShmAttach` BEFORE `IPC_RMID` and trap any async BadShmSeg/BadAccess
+        // error so XWayland/container environments fall back cleanly to `XPutImage`.
+        XSHM_ATTACH_ERR.store(false, Ordering::SeqCst);
+        let prev_handler = x_set_err(Some(xshm_error_handler));
+        let attached = shm_attach(dpy, &mut shminfo) != 0;
+        let _ = x_sync(dpy, 0);
+        let _ = x_set_err(prev_handler);
+        let _ = shmctl(shminfo.shmid, IPC_RMID, ptr::null_mut());
+
+        if !attached || XSHM_ATTACH_ERR.load(Ordering::SeqCst) {
             let _ = shmdt(addr);
             (*ximg).data = ptr::null_mut();
             if let Some(d) = (*ximg).f_destroy_image {
@@ -585,7 +611,7 @@ pub fn run_overlay(bg: &RawImage, state: &mut AppState) -> Result<OverlayAction,
 
         state.dirty.mark_full(bg.width, bg.height);
 
-        let mut shm_strip = XShmStrip::try_create(dpy, visual, depth);
+        let mut shm_strip = XShmStrip::try_create(&x11, dpy, visual, depth);
         let mut fallback_scratch: Box<[u32]> = if shm_strip.is_some() {
             Box::new([])
         } else {

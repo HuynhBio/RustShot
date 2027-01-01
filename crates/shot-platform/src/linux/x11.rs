@@ -6,6 +6,7 @@
 use alloc::vec;
 use core::ffi::{c_char, c_int, c_long, c_uint, c_ulong, c_void};
 use core::ptr;
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use shot_core::{err, RawImage, Rect};
 
@@ -111,6 +112,17 @@ type XGetImageFn = unsafe extern "C" fn(
     c_int,
 ) -> *mut XImage;
 
+type XSyncFn = unsafe extern "C" fn(*mut c_void, c_int) -> c_int;
+type XErrorHandlerFn = unsafe extern "C" fn(*mut c_void, *mut c_void) -> c_int;
+type XSetErrorHandlerFn = unsafe extern "C" fn(Option<XErrorHandlerFn>) -> Option<XErrorHandlerFn>;
+
+static XSHM_CAP_ERR: AtomicBool = AtomicBool::new(false);
+
+unsafe extern "C" fn xshm_cap_error_handler(_dpy: *mut c_void, _ev: *mut c_void) -> c_int {
+    XSHM_CAP_ERR.store(true, Ordering::SeqCst);
+    0
+}
+
 type XShmQueryExtensionFn = unsafe extern "C" fn(*mut c_void) -> c_int;
 type XShmCreateImageFn = unsafe extern "C" fn(
     *mut c_void,
@@ -172,7 +184,7 @@ pub fn capture_screen(screen_index: Option<usize>) -> Result<RawImage, i32> {
             None => Rect::new(0, 0, attrs.width as u32, attrs.height as u32),
         };
 
-        let result = capture_xshm(dpy, root, &attrs, target)
+        let result = capture_xshm(&x11, dpy, root, &attrs, target)
             .or_else(|_| capture_xgetimage(dpy, root, x_get_image, target));
 
         x_close(dpy);
@@ -209,7 +221,7 @@ pub(crate) fn capture_region(target: Rect) -> Result<RawImage, i32> {
             x_close(dpy);
             return Err(err::ERR_INVALID_ARG);
         };
-        let res = capture_xshm(dpy, root, &attrs, clamped)
+        let res = capture_xshm(&x11, dpy, root, &attrs, clamped)
             .or_else(|_| capture_xgetimage(dpy, root, x_get_image, clamped));
         x_close(dpy);
         res
@@ -247,6 +259,7 @@ unsafe fn query_randr_monitor(
 }
 
 unsafe fn capture_xshm(
+    x11: &DynLib,
     dpy: *mut c_void,
     root: c_ulong,
     attrs: &XWindowAttributes,
@@ -258,6 +271,8 @@ unsafe fn capture_xshm(
     let shm_attach: XShmAttachFn = xext.symbol(b"XShmAttach\0")?;
     let shm_detach: XShmDetachFn = xext.symbol(b"XShmDetach\0")?;
     let shm_get_img: XShmGetImageFn = xext.symbol(b"XShmGetImage\0")?;
+    let x_sync: XSyncFn = x11.symbol(b"XSync\0")?;
+    let x_set_err: XSetErrorHandlerFn = x11.symbol(b"XSetErrorHandler\0")?;
 
     if query_ext(dpy) == 0 {
         return Err(err::ERR_UNSUPPORTED);
@@ -290,9 +305,8 @@ unsafe fn capture_xshm(
     }
 
     let addr = shmat(shminfo.shmid, ptr::null(), 0);
-    // Mark segment for automatic removal once detached.
-    let _ = shmctl(shminfo.shmid, IPC_RMID, ptr::null_mut());
     if addr as isize == -1 {
+        let _ = shmctl(shminfo.shmid, IPC_RMID, ptr::null_mut());
         destroy_ximage(ximg);
         return Err(err::ERR_CAPTURE_FAILED);
     }
@@ -301,8 +315,16 @@ unsafe fn capture_xshm(
     (*ximg).data = shminfo.shmaddr;
     shminfo.read_only = 0;
 
-    if shm_attach(dpy, &mut shminfo) == 0 {
+    XSHM_CAP_ERR.store(false, Ordering::SeqCst);
+    let prev_handler = x_set_err(Some(xshm_cap_error_handler));
+    let attached = shm_attach(dpy, &mut shminfo) != 0;
+    let _ = x_sync(dpy, 0);
+    let _ = x_set_err(prev_handler);
+    let _ = shmctl(shminfo.shmid, IPC_RMID, ptr::null_mut());
+
+    if !attached || XSHM_CAP_ERR.load(Ordering::SeqCst) {
         let _ = shmdt(addr);
+        (*ximg).data = ptr::null_mut();
         destroy_ximage(ximg);
         return Err(err::ERR_CAPTURE_FAILED);
     }
