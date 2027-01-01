@@ -20,6 +20,7 @@ use shot_core::{err, RawImage, Rect};
 
 use super::dl::DynLib;
 use super::io::{monotonic_micros, write_file_bytes};
+use super::portal::ScreenCastSession;
 use super::wayland;
 use super::x11::capture_region;
 
@@ -46,8 +47,12 @@ const XK_RETURN: c_ulong = 0xff0d;
 const XK_SPACE: c_ulong = 0x0020;
 const BORDER_PX: i32 = 2;
 const SIGPIPE: c_int = 13;
+const SIGTERM: c_int = 15;
 const SIG_DFL: usize = 0;
 const SIG_IGN: usize = 1;
+const F_GETFL: c_int = 3;
+const F_SETFL: c_int = 4;
+const O_NONBLOCK: c_int = 0x800;
 
 #[repr(C)]
 struct PollFd {
@@ -171,13 +176,160 @@ extern "C" {
     fn poll(fds: *mut PollFd, nfds: c_ulong, timeout: c_int) -> c_int;
     fn fork() -> c_int;
     fn waitpid(pid: c_int, status: *mut c_int, options: c_int) -> c_int;
+    fn kill(pid: c_int, sig: c_int) -> c_int;
+    fn fcntl(fd: c_int, cmd: c_int, ...) -> c_int;
     fn pipe(fds: *mut c_int) -> c_int;
     fn dup2(oldfd: c_int, newfd: c_int) -> c_int;
+    fn read(fd: c_int, buf: *mut c_void, count: usize) -> isize;
     fn write(fd: c_int, buf: *const c_void, count: usize) -> isize;
     fn close(fd: c_int) -> c_int;
     fn _exit(status: c_int) -> !;
     fn execvp(file: *const c_char, argv: *const *const c_char) -> c_int;
     fn signal(sig: c_int, handler: usize) -> usize;
+}
+
+/// Zero-flash Wayland PipeWire frame reader (`Muffin/Mutter ScreenCast` + `gst-launch-1.0 pipewiresrc`).
+struct PipeWireFrameReader {
+    _session: ScreenCastSession,
+    pid: c_int,
+    stdout_fd: c_int,
+    frame_bytes: usize,
+    acc: alloc::vec::Vec<u8>,
+    latest: alloc::vec::Vec<u32>,
+    has_frame: bool,
+    eof: bool,
+}
+
+impl PipeWireFrameReader {
+    fn try_open(region: Rect, fps: u32) -> Option<Self> {
+        let session = ScreenCastSession::open_area(region).ok()?;
+        let mut fds = [0 as c_int; 2];
+        // SAFETY: Spawns `gst-launch-1.0 -q pipewiresrc path=<node_id> ! ... ! fdsink fd=1`
+        // reading raw BGRA frames non-blockingly over stdout pipe.
+        unsafe {
+            if pipe(fds.as_mut_ptr()) != 0 {
+                return None;
+            }
+            let pid = fork();
+            if pid < 0 {
+                let _ = close(fds[0]);
+                let _ = close(fds[1]);
+                return None;
+            }
+            if pid == 0 {
+                let _ = signal(SIGPIPE, SIG_DFL);
+                let _ = close(fds[0]);
+                let _ = dup2(fds[1], 1);
+                let _ = close(fds[1]);
+
+                let mut nb = [0u8; 20];
+                let mut path_arg = String::from("path=");
+                if let Ok(s) = core::str::from_utf8(format_u64(session.node_id as u64, &mut nb)) {
+                    path_arg.push_str(s);
+                }
+                path_arg.push('\0');
+
+                let mut caps_arg = String::from("video/x-raw,format=BGRA,width=");
+                if let Ok(s) = core::str::from_utf8(format_u64(region.w as u64, &mut nb)) {
+                    caps_arg.push_str(s);
+                }
+                caps_arg.push_str(",height=");
+                if let Ok(s) = core::str::from_utf8(format_u64(region.h as u64, &mut nb)) {
+                    caps_arg.push_str(s);
+                }
+                caps_arg.push_str(",framerate=");
+                if let Ok(s) = core::str::from_utf8(format_u64(fps.clamp(1, 60) as u64, &mut nb)) {
+                    caps_arg.push_str(s);
+                }
+                caps_arg.push_str("/1\0");
+
+                let argv: [*const c_char; 13] = [
+                    b"gst-launch-1.0\0".as_ptr().cast::<c_char>(),
+                    b"-q\0".as_ptr().cast::<c_char>(),
+                    b"pipewiresrc\0".as_ptr().cast::<c_char>(),
+                    path_arg.as_ptr().cast::<c_char>(),
+                    b"!\0".as_ptr().cast::<c_char>(),
+                    b"videorate\0".as_ptr().cast::<c_char>(),
+                    b"!\0".as_ptr().cast::<c_char>(),
+                    b"videoconvert\0".as_ptr().cast::<c_char>(),
+                    b"!\0".as_ptr().cast::<c_char>(),
+                    caps_arg.as_ptr().cast::<c_char>(),
+                    b"!\0".as_ptr().cast::<c_char>(),
+                    b"fdsink\0".as_ptr().cast::<c_char>(),
+                    ptr::null(),
+                ];
+                execvp(b"gst-launch-1.0\0".as_ptr().cast::<c_char>(), argv.as_ptr());
+                _exit(127);
+            }
+            let _ = close(fds[1]);
+            let fl = fcntl(fds[0], F_GETFL, 0);
+            if fl >= 0 {
+                let _ = fcntl(fds[0], F_SETFL, fl | O_NONBLOCK);
+            }
+            let frame_bytes = (region.w as usize) * (region.h as usize) * 4;
+            Some(Self {
+                _session: session,
+                pid,
+                stdout_fd: fds[0],
+                frame_bytes,
+                acc: alloc::vec::Vec::with_capacity(frame_bytes),
+                latest: vec![0xFF00_0000u32; (region.w as usize) * (region.h as usize)],
+                has_frame: false,
+                eof: false,
+            })
+        }
+    }
+
+    /// Non-blockingly drains all complete BGRA frames currently queued from PipeWire.
+    /// Returns `true` if at least one fresh frame arrived.
+    fn drain_latest(&mut self) -> bool {
+        let mut got = false;
+        let mut tmp = [0u8; 65536];
+        // SAFETY: Non-blocking read from `gst-launch-1.0` stdout pipe.
+        unsafe {
+            loop {
+                let need = (self.frame_bytes - self.acc.len()).min(tmp.len());
+                let n = read(self.stdout_fd, tmp.as_mut_ptr().cast::<c_void>(), need);
+                if n == 0 {
+                    self.eof = true;
+                    break;
+                }
+                if n < 0 {
+                    break;
+                }
+                self.acc.extend_from_slice(&tmp[..n as usize]);
+                if self.acc.len() == self.frame_bytes {
+                    ptr::copy_nonoverlapping(
+                        self.acc.as_ptr(),
+                        self.latest.as_mut_ptr().cast::<u8>(),
+                        self.frame_bytes,
+                    );
+                    self.acc.clear();
+                    self.has_frame = true;
+                    got = true;
+                }
+            }
+        }
+        got
+    }
+}
+
+impl Drop for PipeWireFrameReader {
+    fn drop(&mut self) {
+        // SAFETY: Terminates and reaps `gst-launch-1.0` child cleanly before `ScreenCastSession::drop`.
+        unsafe {
+            if self.stdout_fd >= 0 {
+                let _ = close(self.stdout_fd);
+                self.stdout_fd = -1;
+            }
+            if self.pid > 0 {
+                let _ = kill(self.pid, SIGTERM);
+                let mut status: c_int = 0;
+                let _ = waitpid(self.pid, &mut status, 0);
+                self.pid = 0;
+            }
+        }
+    }
 }
 
 /// RAII child-process pipe streaming raw BGRA frames (plus optional PipeWire/PulseAudio) to `ffmpeg`.
@@ -582,10 +734,12 @@ pub fn run_recording_session(
     // Start in `Idle` (Ready) so the user can choose `MP4` or `GIF` before starting capture.
     let mut session = RecordSessionState::idle(initial_format);
     let mut enc: Option<LinuxEncoder> = None;
+    let mut pw_reader: Option<PipeWireFrameReader> = None;
     let mut last_frame_elapsed_us: u64 = 0;
 
     let start_enc = |session: &mut RecordSessionState,
                      enc: &mut Option<LinuxEncoder>,
+                     pw_reader: &mut Option<PipeWireFrameReader>,
                      last_frame_elapsed_us: &mut u64| {
         let want_fmt = session.format;
         let use_fps = if fps > 0 && want_fmt == RecordFormat::Mp4 {
@@ -605,9 +759,16 @@ pub fn run_recording_session(
         session.format = actual;
         session.start_recording(monotonic_micros(), if actual == want_fmt { use_fps } else { 0 });
         *last_frame_elapsed_us = 0;
-        if let Ok(first) = capture_record_frame(region, on_wayland) {
-            e.push_frame(&first.pixels, session.gif_delay_cs(), output_base_no_ext, region);
-            session.format = e.actual_format();
+        *pw_reader = if on_wayland {
+            PipeWireFrameReader::try_open(region, session.target_fps)
+        } else {
+            None
+        };
+        if pw_reader.is_none() {
+            if let Ok(first) = capture_record_frame(region, on_wayland) {
+                e.push_frame(&first.pixels, session.gif_delay_cs(), output_base_no_ext, region);
+                session.format = e.actual_format();
+            }
         }
         *enc = Some(e);
     };
@@ -744,22 +905,35 @@ pub fn run_recording_session(
             }
 
             let now = monotonic_micros();
+            if let Some(ref mut pw) = pw_reader {
+                pw.drain_latest();
+                if pw.eof && !pw.has_frame {
+                    pw_reader = None;
+                }
+            }
             if session.tick(now) {
-                if let (Ok(frame), Some(ref mut e)) =
-                    (capture_record_frame(region, on_wayland), &mut enc)
-                {
+                let captured_pixels: Option<alloc::vec::Vec<u32>> = if let Some(ref mut pw) = pw_reader {
+                    pw.drain_latest();
+                    if pw.has_frame {
+                        Some(pw.latest.clone())
+                    } else {
+                        None
+                    }
+                } else {
+                    capture_record_frame(region, on_wayland)
+                        .ok()
+                        .map(|f| f.pixels.into_vec())
+                };
+                if let (Some(pixels), Some(ref mut e)) = (captured_pixels, &mut enc) {
                     let dt_us = session.elapsed_us.saturating_sub(last_frame_elapsed_us);
                     last_frame_elapsed_us = session.elapsed_us;
                     match e.actual_format() {
                         RecordFormat::Mp4 => {
-                            // Emit exact CFR frame count matching real wall-clock elapsed time
-                            // so MP4 playback speed & A/V sync stay 1.0x even when D-Bus capture
-                            // takes > 1 frame interval.
                             let interval = session.frame_interval_us().max(1);
                             let repeats = ((dt_us + interval / 2) / interval).clamp(1, 30);
                             for _ in 0..repeats {
                                 e.push_frame(
-                                    &frame.pixels,
+                                    &pixels,
                                     session.gif_delay_cs(),
                                     output_base_no_ext,
                                     region,
@@ -771,7 +945,7 @@ pub fn run_recording_session(
                         }
                         RecordFormat::Gif => {
                             let delay_cs = ((dt_us + 5_000) / 10_000).clamp(2, 500) as u16;
-                            e.push_frame(&frame.pixels, delay_cs, output_base_no_ext, region);
+                            e.push_frame(&pixels, delay_cs, output_base_no_ext, region);
                         }
                     }
                     session.format = e.actual_format();
@@ -801,8 +975,14 @@ pub fn run_recording_session(
                                 RecBarHit::ToggleFormat => {
                                     session.toggle_format();
                                     if session.phase != RecordPhase::Idle {
+                                        pw_reader = None;
                                         enc = None;
-                                        start_enc(&mut session, &mut enc, &mut last_frame_elapsed_us);
+                                        start_enc(
+                                            &mut session,
+                                            &mut enc,
+                                            &mut pw_reader,
+                                            &mut last_frame_elapsed_us,
+                                        );
                                     }
                                     needs_redraw = true;
                                 }
@@ -820,7 +1000,12 @@ pub fn run_recording_session(
                                 }
                                 RecBarHit::PauseResume => {
                                     if session.phase == RecordPhase::Idle {
-                                        start_enc(&mut session, &mut enc, &mut last_frame_elapsed_us);
+                                        start_enc(
+                                            &mut session,
+                                            &mut enc,
+                                            &mut pw_reader,
+                                            &mut last_frame_elapsed_us,
+                                        );
                                     } else {
                                         session.toggle_pause(monotonic_micros());
                                     }
@@ -843,7 +1028,12 @@ pub fn run_recording_session(
                         } else if session.phase == RecordPhase::Idle
                             && (sym == XK_RETURN || sym == XK_SPACE)
                         {
-                            start_enc(&mut session, &mut enc, &mut last_frame_elapsed_us);
+                            start_enc(
+                                &mut session,
+                                &mut enc,
+                                &mut pw_reader,
+                                &mut last_frame_elapsed_us,
+                            );
                             needs_redraw = true;
                         }
                     }
@@ -864,6 +1054,7 @@ pub fn run_recording_session(
         let _ = x_close(dpy);
     }
 
+    drop(pw_reader);
     match enc {
         Some(e) => e.finish(),
         None => Ok(None),

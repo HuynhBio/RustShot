@@ -502,6 +502,341 @@ fn capture_cinnamon_select_window() -> Result<RawImage, i32> {
     }
 }
 
+/// Live RAII Muffin/Mutter `ScreenCast` D-Bus session streaming a cropped region over PipeWire.
+/// Calls `Session.Stop()` automatically on `Drop` — zero white flash, zero OS dialog.
+pub struct ScreenCastSession {
+    dbus: DynLib,
+    conn: *mut c_void,
+    dest: &'static [u8],
+    session_iface: &'static [u8],
+    session_path: Vec<u8>,
+    pub node_id: u32,
+}
+
+impl ScreenCastSession {
+    /// Opens a silent `ScreenCast` session (`org.cinnamon.Muffin.ScreenCast` or
+    /// `org.gnome.Mutter.ScreenCast`) for `region` and returns the live PipeWire `node_id`.
+    pub fn open_area(region: Rect) -> Result<Self, i32> {
+        if region.is_empty() {
+            return Err(err::ERR_INVALID_ARG);
+        }
+        let dbus = DynLib::open_any(&[b"libdbus-1.so.3\0", b"libdbus-1.so\0"])?;
+
+        // SAFETY: Standard `libdbus-1.so.3` C ABI; cleans up every message/error on early return.
+        unsafe {
+            let err_init: DBusErrorInitFn = dbus.symbol(b"dbus_error_init\0")?;
+            let err_free: DBusErrorFreeFn = dbus.symbol(b"dbus_error_free\0")?;
+            let err_is_set: DBusErrorIsSetFn = dbus.symbol(b"dbus_error_is_set\0")?;
+            let bus_get: DBusBusGetFn = dbus.symbol(b"dbus_bus_get\0")?;
+            let bus_add_match: DBusBusAddMatchFn = dbus.symbol(b"dbus_bus_add_match\0")?;
+            let bus_remove_match: DBusBusRemoveMatchFn = dbus.symbol(b"dbus_bus_remove_match\0")?;
+            let conn_flush: DBusConnectionFlushFn = dbus.symbol(b"dbus_connection_flush\0")?;
+            let conn_send_block: DBusConnectionSendReplyBlockFn =
+                dbus.symbol(b"dbus_connection_send_with_reply_and_block\0")?;
+            let conn_rw: DBusConnectionReadWriteFn =
+                dbus.symbol(b"dbus_connection_read_write\0")?;
+            let conn_pop: DBusConnectionPopMessageFn =
+                dbus.symbol(b"dbus_connection_pop_message\0")?;
+            let conn_unref: DBusConnectionUnrefFn = dbus.symbol(b"dbus_connection_unref\0")?;
+            let msg_new_call: DBusMessageNewMethodCallFn =
+                dbus.symbol(b"dbus_message_new_method_call\0")?;
+            let msg_unref: DBusMessageUnrefFn = dbus.symbol(b"dbus_message_unref\0")?;
+            let msg_is_signal: DBusMessageIsSignalFn = dbus.symbol(b"dbus_message_is_signal\0")?;
+            let msg_get_path: DBusMessageGetPathFn = dbus.symbol(b"dbus_message_get_path\0")?;
+            let iter_init_append: DBusMessageIterInitAppendFn =
+                dbus.symbol(b"dbus_message_iter_init_append\0")?;
+            let iter_append_basic: DBusMessageIterAppendBasicFn =
+                dbus.symbol(b"dbus_message_iter_append_basic\0")?;
+            let iter_open_container: DBusMessageIterOpenContainerFn =
+                dbus.symbol(b"dbus_message_iter_open_container\0")?;
+            let iter_close_container: DBusMessageIterCloseContainerFn =
+                dbus.symbol(b"dbus_message_iter_close_container\0")?;
+            let iter_init: DBusMessageIterInitFn = dbus.symbol(b"dbus_message_iter_init\0")?;
+            let iter_get_type: DBusMessageIterGetArgTypeFn =
+                dbus.symbol(b"dbus_message_iter_get_arg_type\0")?;
+            let iter_get_basic: DBusMessageIterGetBasicFn =
+                dbus.symbol(b"dbus_message_iter_get_basic\0")?;
+
+            let mut derr = DBusErrorBuf([0; 8]);
+            err_init(&mut derr);
+            let conn = bus_get(DBUS_BUS_SESSION, &mut derr);
+            if conn.is_null() || err_is_set(&derr) != 0 {
+                err_free(&mut derr);
+                if !conn.is_null() {
+                    conn_unref(conn);
+                }
+                return Err(err::ERR_UNSUPPORTED);
+            }
+
+            let backends: [(&'static [u8], &'static [u8], &'static [u8], &'static [u8], &'static [u8]); 2] = [
+                (
+                    b"org.cinnamon.Muffin.ScreenCast\0",
+                    b"/org/cinnamon/Muffin/ScreenCast\0",
+                    b"org.cinnamon.Muffin.ScreenCast.Session\0",
+                    b"org.cinnamon.Muffin.ScreenCast.Stream\0",
+                    b"type='signal',interface='org.cinnamon.Muffin.ScreenCast.Stream',member='PipeWireStreamAdded'\0",
+                ),
+                (
+                    b"org.gnome.Mutter.ScreenCast\0",
+                    b"/org/gnome/Mutter/ScreenCast\0",
+                    b"org.gnome.Mutter.ScreenCast.Session\0",
+                    b"org.gnome.Mutter.ScreenCast.Stream\0",
+                    b"type='signal',interface='org.gnome.Mutter.ScreenCast.Stream',member='PipeWireStreamAdded'\0",
+                ),
+            ];
+
+            for &(dest, obj_path, sess_iface, stream_iface, match_rule) in &backends {
+                // 1. CreateSession({}) -> session_path
+                let cmsg = msg_new_call(
+                    dest.as_ptr().cast::<c_char>(),
+                    obj_path.as_ptr().cast::<c_char>(),
+                    dest.as_ptr().cast::<c_char>(),
+                    b"CreateSession\0".as_ptr().cast::<c_char>(),
+                );
+                if cmsg.is_null() {
+                    continue;
+                }
+                let mut root_it = DBusIterBuf([0; 16]);
+                iter_init_append(cmsg, &mut root_it);
+                let mut dict_it = DBusIterBuf([0; 16]);
+                if iter_open_container(
+                    &mut root_it,
+                    DBUS_TYPE_ARRAY,
+                    b"{sv}\0".as_ptr().cast::<c_char>(),
+                    &mut dict_it,
+                ) != 0
+                {
+                    let _ = iter_close_container(&mut root_it, &mut dict_it);
+                }
+                err_init(&mut derr);
+                let creply = conn_send_block(conn, cmsg, 2000, &mut derr);
+                msg_unref(cmsg);
+                if creply.is_null() || err_is_set(&derr) != 0 {
+                    err_free(&mut derr);
+                    if !creply.is_null() {
+                        msg_unref(creply);
+                    }
+                    continue;
+                }
+                let mut session_path = Vec::new();
+                let mut rit = DBusIterBuf([0; 16]);
+                if iter_init(creply, &mut rit) != 0
+                    && iter_get_type(&mut rit) == DBUS_TYPE_OBJECT_PATH
+                {
+                    let mut p: *const c_char = ptr::null();
+                    iter_get_basic(&mut rit, (&mut p as *mut *const c_char).cast::<c_void>());
+                    session_path.extend_from_slice(cstr_bytes(p));
+                    session_path.push(0);
+                }
+                msg_unref(creply);
+                if session_path.len() <= 1 {
+                    continue;
+                }
+
+                // 2. Subscribe to PipeWireStreamAdded BEFORE RecordArea + Start.
+                err_init(&mut derr);
+                bus_add_match(conn, match_rule.as_ptr().cast::<c_char>(), &mut derr);
+                err_free(&mut derr);
+                conn_flush(conn);
+
+                // 3. RecordArea(x, y, w, h, {"cursor-mode": u32(1)}) -> stream_path
+                let rmsg = msg_new_call(
+                    dest.as_ptr().cast::<c_char>(),
+                    session_path.as_ptr().cast::<c_char>(),
+                    sess_iface.as_ptr().cast::<c_char>(),
+                    b"RecordArea\0".as_ptr().cast::<c_char>(),
+                );
+                if rmsg.is_null() {
+                    bus_remove_match(conn, match_rule.as_ptr().cast::<c_char>(), ptr::null_mut());
+                    continue;
+                }
+                let mut r_it = DBusIterBuf([0; 16]);
+                iter_init_append(rmsg, &mut r_it);
+                let x_v: i32 = region.x;
+                let y_v: i32 = region.y;
+                let w_v: i32 = region.w as i32;
+                let h_v: i32 = region.h as i32;
+                let _ = iter_append_basic(&mut r_it, DBUS_TYPE_INT32, (&x_v as *const i32).cast::<c_void>());
+                let _ = iter_append_basic(&mut r_it, DBUS_TYPE_INT32, (&y_v as *const i32).cast::<c_void>());
+                let _ = iter_append_basic(&mut r_it, DBUS_TYPE_INT32, (&w_v as *const i32).cast::<c_void>());
+                let _ = iter_append_basic(&mut r_it, DBUS_TYPE_INT32, (&h_v as *const i32).cast::<c_void>());
+                let mut props_it = DBusIterBuf([0; 16]);
+                if iter_open_container(
+                    &mut r_it,
+                    DBUS_TYPE_ARRAY,
+                    b"{sv}\0".as_ptr().cast::<c_char>(),
+                    &mut props_it,
+                ) != 0
+                {
+                    let mut ent_it = DBusIterBuf([0; 16]);
+                    if iter_open_container(&mut props_it, DBUS_TYPE_DICT_ENTRY, ptr::null(), &mut ent_it) != 0 {
+                        let kptr: *const c_char = b"cursor-mode\0".as_ptr().cast::<c_char>();
+                        let _ = iter_append_basic(
+                            &mut ent_it,
+                            DBUS_TYPE_STRING,
+                            (&kptr as *const *const c_char).cast::<c_void>(),
+                        );
+                        let mut v_it = DBusIterBuf([0; 16]);
+                        if iter_open_container(
+                            &mut ent_it,
+                            DBUS_TYPE_VARIANT,
+                            b"u\0".as_ptr().cast::<c_char>(),
+                            &mut v_it,
+                        ) != 0
+                        {
+                            let embedded_cursor: u32 = 1;
+                            let _ = iter_append_basic(
+                                &mut v_it,
+                                DBUS_TYPE_UINT32,
+                                (&embedded_cursor as *const u32).cast::<c_void>(),
+                            );
+                            let _ = iter_close_container(&mut ent_it, &mut v_it);
+                        }
+                        let _ = iter_close_container(&mut props_it, &mut ent_it);
+                    }
+                    let _ = iter_close_container(&mut r_it, &mut props_it);
+                }
+
+                err_init(&mut derr);
+                let rreply = conn_send_block(conn, rmsg, 2000, &mut derr);
+                msg_unref(rmsg);
+                if rreply.is_null() || err_is_set(&derr) != 0 {
+                    err_free(&mut derr);
+                    if !rreply.is_null() {
+                        msg_unref(rreply);
+                    }
+                    bus_remove_match(conn, match_rule.as_ptr().cast::<c_char>(), ptr::null_mut());
+                    continue;
+                }
+                let mut stream_path = Vec::new();
+                let mut srit = DBusIterBuf([0; 16]);
+                if iter_init(rreply, &mut srit) != 0
+                    && iter_get_type(&mut srit) == DBUS_TYPE_OBJECT_PATH
+                {
+                    let mut p: *const c_char = ptr::null();
+                    iter_get_basic(&mut srit, (&mut p as *mut *const c_char).cast::<c_void>());
+                    stream_path.extend_from_slice(cstr_bytes(p));
+                }
+                msg_unref(rreply);
+
+                // 4. Session.Start()
+                let smsg = msg_new_call(
+                    dest.as_ptr().cast::<c_char>(),
+                    session_path.as_ptr().cast::<c_char>(),
+                    sess_iface.as_ptr().cast::<c_char>(),
+                    b"Start\0".as_ptr().cast::<c_char>(),
+                );
+                if !smsg.is_null() {
+                    err_init(&mut derr);
+                    let sreply = conn_send_block(conn, smsg, 2000, &mut derr);
+                    msg_unref(smsg);
+                    err_free(&mut derr);
+                    if !sreply.is_null() {
+                        msg_unref(sreply);
+                    }
+                }
+
+                // 5. Wait up to 3s for PipeWireStreamAdded(u32 node_id).
+                let mut found_node: Option<u32> = None;
+                for _ in 0..30 {
+                    if conn_rw(conn, 100) == 0 {
+                        break;
+                    }
+                    loop {
+                        let inc = conn_pop(conn);
+                        if inc.is_null() {
+                            break;
+                        }
+                        let is_pw = msg_is_signal(
+                            inc,
+                            stream_iface.as_ptr().cast::<c_char>(),
+                            b"PipeWireStreamAdded\0".as_ptr().cast::<c_char>(),
+                        ) != 0;
+                        if is_pw
+                            && (stream_path.is_empty()
+                                || cstr_bytes(msg_get_path(inc)) == stream_path.as_slice())
+                        {
+                            let mut pit = DBusIterBuf([0; 16]);
+                            if iter_init(inc, &mut pit) != 0
+                                && iter_get_type(&mut pit) == DBUS_TYPE_UINT32
+                            {
+                                let mut nid: u32 = 0;
+                                iter_get_basic(&mut pit, (&mut nid as *mut u32).cast::<c_void>());
+                                if nid > 0 {
+                                    found_node = Some(nid);
+                                }
+                            }
+                        }
+                        msg_unref(inc);
+                        if found_node.is_some() {
+                            break;
+                        }
+                    }
+                    if found_node.is_some() {
+                        break;
+                    }
+                }
+
+                bus_remove_match(conn, match_rule.as_ptr().cast::<c_char>(), ptr::null_mut());
+
+                if let Some(node_id) = found_node {
+                    return Ok(Self {
+                        dbus,
+                        conn,
+                        dest,
+                        session_iface: sess_iface,
+                        session_path,
+                        node_id,
+                    });
+                }
+            }
+
+            conn_unref(conn);
+            Err(err::ERR_UNSUPPORTED)
+        }
+    }
+}
+
+impl Drop for ScreenCastSession {
+    fn drop(&mut self) {
+        if self.conn.is_null() {
+            return;
+        }
+        // SAFETY: Calls `Session.Stop()` and unrefs D-Bus connection cleanly.
+        unsafe {
+            if let (Ok(msg_new), Ok(msg_unref), Ok(send_block), Ok(err_init), Ok(err_free), Ok(conn_unref)) = (
+                self.dbus.symbol::<DBusMessageNewMethodCallFn>(b"dbus_message_new_method_call\0"),
+                self.dbus.symbol::<DBusMessageUnrefFn>(b"dbus_message_unref\0"),
+                self.dbus.symbol::<DBusConnectionSendReplyBlockFn>(
+                    b"dbus_connection_send_with_reply_and_block\0",
+                ),
+                self.dbus.symbol::<DBusErrorInitFn>(b"dbus_error_init\0"),
+                self.dbus.symbol::<DBusErrorFreeFn>(b"dbus_error_free\0"),
+                self.dbus.symbol::<DBusConnectionUnrefFn>(b"dbus_connection_unref\0"),
+            ) {
+                let msg = msg_new(
+                    self.dest.as_ptr().cast::<c_char>(),
+                    self.session_path.as_ptr().cast::<c_char>(),
+                    self.session_iface.as_ptr().cast::<c_char>(),
+                    b"Stop\0".as_ptr().cast::<c_char>(),
+                );
+                if !msg.is_null() {
+                    let mut derr = DBusErrorBuf([0; 8]);
+                    err_init(&mut derr);
+                    let rep = send_block(self.conn, msg, 1000, &mut derr);
+                    msg_unref(msg);
+                    err_free(&mut derr);
+                    if !rep.is_null() {
+                        msg_unref(rep);
+                    }
+                }
+                conn_unref(self.conn);
+            }
+            self.conn = ptr::null_mut();
+        }
+    }
+}
+
 /// Captures a specific screen region silently via compositor D-Bus (`ScreenshotArea`) for
 /// Wayland screen recording on Cinnamon (`iiiibsb`) and GNOME (`iiiibs`), with zero OS dialog.
 pub fn capture_area_silent(region: Rect) -> Result<RawImage, i32> {
