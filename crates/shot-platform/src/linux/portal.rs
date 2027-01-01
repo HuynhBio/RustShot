@@ -1459,7 +1459,10 @@ fn capture_portal_ex(interactive: bool) -> Result<RawImage, i32> {
         }
         let uri = uri_bytes.ok_or(err::ERR_CAPTURE_FAILED)?;
         let path_nul = decode_file_uri(&uri).ok_or(err::ERR_CAPTURE_FAILED)?;
-        let png_data = read_all_file_cstr(&path_nul)?;
-        decode_png(&png_data)
+        let png_data = read_all_file_cstr(&path_nul);
+        // Remove the temporary fullscreen file created by xdg-desktop-portal (e.g. GNOME puts it
+        // in ~/Pictures/Screenshots/) so only RustShot's own cropped output remains.
+        let _ = unlink(path_nul.as_ptr().cast::<c_char>());
+        decode_png(&png_data?)
     }
 }

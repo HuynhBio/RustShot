@@ -126,10 +126,39 @@ fn save_last_region(cfg: &AppConfig, r: Rect) {
     let _ = write_file_bytes(&last_region_path(cfg), &buf);
 }
 
+fn resolve_save_dir(cfg: &AppConfig) -> String {
+    if !cfg.save_dir.is_empty() {
+        let _ = std::fs::create_dir_all(&cfg.save_dir);
+        return cfg.save_dir.clone();
+    }
+    #[cfg(windows)]
+    {
+        if let Ok(home) = std::env::var("USERPROFILE") {
+            let pics = join_path(&home, "Pictures");
+            if std::path::Path::new(&pics).is_dir() {
+                return pics;
+            }
+            return home;
+        }
+        String::new()
+    }
+    #[cfg(not(windows))]
+    {
+        if let Ok(home) = std::env::var("HOME") {
+            let pics = join_path(&home, "Pictures");
+            if std::path::Path::new(&pics).is_dir() {
+                return pics;
+            }
+            return home;
+        }
+        String::new()
+    }
+}
+
 fn auto_save_path(backend: &impl PlatformBackend, cfg: &AppConfig) -> String {
     let (y, mo, d, h, mi, s) = backend.local_timestamp();
     let name = format_timestamp_filename(y, mo, d, h, mi, s);
-    join_path(&cfg.save_dir, &name)
+    join_path(&resolve_save_dir(cfg), &name)
 }
 
 fn export_capture(
@@ -189,6 +218,8 @@ fn export_capture(
             write_err_code(b"error: file write failed: ", code);
             return 1;
         }
+        let _ = write_stdout(out_path.as_bytes());
+        let _ = write_stdout(b"\n");
     }
 
     0
@@ -346,7 +377,8 @@ fn run() -> i32 {
                 OverlayAction::SaveAs(rect) => {
                     let (y, mo, d, h, mi, s) = backend.local_timestamp();
                     let default_name = format_timestamp_filename(y, mo, d, h, mi, s);
-                    let chosen = match backend.pick_save_as_path(&default_name, &cfg.save_dir) {
+                    let default_dir = resolve_save_dir(&cfg);
+                    let chosen = match backend.pick_save_as_path(&default_name, &default_dir) {
                         Ok(Some(p)) => p,
                         Ok(None) => return 0,
                         Err(_) => auto_save_path(&backend, &cfg),
@@ -402,7 +434,7 @@ fn run() -> i32 {
                         let (y, mo, d, h, mi, s) = backend.local_timestamp();
                         let name_png = format_timestamp_filename(y, mo, d, h, mi, s);
                         let stem = name_png.strip_suffix(".png").unwrap_or(&name_png);
-                        (join_path(&cfg.save_dir, stem), RecordFormat::Mp4)
+                        (join_path(&resolve_save_dir(&cfg), stem), RecordFormat::Mp4)
                     };
                     match backend.run_recording_session(
                         virt,
