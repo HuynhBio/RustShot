@@ -594,6 +594,38 @@ fn capture_cinnamon_select_window() -> Result<RawImage, i32> {
     }
 }
 
+fn screencast_token_path() -> alloc::string::String {
+    if let Ok(home) = std::env::var("HOME") {
+        let mut p = alloc::string::String::from(home);
+        p.push_str("/.cache");
+        let _ = std::fs::create_dir_all(&p);
+        p.push_str("/rustshot_pw_token");
+        return p;
+    }
+    alloc::string::String::from("/tmp/rustshot_pw_token")
+}
+
+fn load_screencast_token() -> Option<Vec<u8>> {
+    let raw = std::fs::read(screencast_token_path()).ok()?;
+    let trimmed = raw
+        .iter()
+        .copied()
+        .take_while(|&b| b != 0 && b != b'\n' && b != b'\r')
+        .collect::<Vec<u8>>();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut nul = trimmed;
+    nul.push(0);
+    Some(nul)
+}
+
+fn save_screencast_token(token: &[u8]) {
+    if !token.is_empty() {
+        let _ = std::fs::write(screencast_token_path(), token);
+    }
+}
+
 /// Live RAII Wayland `ScreenCast` D-Bus session (Muffin / Mutter / `org.freedesktop.portal.ScreenCast`)
 /// streaming over PipeWire. Calls `Session.Stop()` / `Session.Close()` automatically on `Drop`.
 pub struct ScreenCastSession {
@@ -1259,7 +1291,9 @@ impl ScreenCastSession {
                 return Err(err::ERR_UNSUPPORTED);
             }
 
-            // 2. SelectSources(session_handle, {"types": 1 (MONITOR), "cursor_mode": 2 (EMBEDDED)})
+            // 2. SelectSources(session_handle, {"types": 1 (MONITOR), "cursor_mode": 2 (EMBEDDED),
+            //    "persist_mode": 2 (persist until revoked), "restore_token": <saved>})
+            let saved_token = load_screencast_token();
             let selmsg = msg_new_call(
                 dest.as_ptr().cast::<c_char>(),
                 obj.as_ptr().cast::<c_char>(),
@@ -1280,6 +1314,10 @@ impl ScreenCastSession {
                     append_str_opt(&mut sdict, b"handle_token\0", b"rs_sc_select\0");
                     append_u32_opt(&mut sdict, b"types\0", 1); // MONITOR
                     append_u32_opt(&mut sdict, b"cursor_mode\0", 2); // EMBEDDED
+                    append_u32_opt(&mut sdict, b"persist_mode\0", 2); // PERSIST_UNTIL_REVOKED
+                    if let Some(ref tok) = saved_token {
+                        append_str_opt(&mut sdict, b"restore_token\0", tok.as_slice());
+                    }
                     let _ = iter_close_container(&mut sit, &mut sdict);
                 }
                 err_init(&mut derr);
@@ -1361,7 +1399,22 @@ impl ScreenCastSession {
                                 if iter_get_type(&mut eit) == DBUS_TYPE_STRING {
                                     let mut kp: *const c_char = ptr::null();
                                     iter_get_basic(&mut eit, (&mut kp as *mut *const c_char).cast::<c_void>());
-                                    if cstr_bytes(kp) == b"streams"
+                                    let key_bytes = cstr_bytes(kp);
+                                    if key_bytes == b"restore_token"
+                                        && iter_next(&mut eit) != 0
+                                        && iter_get_type(&mut eit) == DBUS_TYPE_VARIANT
+                                    {
+                                        let mut vit = DBusIterBuf([0; 16]);
+                                        iter_recurse(&mut eit, &mut vit);
+                                        if iter_get_type(&mut vit) == DBUS_TYPE_STRING {
+                                            let mut tp: *const c_char = ptr::null();
+                                            iter_get_basic(
+                                                &mut vit,
+                                                (&mut tp as *mut *const c_char).cast::<c_void>(),
+                                            );
+                                            save_screencast_token(cstr_bytes(tp));
+                                        }
+                                    } else if key_bytes == b"streams"
                                         && iter_next(&mut eit) != 0
                                         && iter_get_type(&mut eit) == DBUS_TYPE_VARIANT
                                     {
