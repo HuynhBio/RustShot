@@ -19,6 +19,7 @@ pub enum ToolKind {
     RectOutline,
     RectFilled,
     Circle,
+    CircleFilled,
     Pixelate,
     Blur,
     Counter,
@@ -183,59 +184,203 @@ impl AnnotationStore {
         }
     }
 
-    /// Rotates annotation `idx` by `+15°` (clockwise) or `-15°` (`ccw = true`) around its center
-    /// using fixed-point integer trigonometry (`cos 15° = 9659/10000`, `sin 15° = 2588/10000`).
-    pub fn rotate_15deg(&mut self, idx: usize, ccw: bool) {
+    /// Returns the tight unpadded bounding box of a `ToolKind::Pencil` polyline (for 8-handle resize).
+    #[must_use]
+    pub fn pencil_tight_bounds(&self, extra_id: u16) -> Option<Rect> {
+        let pts = self.pencil_points(extra_id);
+        let first = *pts.first()?;
+        let (mut x1, mut y1, mut x2, mut y2) = (
+            first.0 as i32,
+            first.1 as i32,
+            first.0 as i32,
+            first.1 as i32,
+        );
+        for &(px, py) in pts.iter().skip(1) {
+            x1 = x1.min(px as i32);
+            y1 = y1.min(py as i32);
+            x2 = x2.max(px as i32);
+            y2 = y2.max(py as i32);
+        }
+        Some(Rect::new(
+            x1,
+            y1,
+            (x2 - x1 + 1).max(1) as u32,
+            (y2 - y1 + 1).max(1) as u32,
+        ))
+    }
+
+    /// Scales all points of Pencil annotation `idx` from an immutable `orig_pts` / `orig_bounds`
+    /// snapshot into `new_bounds` (zero cumulative rounding drift during live drag).
+    pub fn scale_pencil_from_snapshot(
+        &mut self,
+        idx: usize,
+        orig_pts: &[(i16, i16)],
+        orig_bounds: Rect,
+        new_bounds: Rect,
+    ) {
+        if idx >= self.active_len || self.items[idx].kind != ToolKind::Pencil {
+            return;
+        }
+        let pid = self.items[idx].extra_id as usize;
+        let Some(&(start, len)) = self.pencil_ranges.get(pid) else {
+            return;
+        };
+        let s = start as usize;
+        let e = s.saturating_add(len as usize).min(self.pencil_points.len());
+        let count = (e - s).min(orig_pts.len());
+        if count == 0 {
+            return;
+        }
+        let ow = (orig_bounds.w as i64 - 1).max(0);
+        let oh = (orig_bounds.h as i64 - 1).max(0);
+        let nw = (new_bounds.w as i64 - 1).max(0);
+        let nh = (new_bounds.h as i64 - 1).max(0);
+        let ox = orig_bounds.x as i64;
+        let oy = orig_bounds.y as i64;
+        let nx0 = new_bounds.x as i64;
+        let ny0 = new_bounds.y as i64;
+
+        for i in 0..count {
+            let (px, py) = orig_pts[i];
+            let sx = if ow > 0 {
+                nx0 + ((px as i64 - ox) * nw + ow / 2) / ow
+            } else {
+                nx0 + nw / 2
+            };
+            let sy = if oh > 0 {
+                ny0 + ((py as i64 - oy) * nh + oh / 2) / oh
+            } else {
+                ny0 + nh / 2
+            };
+            self.pencil_points[s + i] = (
+                sx.clamp(i16::MIN as i64, i16::MAX as i64) as i16,
+                sy.clamp(i16::MIN as i64, i16::MAX as i64) as i16,
+            );
+        }
+        let first = self.pencil_points[s];
+        let last = self.pencil_points[s + count - 1];
+        self.items[idx].p1 = first;
+        self.items[idx].p2 = last;
+    }
+
+    /// Losslessly rotates annotation `idx` to an exact multiple of 15° (`deg` in `0..360`) from
+    /// an immutable original snapshot `(orig_p1, orig_p2, orig_pts)` around fixed center `(cx, cy)`.
+    /// Eliminates cumulative integer rounding drift across repeated rotations.
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_rotation_from_snapshot(
+        &mut self,
+        idx: usize,
+        orig_p1: (i16, i16),
+        orig_p2: (i16, i16),
+        orig_pts: &[(i16, i16)],
+        cx: f32,
+        cy: f32,
+        deg: i32,
+    ) {
         if idx >= self.active_len {
             return;
         }
-        let b = self.bounds(&self.items[idx]);
-        let cx = b.x + (b.w as i32) / 2;
-        let cy = b.y + (b.h as i32) / 2;
-        const COS15: i64 = 9659;
-        let sin15: i64 = if ccw { -2588 } else { 2588 };
+        // Exact `(cos θ, sin θ)` table for all 24 increments of 15° (`0°..345°`), zero `libm`.
+        const COS_SIN_15: [(f32, f32); 24] = [
+            (1.000_000_0, 0.000_000_0),   // 0°
+            (0.965_925_8, 0.258_819_0),   // 15°
+            (0.866_025_4, 0.500_000_0),   // 30°
+            (0.707_106_8, 0.707_106_8),   // 45°
+            (0.500_000_0, 0.866_025_4),   // 60°
+            (0.258_819_0, 0.965_925_8),   // 75°
+            (0.000_000_0, 1.000_000_0),   // 90°
+            (-0.258_819_0, 0.965_925_8),  // 105°
+            (-0.500_000_0, 0.866_025_4),  // 120°
+            (-0.707_106_8, 0.707_106_8),  // 135°
+            (-0.866_025_4, 0.500_000_0),  // 150°
+            (-0.965_925_8, 0.258_819_0),  // 165°
+            (-1.000_000_0, 0.000_000_0),  // 180°
+            (-0.965_925_8, -0.258_819_0), // 195°
+            (-0.866_025_4, -0.500_000_0), // 210°
+            (-0.707_106_8, -0.707_106_8), // 225°
+            (-0.500_000_0, -0.866_025_4), // 240°
+            (-0.258_819_0, -0.965_925_8), // 255°
+            (0.000_000_0, -1.000_000_0),  // 270°
+            (0.258_819_0, -0.965_925_8),  // 285°
+            (0.500_000_0, -0.866_025_4),  // 300°
+            (0.707_106_8, -0.707_106_8),  // 315°
+            (0.866_025_4, -0.500_000_0),  // 330°
+            (0.965_925_8, -0.258_819_0),  // 345°
+        ];
+        let step = ((deg.rem_euclid(360) + 7) / 15) as usize % 24;
+        let (cos_a, sin_a) = COS_SIN_15[step];
+        let round_i16 = |v: f32| -> i16 {
+            let r = if v >= 0.0 { (v + 0.5) as i32 } else { (v - 0.5) as i32 };
+            r.clamp(i16::MIN as i32, i16::MAX as i32) as i16
+        };
         let rot = |pt: (i16, i16)| -> (i16, i16) {
-            let dx = (pt.0 as i64) - (cx as i64);
-            let dy = (pt.1 as i64) - (cy as i64);
-            let nx = cx as i64 + (dx * COS15 - dy * sin15) / 10_000;
-            let ny = cy as i64 + (dx * sin15 + dy * COS15) / 10_000;
+            if step == 0 {
+                return pt;
+            }
+            let dx = (pt.0 as f32) - cx;
+            let dy = (pt.1 as f32) - cy;
             (
-                nx.clamp(i16::MIN as i64, i16::MAX as i64) as i16,
-                ny.clamp(i16::MIN as i64, i16::MAX as i64) as i16,
+                round_i16(cx + dx * cos_a - dy * sin_a),
+                round_i16(cy + dx * sin_a + dy * cos_a),
             )
         };
+
         let ann = &mut self.items[idx];
         match ann.kind {
-            ToolKind::RectOutline | ToolKind::RectFilled | ToolKind::Circle | ToolKind::Pixelate | ToolKind::Blur => {
-                // Swap width & height around center (90° aspect rotation for axis-aligned boxes).
-                let hw = ((ann.p2.0 as i32) - (ann.p1.0 as i32)).abs() / 2;
-                let hh = ((ann.p2.1 as i32) - (ann.p1.1 as i32)).abs() / 2;
-                ann.p1 = (
-                    (cx - hh).clamp(i16::MIN as i32, i16::MAX as i32) as i16,
-                    (cy - hw).clamp(i16::MIN as i32, i16::MAX as i32) as i16,
-                );
-                ann.p2 = (
-                    (cx + hh).clamp(i16::MIN as i32, i16::MAX as i32) as i16,
-                    (cy + hw).clamp(i16::MIN as i32, i16::MAX as i32) as i16,
-                );
+            ToolKind::RectOutline
+            | ToolKind::RectFilled
+            | ToolKind::Circle
+            | ToolKind::CircleFilled
+            | ToolKind::Pixelate
+            | ToolKind::Blur => {
+                // Swap width & height on odd 15° steps (aspect toggle) without drifting center.
+                let swapped = (step & 1) != 0;
+                let hw = ((orig_p2.0 as f32) - (orig_p1.0 as f32)).abs() * 0.5;
+                let hh = ((orig_p2.1 as f32) - (orig_p1.1 as f32)).abs() * 0.5;
+                let (rx, ry) = if swapped { (hh, hw) } else { (hw, hh) };
+                ann.p1 = (round_i16(cx - rx), round_i16(cy - ry));
+                ann.p2 = (round_i16(cx + rx), round_i16(cy + ry));
             }
             ToolKind::Pencil => {
-                ann.p1 = rot(ann.p1);
-                ann.p2 = rot(ann.p2);
+                ann.p1 = rot(orig_p1);
+                ann.p2 = rot(orig_p2);
                 let pid = ann.extra_id as usize;
                 if let Some(&(start, len)) = self.pencil_ranges.get(pid) {
                     let s = start as usize;
                     let e = s.saturating_add(len as usize).min(self.pencil_points.len());
-                    for pt in &mut self.pencil_points[s..e] {
-                        *pt = rot(*pt);
+                    let count = (e - s).min(orig_pts.len());
+                    for i in 0..count {
+                        self.pencil_points[s + i] = rot(orig_pts[i]);
                     }
                 }
             }
             _ => {
-                ann.p1 = rot(ann.p1);
-                ann.p2 = rot(ann.p2);
+                ann.p1 = rot(orig_p1);
+                ann.p2 = rot(orig_p2);
             }
         }
+    }
+
+    /// Rotates annotation `idx` by `+15°` (clockwise) or `-15°` (`ccw = true`) around its center.
+    pub fn rotate_15deg(&mut self, idx: usize, ccw: bool) {
+        if idx >= self.active_len {
+            return;
+        }
+        let ann = self.items[idx];
+        let b = if ann.kind == ToolKind::Pencil {
+            self.pencil_tight_bounds(ann.extra_id)
+                .unwrap_or_else(|| self.bounds(&ann))
+        } else {
+            self.bounds(&ann)
+        };
+        let cx = b.x as f32 + (b.w as f32 - 1.0) * 0.5;
+        let cy = b.y as f32 + (b.h as f32 - 1.0) * 0.5;
+        let pts = if ann.kind == ToolKind::Pencil {
+            self.pencil_points(ann.extra_id).to_vec()
+        } else {
+            Vec::new()
+        };
+        self.apply_rotation_from_snapshot(idx, ann.p1, ann.p2, &pts, cx, cy, if ccw { -15 } else { 15 });
     }
 
     /// Hit-tests active annotations from topmost (newest) to bottommost, returning the index.

@@ -578,6 +578,182 @@ pub fn render_mouse_effects_on_frame(
     }
 }
 
+/// Premultiplied Porter-Duff `src-over` blend (`src` is straight ARGB8888, `dst` is premultiplied).
+#[inline]
+const fn blend_premul(dst: u32, src: u32) -> u32 {
+    let sa = (src >> 24) & 0xFF;
+    if sa == 0 {
+        return dst;
+    }
+    let sr = (((src >> 16) & 0xFF) * sa + 127) / 255;
+    let sg = (((src >> 8) & 0xFF) * sa + 127) / 255;
+    let sb = ((src & 0xFF) * sa + 127) / 255;
+    if sa == 255 {
+        return (255 << 24) | (sr << 16) | (sg << 8) | sb;
+    }
+    let inv = 255 - sa;
+    let da = (dst >> 24) & 0xFF;
+    let dr = (dst >> 16) & 0xFF;
+    let dg = (dst >> 8) & 0xFF;
+    let db = dst & 0xFF;
+    let oa = sa + (da * inv + 127) / 255;
+    let or = sr + (dr * inv + 127) / 255;
+    let og = sg + (dg * inv + 127) / 255;
+    let ob = sb + (db * inv + 127) / 255;
+    let oa = if oa > 255 { 255 } else { oa };
+    let or = if or > 255 { 255 } else { or };
+    let og = if og > 255 { 255 } else { og };
+    let ob = if ob > 255 { 255 } else { ob };
+    (oa << 24) | (or << 16) | (og << 8) | ob
+}
+
+/// Renders live on-screen mouse effects (Spotlight halo, Click Ripples, Mouse Button HUD)
+/// onto a **transparent premultiplied BGRA8888** overlay buffer (e.g. Win32 `UpdateLayeredWindow`).
+#[allow(clippy::too_many_arguments)]
+pub fn render_mouse_effects_overlay_premul(
+    pixels: &mut [u32],
+    w: u32,
+    h: u32,
+    origin_x: i32,
+    origin_y: i32,
+    cfg: &MouseFxConfig,
+    rt: &MouseFxRuntime,
+    now_us: u64,
+) {
+    if w == 0
+        || h == 0
+        || pixels.len() < (w as usize) * (h as usize)
+        || !(cfg.spotlight || cfg.click_ripple || cfg.mouse_hud)
+    {
+        return;
+    }
+    let wi = w as usize;
+    let lx = rt.cursor_x - origin_x;
+    let ly = rt.cursor_y - origin_y;
+    let in_bounds = rt.cursor_valid && lx >= -48 && ly >= -48 && lx < (w as i32) + 48 && ly < (h as i32) + 48;
+
+    // 1. Live Cursor Spotlight (translucent golden radial glow).
+    if cfg.spotlight && in_bounds {
+        let r_max = 26i32;
+        let y0 = (ly - r_max).max(0);
+        let y1 = (ly + r_max).min(h as i32 - 1);
+        let x0 = (lx - r_max).max(0);
+        let x1 = (lx + r_max).min(w as i32 - 1);
+        let r2_max = (r_max * r_max) as f32;
+        for py in y0..=y1 {
+            let dy = (py - ly) as f32;
+            let row = (py as usize) * wi;
+            for px_i in x0..=x1 {
+                let dx = (px_i - lx) as f32;
+                let d2 = dx * dx + dy * dy;
+                if d2 < r2_max {
+                    let t = 1.0 - (d2 / r2_max);
+                    let a = ((t * t) * 115.0) as u32;
+                    if a > 0 {
+                        let idx = row + px_i as usize;
+                        pixels[idx] = blend_premul(pixels[idx], (a << 24) | 0x00FA_CC15);
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Live Click Ripples (smooth expanding ring + soft center pulse).
+    if cfg.click_ripple {
+        for slot in &rt.ripples {
+            let Some(rip) = *slot else { continue };
+            let age = now_us.saturating_sub(rip.start_us);
+            if age >= RIPPLE_DURATION_US {
+                continue;
+            }
+            let t = (age as f32) / (RIPPLE_DURATION_US as f32);
+            let rad = 6.0 + t * 28.0;
+            let alpha = ((1.0 - t) * 235.0) as u32;
+            let rgb = if (rip.button & MOUSE_BTN_RIGHT) != 0 {
+                0x0038_BDF8
+            } else if (rip.button & MOUSE_BTN_MIDDLE) != 0 {
+                0x0022_C55E
+            } else {
+                0x00F5_9E0B
+            };
+            let cx = (rip.x - origin_x) as f32;
+            let cy = (rip.y - origin_y) as f32;
+            let r_outer = rad + 2.8;
+            let y0 = (floor_i32(cy - r_outer)).max(0);
+            let y1 = (floor_i32(cy + r_outer) + 1).min(h as i32 - 1);
+            let x0 = (floor_i32(cx - r_outer)).max(0);
+            let x1 = (floor_i32(cx + r_outer) + 1).min(w as i32 - 1);
+            for py in y0..=y1 {
+                let dy = (py as f32 + 0.5) - cy;
+                let row = (py as usize) * wi;
+                for px_i in x0..=x1 {
+                    let dx = (px_i as f32 + 0.5) - cx;
+                    let d = approx_sqrt(dx * dx + dy * dy);
+                    let ring_cov = (2.1 - (d - rad).abs()).clamp(0.0, 1.0);
+                    let mut a = ((ring_cov * (alpha as f32)) + 0.5) as u32;
+                    if t < 0.55 && d < rad * 0.65 {
+                        let inner_a = (((0.55 - t) / 0.55) * 90.0) as u32;
+                        if inner_a > a {
+                            a = inner_a;
+                        }
+                    }
+                    if a > 0 {
+                        let idx = row + px_i as usize;
+                        pixels[idx] = blend_premul(pixels[idx], (a << 24) | rgb);
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Live Mouse Button HUD (compact translucent pill in bottom-right corner).
+    if cfg.mouse_hud && w >= 64 && h >= 80 {
+        const HUD_W: u32 = 44;
+        const HUD_H: u32 = 60;
+        let mut hud = [0u32; (HUD_W * HUD_H) as usize];
+        let hband = Rect::new(0, 0, HUD_W, HUD_H);
+        // Render opaque HUD contents onto a small scratch tile, then premultiply at 85% alpha.
+        draw_rounded_rect_fill_aa(&mut hud, hband, 2.0, 2.0, 40.0, 56.0, 18.0, 0xFF18_1A1F);
+        if (rt.buttons_down & MOUSE_BTN_LEFT) != 0 {
+            draw_rounded_rect_fill_aa(&mut hud, hband, 5.0, 5.0, 15.5, 21.0, 8.0, 0xFFEA_580C);
+        }
+        if (rt.buttons_down & MOUSE_BTN_RIGHT) != 0 {
+            draw_rounded_rect_fill_aa(&mut hud, hband, 23.5, 5.0, 15.5, 21.0, 8.0, 0xFF38_BDF8);
+        }
+        let mid_col = if (rt.buttons_down & MOUSE_BTN_MIDDLE) != 0 {
+            0xFF22_C55E
+        } else {
+            0xFF9C_A3AF
+        };
+        draw_rounded_rect_fill_aa(&mut hud, hband, 19.5, 10.0, 5.0, 11.0, 2.5, mid_col);
+        draw_capsule_aa(&mut hud, hband, 5.0, 27.5, 39.0, 27.5, 0.7, 0xFF6B_7280);
+        draw_rounded_rect_stroke_aa(&mut hud, hband, 2.0, 2.0, 40.0, 56.0, 18.0, 1.1, 0xFFE5_E7EB);
+
+        let ox = (w as i32) - (HUD_W as i32) - 12;
+        let oy = (h as i32) - (HUD_H as i32) - 12;
+        for hy in 0..HUD_H as i32 {
+            let py = oy + hy;
+            if py < 0 || py >= h as i32 {
+                continue;
+            }
+            let drow = (py as usize) * wi;
+            let srow = (hy as usize) * (HUD_W as usize);
+            for hx in 0..HUD_W as i32 {
+                let px_i = ox + hx;
+                if px_i < 0 || px_i >= w as i32 {
+                    continue;
+                }
+                let c = hud[srow + hx as usize];
+                if c != 0 {
+                    // Apply 86% translucency to the pill so desktop content shows faintly behind it.
+                    let idx = drow + px_i as usize;
+                    pixels[idx] = blend_premul(pixels[idx], (220u32 << 24) | (c & 0x00FF_FFFF));
+                }
+            }
+        }
+    }
+}
+
 /// Synthesizes a crisp ~16 ms 48 kHz mono 16-bit PCM WAV click sound in memory (zero files/crates).
 #[must_use]
 pub fn synthesize_click_wav_48k(is_right: bool) -> Vec<u8> {
@@ -697,5 +873,17 @@ mod tests {
         rt.update(160, 120, MOUSE_BTN_LEFT, true, 1_000_000);
         render_mouse_effects_on_frame(&mut frame, w, h, 0, 0, &cfg, &rt, 1_050_000, true);
         assert_ne!(frame, baseline);
+
+        // Premultiplied live overlay must preserve valid premul invariant (R,G,B <= A) everywhere.
+        let mut ov = vec![0u32; (w * h) as usize];
+        render_mouse_effects_overlay_premul(&mut ov, w, h, 0, 0, &cfg, &rt, 1_050_000);
+        assert!(ov.iter().any(|&p| (p >> 24) > 0 && (p >> 24) < 255));
+        for &px in &ov {
+            let a = (px >> 24) & 0xFF;
+            let r = (px >> 16) & 0xFF;
+            let g = (px >> 8) & 0xFF;
+            let b = px & 0xFF;
+            assert!(r <= a && g <= a && b <= a);
+        }
     }
 }

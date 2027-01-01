@@ -21,8 +21,9 @@ use windows_sys::Win32::UI::HiDpi::{
     SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetForegroundWindow, GetSystemMetrics, GetWindowRect, IsIconic, IsWindowVisible,
-    SetProcessDPIAware, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
+    DrawIconEx, EnumWindows, GetCursorInfo, GetForegroundWindow, GetIconInfo, GetSystemMetrics,
+    GetWindowRect, IsIconic, IsWindowVisible, SetProcessDPIAware, CURSORINFO, CURSOR_SHOWING,
+    DI_NORMAL, ICONINFO, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
     SM_YVIRTUALSCREEN,
 };
 
@@ -614,8 +615,52 @@ unsafe fn capture_dxgi_output(
     result
 }
 
-/// GDI `BitBlt` capture for any virtual desktop rectangle `target` (fast path & recording).
+/// Composites the current Windows OS cursor onto `mem_dc` in `target`-local coordinates.
+/// Required for screen recording because GDI `BitBlt` never captures the hardware cursor plane.
+unsafe fn draw_cursor_on_dc(mem_dc: HDC, target: Rect) {
+    let mut ci: CURSORINFO = core::mem::zeroed();
+    ci.cbSize = core::mem::size_of::<CURSORINFO>() as u32;
+    if GetCursorInfo(&mut ci) == 0 || (ci.flags & CURSOR_SHOWING) == 0 || ci.hCursor.is_null() {
+        return;
+    }
+    let mut hx = 0i32;
+    let mut hy = 0i32;
+    let mut ii: ICONINFO = core::mem::zeroed();
+    if GetIconInfo(ci.hCursor, &mut ii) != 0 {
+        hx = ii.xHotspot as i32;
+        hy = ii.yHotspot as i32;
+        if !ii.hbmMask.is_null() {
+            DeleteObject(ii.hbmMask);
+        }
+        if !ii.hbmColor.is_null() {
+            DeleteObject(ii.hbmColor);
+        }
+    }
+    let dx = ci.ptScreenPos.x - target.x - hx;
+    let dy = ci.ptScreenPos.y - target.y - hy;
+    let _ = DrawIconEx(
+        mem_dc,
+        dx,
+        dy,
+        ci.hCursor,
+        0,
+        0,
+        0,
+        ptr::null_mut(),
+        DI_NORMAL,
+    );
+}
+
+/// GDI `BitBlt` capture for any virtual desktop rectangle `target` (fast path & screenshots).
 pub(crate) fn capture_bitblt(target: Rect) -> Result<RawImage, i32> {
+    capture_bitblt_with_cursor(target, false)
+}
+
+/// GDI `BitBlt` capture for `target`, optionally compositing the live OS cursor via `DrawIconEx`.
+pub(crate) fn capture_bitblt_with_cursor(
+    target: Rect,
+    include_cursor: bool,
+) -> Result<RawImage, i32> {
     let total_pixels = (target.w as usize)
         .checked_mul(target.h as usize)
         .ok_or(err::ERR_ALLOC_FAILED)?;
@@ -652,6 +697,9 @@ pub(crate) fn capture_bitblt(target: Rect) -> Result<RawImage, i32> {
             target.y,
             SRCCOPY | CAPTUREBLT,
         );
+        if blt_ok != 0 && include_cursor {
+            draw_cursor_on_dc(mem_dc, target);
+        }
 
         // Allocate uninitialized capacity so we avoid zero-filling 8–32 MB before `GetDIBits`
         // overwrites every pixel.

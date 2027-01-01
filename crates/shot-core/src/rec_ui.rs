@@ -16,14 +16,32 @@ pub const REC_BAR_W: u32 = 328;
 pub const REC_BAR_H: u32 = 34;
 pub const REC_BAR_H_FX: u32 = 68;
 pub const REC_BAR_H_FX_COLOR: u32 = 94;
-pub const REC_BAR_MAX_H: u32 = 120;
+pub const REC_BAR_DRAW_H: u32 = 54;
+pub const REC_BAR_MAX_H: u32 = REC_BAR_H_FX_COLOR + REC_BAR_DRAW_H;
 
-/// Four quick high-contrast colors for live on-screen drawing during recording.
-pub const LIVE_DRAW_COLORS: [u32; 4] = [
+/// Six high-contrast colors for live on-screen drawing during recording.
+pub const LIVE_DRAW_COLORS: [u32; 6] = [
     0xFFEA_580C, // Brand Orange
     0xFFEF_4444, // Red
     0xFFFA_CC15, // Yellow
     0xFF22_C55E, // Green
+    0xFF38_BDF8, // Sky Blue
+    0xFFFF_FFFF, // White
+];
+
+/// Full 11-tool live drawing palette matching the screenshot annotation toolbar.
+pub const LIVE_DRAW_TOOLS: [ToolKind; 11] = [
+    ToolKind::Pencil,
+    ToolKind::Line,
+    ToolKind::Arrow,
+    ToolKind::Dimension,
+    ToolKind::Marker,
+    ToolKind::RectOutline,
+    ToolKind::RectFilled,
+    ToolKind::Circle,
+    ToolKind::CircleFilled,
+    ToolKind::Counter,
+    ToolKind::Pixelate,
 ];
 
 /// Live on-screen annotation state active during screen recording (zero external crates).
@@ -32,6 +50,7 @@ pub struct LiveDrawState {
     pub enabled: bool,
     pub tool: ToolKind,
     pub color_idx: u8,
+    pub counter_next: u16,
     pub drawing: bool,
     active_pencil_id: Option<u16>,
     pub store: AnnotationStore,
@@ -50,6 +69,7 @@ impl LiveDrawState {
             enabled: false,
             tool: ToolKind::Pencil,
             color_idx: 0,
+            counter_next: 1,
             drawing: false,
             active_pencil_id: None,
             store: AnnotationStore::new(),
@@ -62,13 +82,16 @@ impl LiveDrawState {
         LIVE_DRAW_COLORS[(self.color_idx as usize) % LIVE_DRAW_COLORS.len()]
     }
 
+    pub fn set_tool(&mut self, tool: ToolKind) {
+        self.tool = tool;
+    }
+
     pub fn cycle_tool(&mut self) {
-        self.tool = match self.tool {
-            ToolKind::Pencil => ToolKind::Arrow,
-            ToolKind::Arrow => ToolKind::RectOutline,
-            ToolKind::RectOutline => ToolKind::Pixelate,
-            _ => ToolKind::Pencil,
-        };
+        let pos = LIVE_DRAW_TOOLS
+            .iter()
+            .position(|&t| t == self.tool)
+            .unwrap_or(0);
+        self.tool = LIVE_DRAW_TOOLS[(pos + 1) % LIVE_DRAW_TOOLS.len()];
     }
 
     pub fn set_color_idx(&mut self, idx: u8) {
@@ -81,28 +104,46 @@ impl LiveDrawState {
             lx.clamp(i16::MIN as i32, i16::MAX as i32) as i16,
             ly.clamp(i16::MIN as i32, i16::MAX as i32) as i16,
         );
-        self.drawing = true;
-        if self.tool == ToolKind::Pencil {
-            let pid = self.store.begin_pencil_stroke(p);
-            self.active_pencil_id = Some(pid);
-            self.store.push(Annotation {
-                kind: ToolKind::Pencil,
-                color: self.color(),
-                thickness: 4,
-                p1: p,
-                p2: p,
-                extra_id: pid,
-            });
-        } else {
-            self.active_pencil_id = None;
-            self.store.push(Annotation {
-                kind: self.tool,
-                color: self.color(),
-                thickness: 3,
-                p1: p,
-                p2: p,
-                extra_id: 0,
-            });
+        match self.tool {
+            ToolKind::Pencil => {
+                self.drawing = true;
+                let pid = self.store.begin_pencil_stroke(p);
+                self.active_pencil_id = Some(pid);
+                self.store.push(Annotation {
+                    kind: ToolKind::Pencil,
+                    color: self.color(),
+                    thickness: 4,
+                    p1: p,
+                    p2: p,
+                    extra_id: pid,
+                });
+            }
+            ToolKind::Counter => {
+                self.drawing = false;
+                self.active_pencil_id = None;
+                let val = self.counter_next;
+                self.counter_next = (val + 1).min(99);
+                self.store.push(Annotation {
+                    kind: ToolKind::Counter,
+                    color: self.color(),
+                    thickness: 3,
+                    p1: p,
+                    p2: p,
+                    extra_id: val,
+                });
+            }
+            tool => {
+                self.drawing = true;
+                self.active_pencil_id = None;
+                self.store.push(Annotation {
+                    kind: tool,
+                    color: self.color(),
+                    thickness: 3,
+                    p1: p,
+                    p2: p,
+                    extra_id: 0,
+                });
+            }
         }
     }
 
@@ -134,9 +175,16 @@ impl LiveDrawState {
         let _ = self.store.undo();
     }
 
+    /// Redoes the most recently undone live stroke.
+    pub fn redo(&mut self) {
+        self.end_stroke();
+        let _ = self.store.redo();
+    }
+
     /// Clears all live strokes from the screen and video.
     pub fn clear(&mut self) {
         self.end_stroke();
+        self.counter_next = 1;
         self.store = AnnotationStore::new();
     }
 
@@ -336,9 +384,11 @@ pub enum RecBarHit {
     ToggleFxMagnifier,
     ToggleFxCursorShape,
     SelectFxColor(u8),
+    SelectDrawTool(u8),
     CycleDrawTool,
     SelectDrawColor(u8),
     DrawUndo,
+    DrawRedo,
     DrawClear,
 }
 
@@ -444,13 +494,13 @@ impl RecordSessionState {
         }
     }
 
-    /// Current dynamic logical height of the Mini Control Bar (`34`..=`120`).
+    /// Current dynamic logical height of the Mini Control Bar (`34`..=`REC_BAR_MAX_H`).
     #[inline]
     #[must_use]
     pub const fn bar_height(&self) -> u32 {
         let base = self.draw_row_y();
         if self.live_draw.enabled {
-            base + 26
+            base + REC_BAR_DRAW_H
         } else {
             base
         }
@@ -502,6 +552,12 @@ impl RecordSessionState {
                 self.mouse_fx.set_color_idx(idx);
                 true
             }
+            RecBarHit::SelectDrawTool(idx) => {
+                if let Some(&t) = LIVE_DRAW_TOOLS.get(idx as usize) {
+                    self.live_draw.set_tool(t);
+                }
+                true
+            }
             RecBarHit::CycleDrawTool => {
                 self.live_draw.cycle_tool();
                 true
@@ -512,6 +568,10 @@ impl RecordSessionState {
             }
             RecBarHit::DrawUndo => {
                 self.live_draw.undo();
+                true
+            }
+            RecBarHit::DrawRedo => {
+                self.live_draw.redo();
                 true
             }
             RecBarHit::DrawClear => {
@@ -716,20 +776,32 @@ impl RecordSessionState {
         }
         if self.live_draw.enabled {
             let dy = self.draw_row_y() as i32;
-            if y >= dy && y < dy + 24 {
-                if x >= 13 && x < 75 {
-                    return RecBarHit::CycleDrawTool;
+            // Row A (`dy + 2..dy + 24`): 11 drawing tool icons (`x = 11 + i * 28`, width `26`).
+            if y >= dy + 1 && y < dy + 25 {
+                let rel = x - 11;
+                if rel >= 0 {
+                    let idx = rel / 28;
+                    let off = rel % 28;
+                    if idx < 11 && off < 26 {
+                        return RecBarHit::SelectDrawTool(idx as u8);
+                    }
                 }
-                if x >= 84 && x < 204 {
-                    let idx = (x - 84) / 30;
-                    if idx < 4 {
+            }
+            // Row B (`dy + 28..dy + 50`): 6 color dots + UNDO / REDO / CLR.
+            if y >= dy + 26 && y < dy + 52 {
+                if x >= 11 && x < 179 {
+                    let idx = (x - 11) / 28;
+                    if idx < 6 {
                         return RecBarHit::SelectDrawColor(idx as u8);
                     }
                 }
-                if x >= 214 && x < 262 {
+                if x >= 186 && x < 228 {
                     return RecBarHit::DrawUndo;
                 }
-                if x >= 268 && x < 316 {
+                if x >= 232 && x < 274 {
+                    return RecBarHit::DrawRedo;
+                }
+                if x >= 278 && x < 317 {
                     return RecBarHit::DrawClear;
                 }
             }
@@ -1128,43 +1200,118 @@ pub fn render_rec_bar(buf: &mut [u32], state: &RecordSessionState) {
         }
     }
 
-    // 9. Live Draw sub-row (`y = draw_row_y..+24`): Tool (`PEN`/`ARR`/`BOX`), 4 colors, `UNDO`, `CLR`.
+    // 9. Live Draw 2-row palette (`y = draw_row_y..+54`):
+    //    Row A: Full 11 drawing tools matching screenshot mode (PEN, LIN, ARR, DIM, MRK, BOX, FIL, CIR, DSC, NUM, BLR).
+    //    Row B: 6 quick colors + UNDO / REDO / CLR.
     if state.live_draw.enabled {
         let dy = state.draw_row_y() as f32;
         draw_capsule_aa(buf, band, 10.0, dy - 0.5, (w as f32) - 10.0, dy - 0.5, 0.5, theme::SURFACE_BORDER);
 
-        let t_bg = if state.hovered == Some(RecBarHit::CycleDrawTool) {
-            COL_PILL_HOVER
-        } else {
-            COL_PILL_BG
-        };
-        draw_rounded_rect_fill_aa(buf, band, 13.0, dy + 2.0, 62.0, 20.0, 5.0, t_bg);
-        draw_rounded_rect_stroke_aa(buf, band, 13.0, dy + 2.0, 62.0, 20.0, 5.0, 0.55, theme::ACCENT_ORANGE);
-        let t_lbl: &[u8] = match state.live_draw.tool {
-            ToolKind::Pencil => b"PEN",
-            ToolKind::Arrow => b"ARR",
-            ToolKind::Pixelate => b"BLR",
-            _ => b"BOX",
-        };
-        draw_ascii_5x7(buf, band, 32, (dy as i32) + 9, t_lbl, theme::WHITE);
+        for (i, &tool) in LIVE_DRAW_TOOLS.iter().enumerate() {
+            let bx = 11.0 + (i as f32) * 28.0;
+            let by = dy + 2.0;
+            let cx = bx + 13.0;
+            let cy = by + 11.0;
+            let active = state.live_draw.tool == tool;
+            let hit = RecBarHit::SelectDrawTool(i as u8);
+            let bg = if active {
+                theme::ACTIVE_TINT
+            } else if state.hovered == Some(hit) {
+                COL_PILL_HOVER
+            } else {
+                COL_PILL_BG
+            };
+            let fg = if active {
+                theme::ACCENT_ORANGE
+            } else if state.hovered == Some(hit) {
+                theme::WHITE
+            } else {
+                0xFF9C_A3AF
+            };
+            draw_rounded_rect_fill_aa(buf, band, bx, by, 26.0, 22.0, 5.0, bg);
+            if active {
+                draw_rounded_rect_stroke_aa(buf, band, bx, by, 26.0, 22.0, 5.0, 0.6, theme::ACCENT_ORANGE);
+            }
+            match tool {
+                ToolKind::Pencil => {
+                    draw_capsule_aa(buf, band, cx - 4.5, cy + 4.5, cx + 4.5, cy - 4.5, 1.0, fg);
+                    draw_capsule_aa(buf, band, cx - 5.5, cy + 5.5, cx - 3.2, cy + 5.0, 0.7, fg);
+                }
+                ToolKind::Line => {
+                    draw_capsule_aa(buf, band, cx - 5.0, cy + 4.5, cx + 5.0, cy - 4.5, 0.9, fg);
+                    draw_circle_fill_aa(buf, band, cx - 5.0, cy + 4.5, 1.5, fg);
+                    draw_circle_fill_aa(buf, band, cx + 5.0, cy - 4.5, 1.5, fg);
+                }
+                ToolKind::Arrow => {
+                    draw_capsule_aa(buf, band, cx - 5.0, cy + 4.5, cx + 5.0, cy - 4.5, 0.9, fg);
+                    draw_capsule_aa(buf, band, cx + 0.5, cy - 4.5, cx + 5.0, cy - 4.5, 0.9, fg);
+                    draw_capsule_aa(buf, band, cx + 5.0, cy - 4.5, cx + 5.0, cy + 0.0, 0.9, fg);
+                }
+                ToolKind::Dimension => {
+                    draw_capsule_aa(buf, band, cx - 6.5, cy - 3.5, cx - 6.5, cy + 3.5, 0.8, fg);
+                    draw_capsule_aa(buf, band, cx + 6.5, cy - 3.5, cx + 6.5, cy + 3.5, 0.8, fg);
+                    draw_capsule_aa(buf, band, cx - 5.5, cy, cx + 5.5, cy, 0.85, fg);
+                    draw_capsule_aa(buf, band, cx - 3.0, cy - 2.2, cx - 5.5, cy, 0.75, fg);
+                    draw_capsule_aa(buf, band, cx - 3.0, cy + 2.2, cx - 5.5, cy, 0.75, fg);
+                    draw_capsule_aa(buf, band, cx + 3.0, cy - 2.2, cx + 5.5, cy, 0.75, fg);
+                    draw_capsule_aa(buf, band, cx + 3.0, cy + 2.2, cx + 5.5, cy, 0.75, fg);
+                }
+                ToolKind::Marker => {
+                    draw_capsule_aa(buf, band, cx - 4.0, cy + 3.0, cx + 4.0, cy - 4.5, 2.0, fg);
+                    draw_capsule_aa(buf, band, cx - 5.5, cy + 5.5, cx + 4.5, cy + 5.5, 0.85, fg);
+                }
+                ToolKind::RectOutline => {
+                    draw_rounded_rect_stroke_aa(buf, band, cx - 6.0, cy - 4.5, 12.0, 9.0, 1.5, 0.95, fg);
+                }
+                ToolKind::RectFilled => {
+                    draw_rounded_rect_fill_aa(buf, band, cx - 6.0, cy - 4.5, 12.0, 9.0, 1.5, fg);
+                }
+                ToolKind::Circle => {
+                    draw_circle_ring_aa(buf, band, cx, cy, 5.2, 0.95, fg);
+                }
+                ToolKind::CircleFilled => {
+                    draw_circle_fill_aa(buf, band, cx, cy, 5.4, fg);
+                }
+                ToolKind::Counter => {
+                    draw_circle_ring_aa(buf, band, cx, cy, 5.4, 0.85, fg);
+                    draw_capsule_aa(buf, band, cx, cy - 2.8, cx, cy + 2.8, 0.8, fg);
+                    draw_capsule_aa(buf, band, cx - 1.6, cy - 1.6, cx, cy - 2.8, 0.75, fg);
+                }
+                _ => {
+                    // Pixelate / Blur 2×2 mosaic badge
+                    draw_rounded_rect_fill_aa(buf, band, cx - 5.0, cy - 5.0, 4.5, 4.5, 0.8, fg);
+                    draw_rounded_rect_fill_aa(buf, band, cx + 0.5, cy + 0.5, 4.5, 4.5, 0.8, fg);
+                    draw_rounded_rect_fill_aa(buf, band, cx + 0.5, cy - 5.0, 4.5, 4.5, 0.8, 0x669C_A3AF);
+                    draw_rounded_rect_fill_aa(buf, band, cx - 5.0, cy + 0.5, 4.5, 4.5, 0.8, 0x669C_A3AF);
+                }
+            }
+        }
 
+        // Row B: 6 quick colors + UNDO / REDO / CLR
+        let row_b = dy + 28.0;
         for (ci, &col) in LIVE_DRAW_COLORS.iter().enumerate() {
-            let dcx = 99.0 + (ci as f32) * 30.0;
-            let dcy = dy + 12.0;
+            let dcx = 24.0 + (ci as f32) * 28.0;
+            let dcy = row_b + 10.0;
             let selected = state.live_draw.color_idx as usize == ci;
-            draw_circle_fill_aa(buf, band, dcx, dcy, 6.5, col);
+            draw_circle_fill_aa(buf, band, dcx, dcy, 6.2, col);
             if selected {
-                draw_circle_ring_aa(buf, band, dcx, dcy, 8.6, 1.1, theme::WHITE);
+                draw_circle_ring_aa(buf, band, dcx, dcy, 8.2, 1.1, theme::WHITE);
+            } else if state.hovered == Some(RecBarHit::SelectDrawColor(ci as u8)) {
+                draw_circle_ring_aa(buf, band, dcx, dcy, 8.0, 0.8, 0xAAFF_FFFF);
             }
         }
 
         let u_bg = if state.hovered == Some(RecBarHit::DrawUndo) { COL_PILL_HOVER } else { COL_PILL_BG };
-        draw_rounded_rect_fill_aa(buf, band, 214.0, dy + 2.0, 48.0, 20.0, 5.0, u_bg);
-        draw_ascii_5x7(buf, band, 224, (dy as i32) + 9, b"UNDO", theme::ICON_DEFAULT);
+        draw_rounded_rect_fill_aa(buf, band, 186.0, row_b, 42.0, 20.0, 5.0, u_bg);
+        draw_ascii_5x7(buf, band, 195, (row_b as i32) + 7, b"UNDO", theme::ICON_DEFAULT);
+
+        let r_bg = if state.hovered == Some(RecBarHit::DrawRedo) { COL_PILL_HOVER } else { COL_PILL_BG };
+        draw_rounded_rect_fill_aa(buf, band, 232.0, row_b, 42.0, 20.0, 5.0, r_bg);
+        draw_ascii_5x7(buf, band, 241, (row_b as i32) + 7, b"REDO", theme::ICON_DEFAULT);
 
         let c_bg = if state.hovered == Some(RecBarHit::DrawClear) { theme::CLOSE_HOVER_BG } else { COL_PILL_BG };
-        draw_rounded_rect_fill_aa(buf, band, 268.0, dy + 2.0, 48.0, 20.0, 5.0, c_bg);
-        draw_ascii_5x7(buf, band, 281, (dy as i32) + 9, b"CLR", theme::ICON_DEFAULT);
+        draw_rounded_rect_fill_aa(buf, band, 278.0, row_b, 39.0, 20.0, 5.0, c_bg);
+        draw_ascii_5x7(buf, band, 289, (row_b as i32) + 7, b"CLR", theme::ICON_DEFAULT);
     }
 }
 

@@ -11,7 +11,7 @@ use crate::theme::{
     self, fill_circle_clipped, fill_rounded_rect_clipped, put_blend, stroke_rounded_rect_clipped,
 };
 use crate::toolbar;
-use crate::{AppState, RawImage, Rect};
+use crate::{AppState, RawImage, Rect, ToolKind};
 
 const BRACKET_LEN: i32 = 14;
 const BRACKET_THICK: i32 = 3;
@@ -143,40 +143,84 @@ pub fn composite_band(bg: &RawImage, state: &AppState, band: Rect, scratch: &mut
         render_annotations_band(scratch, band, &state.store);
     }
 
-    // 2a. Selection outline + endpoint grab handles for an actively selected annotation.
+    // 2a. Selection outline + grab handles for an actively selected annotation.
     if let Some(sel_idx) = state.selected_ann {
         if let Some(ann) = state.store.get(sel_idx) {
             let b = state.store.bounds(ann);
             if b.intersect(band).is_some() {
+                let is_box_shape = matches!(
+                    ann.kind,
+                    ToolKind::Pencil
+                        | ToolKind::RectOutline
+                        | ToolKind::RectFilled
+                        | ToolKind::Circle
+                        | ToolKind::CircleFilled
+                        | ToolKind::Pixelate
+                        | ToolKind::Blur
+                );
+                let box_r = if ann.kind == ToolKind::Pencil {
+                    state.store.pencil_tight_bounds(ann.extra_id).unwrap_or(b)
+                } else if is_box_shape {
+                    let x1 = (ann.p1.0 as i32).min(ann.p2.0 as i32);
+                    let y1 = (ann.p1.1 as i32).min(ann.p2.1 as i32);
+                    let x2 = (ann.p1.0 as i32).max(ann.p2.0 as i32);
+                    let y2 = (ann.p1.1 as i32).max(ann.p2.1 as i32);
+                    Rect::new(x1, y1, (x2 - x1 + 1).max(1) as u32, (y2 - y1 + 1).max(1) as u32)
+                } else {
+                    b
+                };
                 crate::raster::draw_rounded_rect_stroke_aa(
                     scratch,
                     band,
-                    b.x as f32 - 2.0,
-                    b.y as f32 - 2.0,
-                    b.w as f32 + 4.0,
-                    b.h as f32 + 4.0,
+                    box_r.x as f32 - 2.0,
+                    box_r.y as f32 - 2.0,
+                    box_r.w as f32 + 4.0,
+                    box_r.h as f32 + 4.0,
                     3.0,
                     0.8,
                     0xCC38_BDF8,
                 );
-                for pt in [ann.p1, ann.p2] {
-                    crate::raster::draw_circle_fill_aa(
-                        scratch,
-                        band,
-                        pt.0 as f32,
-                        pt.1 as f32,
-                        5.0,
-                        theme::WHITE,
-                    );
-                    crate::raster::draw_circle_ring_aa(
-                        scratch,
-                        band,
-                        pt.0 as f32,
-                        pt.1 as f32,
-                        5.0,
-                        1.1,
-                        theme::ACCENT_ORANGE,
-                    );
+                if is_box_shape {
+                    for handle in crate::state::ResizeHandle::ALL {
+                        let (hx, hy) = handle.anchor_point(box_r);
+                        crate::raster::draw_circle_fill_aa(
+                            scratch,
+                            band,
+                            hx as f32,
+                            hy as f32,
+                            4.5,
+                            theme::WHITE,
+                        );
+                        crate::raster::draw_circle_ring_aa(
+                            scratch,
+                            band,
+                            hx as f32,
+                            hy as f32,
+                            4.5,
+                            1.1,
+                            theme::ACCENT_ORANGE,
+                        );
+                    }
+                } else if ann.kind != ToolKind::Text && ann.kind != ToolKind::Counter {
+                    for pt in [ann.p1, ann.p2] {
+                        crate::raster::draw_circle_fill_aa(
+                            scratch,
+                            band,
+                            pt.0 as f32,
+                            pt.1 as f32,
+                            5.0,
+                            theme::WHITE,
+                        );
+                        crate::raster::draw_circle_ring_aa(
+                            scratch,
+                            band,
+                            pt.0 as f32,
+                            pt.1 as f32,
+                            5.0,
+                            1.1,
+                            theme::ACCENT_ORANGE,
+                        );
+                    }
                 }
             }
         }

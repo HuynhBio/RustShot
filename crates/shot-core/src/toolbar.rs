@@ -23,33 +23,37 @@ pub enum ToolbarButton {
     Dimension = 3,
     Marker = 4,
     RectOutline = 5,
-    Circle = 6,
-    Counter = 7,
-    Pixelate = 8,
-    Text = 9,
-    ColorSwatch = 10,
+    RectFilled = 6,
+    Circle = 7,
+    CircleFilled = 8,
+    Counter = 9,
+    Pixelate = 10,
+    Text = 11,
+    ColorSwatch = 12,
     // Group 2: History (28x28 px)
-    Undo = 11,
-    Redo = 12,
+    Undo = 13,
+    Redo = 14,
     // Group 3: Export, Record, Scroll & Close (28x28 px + 68x28 px Save CTA)
-    Record = 13,
-    Scroll = 14,
-    Pin = 15,
-    Copy = 16,
-    SaveAs = 17,
-    Save = 18,
-    Cancel = 19,
+    Record = 15,
+    Scroll = 16,
+    Pin = 17,
+    Copy = 18,
+    SaveAs = 19,
+    Save = 20,
+    Cancel = 21,
 }
 
 impl ToolbarButton {
-    pub const ALL: [Self; 20] = [
+    pub const ALL: [Self; 22] = [
         Self::Pencil,
         Self::Line,
         Self::Arrow,
         Self::Dimension,
         Self::Marker,
         Self::RectOutline,
+        Self::RectFilled,
         Self::Circle,
+        Self::CircleFilled,
         Self::Counter,
         Self::Pixelate,
         Self::Text,
@@ -74,7 +78,9 @@ impl ToolbarButton {
             Self::Dimension => Some(ToolKind::Dimension),
             Self::Marker => Some(ToolKind::Marker),
             Self::RectOutline => Some(ToolKind::RectOutline),
+            Self::RectFilled => Some(ToolKind::RectFilled),
             Self::Circle => Some(ToolKind::Circle),
+            Self::CircleFilled => Some(ToolKind::CircleFilled),
             Self::Counter => Some(ToolKind::Counter),
             Self::Pixelate => Some(ToolKind::Pixelate),
             Self::Text => Some(ToolKind::Text),
@@ -106,7 +112,9 @@ impl ToolbarButton {
             (Language::En, Self::Dimension) => "Dimension Arrow (Ctrl: 45 deg, type size)",
             (Language::En, Self::Marker) => "Highlighter Marker",
             (Language::En, Self::RectOutline) => "Rectangle Outline",
+            (Language::En, Self::RectFilled) => "Filled Rectangle (type note)",
             (Language::En, Self::Circle) => "Circle / Ellipse",
+            (Language::En, Self::CircleFilled) => "Filled Circle / Ellipse (type note)",
             (Language::En, Self::Counter) => "Counter (Scroll: +/-)",
             (Language::En, Self::Pixelate) => "Blur / Redact (Phone, Email, Address)",
             (Language::En, Self::Text) => "Text (Scroll: Size / Tab: Font)",
@@ -127,7 +135,9 @@ impl ToolbarButton {
             (Language::Vi, Self::Dimension) => "Mũi tên đo kích thước (Ctrl: 45 độ, gõ số đo)",
             (Language::Vi, Self::Marker) => "Bút dạ quang",
             (Language::Vi, Self::RectOutline) => "Hình chữ nhật viền",
+            (Language::Vi, Self::RectFilled) => "Hình chữ nhật đặc (gõ ghi chú)",
             (Language::Vi, Self::Circle) => "Hình tròn / Elip",
+            (Language::Vi, Self::CircleFilled) => "Hình tròn / Elip đặc (gõ ghi chú)",
             (Language::Vi, Self::Counter) => "Đánh số (Cuộn: +/-)",
             (Language::Vi, Self::Pixelate) => "Làm mờ / Che thông tin (SĐT, Email, Địa chỉ)",
             (Language::Vi, Self::Text) => "Chữ (Cuộn: Cỡ / Tab: Phông)",
@@ -153,7 +163,9 @@ impl ToolbarButton {
             | Self::Dimension
             | Self::Marker
             | Self::RectOutline
+            | Self::RectFilled
             | Self::Circle
+            | Self::CircleFilled
             | Self::Counter
             | Self::Pixelate
             | Self::Text
@@ -172,7 +184,9 @@ impl ToolbarButton {
             | Self::Dimension
             | Self::Marker
             | Self::RectOutline
+            | Self::RectFilled
             | Self::Circle
+            | Self::CircleFilled
             | Self::Counter
             | Self::Pixelate
             | Self::Text
@@ -1374,7 +1388,9 @@ fn draw_icon_clipped(
         }
         ToolbarButton::Marker => c.segs(&MARKER, color),
         ToolbarButton::RectOutline => c.rrect(2.0, 3.5, 12.0, 9.0, 1.8, color),
+        ToolbarButton::RectFilled => c.fill_rrect(2.0, 3.5, 12.0, 9.0, 1.8, color),
         ToolbarButton::Circle => c.circle(8.0, 8.0, 5.5, color),
+        ToolbarButton::CircleFilled => c.disc(8.0, 8.0, 5.8, color),
         ToolbarButton::Counter => {
             c.circle(8.0, 8.0, 5.8, color);
             c.segs_w(&COUNTER_ONE, 0.65, color);

@@ -1126,12 +1126,15 @@ struct WlRecCtx {
     marshal: WlProxyMarshalFlagsFn,
     seat: *mut c_void,
     bar_xdg_tl: *mut c_void,
+    border_surface: *mut c_void,
     bar_configured: bool,
     border_configured: bool,
+    pointer_on_border: bool,
     seat_caps: u32,
     ptr_x: i32,
     ptr_y: i32,
     needs_redraw: bool,
+    border_needs_redraw: bool,
     start_requested: bool,
     restart_requested: bool,
 }
@@ -1161,11 +1164,12 @@ unsafe extern "C" fn rec_border_ls_cfg(d: *mut c_void, ls: *mut c_void, serial: 
 unsafe extern "C" fn rec_close(d: *mut c_void, _o: *mut c_void) {
     (*(d.cast::<WlRecCtx>())).session.request_stop();
 }
-unsafe extern "C" fn rec_ptr_enter(d: *mut c_void, _p: *mut c_void, _s: u32, _sf: *mut c_void, sx: i32, sy: i32) {
+unsafe extern "C" fn rec_ptr_enter(d: *mut c_void, _p: *mut c_void, _s: u32, sf: *mut c_void, sx: i32, sy: i32) {
     let ctx = &mut *(d.cast::<WlRecCtx>());
+    ctx.pointer_on_border = !ctx.border_surface.is_null() && sf == ctx.border_surface;
     ctx.ptr_x = sx >> 8;
     ctx.ptr_y = sy >> 8;
-    if ctx.session.handle_mouse_move(ctx.ptr_x, ctx.ptr_y) {
+    if !ctx.pointer_on_border && ctx.session.handle_mouse_move(ctx.ptr_x, ctx.ptr_y) {
         ctx.needs_redraw = true;
     }
 }
@@ -1173,16 +1177,40 @@ unsafe extern "C" fn rec_ptr_motion(d: *mut c_void, _p: *mut c_void, _t: u32, sx
     let ctx = &mut *(d.cast::<WlRecCtx>());
     ctx.ptr_x = sx >> 8;
     ctx.ptr_y = sy >> 8;
-    if ctx.session.handle_mouse_move(ctx.ptr_x, ctx.ptr_y) {
+    if ctx.pointer_on_border {
+        if ctx.session.live_draw.drawing {
+            ctx.session
+                .live_draw
+                .update_stroke(ctx.ptr_x - BORDER_PX, ctx.ptr_y - BORDER_PX);
+            ctx.border_needs_redraw = true;
+        }
+    } else if ctx.session.handle_mouse_move(ctx.ptr_x, ctx.ptr_y) {
         ctx.needs_redraw = true;
     }
 }
 unsafe extern "C" fn rec_ptr_button(d: *mut c_void, _p: *mut c_void, serial: u32, _t: u32, btn: u32, st: u32) {
-    if btn != BTN_LEFT || st != 1 { return; }
+    if btn != BTN_LEFT { return; }
     let ctx = &mut *(d.cast::<WlRecCtx>());
+    if st == 0 {
+        if ctx.session.live_draw.drawing {
+            ctx.session.live_draw.end_stroke();
+            ctx.border_needs_redraw = true;
+        }
+        return;
+    }
+    if ctx.pointer_on_border {
+        if ctx.session.live_draw.enabled {
+            ctx.session
+                .live_draw
+                .begin_stroke(ctx.ptr_x - BORDER_PX, ctx.ptr_y - BORDER_PX);
+            ctx.border_needs_redraw = true;
+        }
+        return;
+    }
     let hit = ctx.session.hit_test_for(ctx.ptr_x, ctx.ptr_y);
     if ctx.session.apply_fx_click(hit) {
         ctx.needs_redraw = true;
+        ctx.border_needs_redraw = true;
         return;
     }
     match hit {
@@ -1312,12 +1340,15 @@ pub fn run_recording_session_wayland(
             marshal,
             seat,
             bar_xdg_tl: ptr::null_mut(),
+            border_surface: ptr::null_mut(),
             bar_configured: false,
             border_configured: false,
+            pointer_on_border: false,
             seat_caps: 0,
             ptr_x: 0,
             ptr_y: 0,
             needs_redraw: true,
+            border_needs_redraw: true,
             start_requested: false,
             restart_requested: false,
         };
@@ -1348,6 +1379,7 @@ pub fn run_recording_session_wayland(
             if !layer_shell.is_null() {
                 // Click-through recording border strictly outside `region` with empty `wl_region`!
                 border_surface = marshal(comp, 0, surf_iface, 1, 0, ptr::null_mut::<c_void>());
+                ctx.border_surface = border_surface;
                 empty_region = marshal(comp, 1, region_iface, 1, 0, ptr::null_mut::<c_void>());
                 if !border_surface.is_null() && !empty_region.is_null() {
                     // wl_surface::set_input_region (opcode 5) = empty region -> 100% click-through!
@@ -1463,30 +1495,12 @@ pub fn run_recording_session_wayland(
         };
 
         let mut border_shm: Option<ShmBuf> = None;
+        let mut draw_input_enabled = false;
+        let mut draw_preview_buf =
+            alloc::vec![0x0000_0000u32; (region.w as usize) * (region.h as usize)];
         if ctx.border_configured && !border_surface.is_null() {
-            if let Some(mut bbuf) = ShmBuf::create(shm, border_w, border_h, pool_iface, buf_iface, marshal, destroy) {
-                let px = bbuf.pixels_mut();
-                px.fill(0x0000_0000);
-                let bw = border_w as usize;
-                let bh = border_h as usize;
-                let bp = BORDER_PX as usize;
-                for y in 0..bh {
-                    let row = y * bw;
-                    if y < bp || y >= bh.saturating_sub(bp) {
-                        px[row..row + bw].fill(COL_ORANGE_ARGB);
-                    } else {
-                        for x in 0..bp.min(bw) {
-                            px[row + x] = COL_ORANGE_ARGB;
-                            px[row + bw - 1 - x] = COL_ORANGE_ARGB;
-                        }
-                    }
-                }
-                let _ = marshal(border_surface, 1, ptr::null(), 1, 0, bbuf.buffer, 0i32, 0i32);
-                let _ = marshal(border_surface, 2, ptr::null(), 1, 0, 0i32, 0i32, border_w as i32, border_h as i32);
-                let _ = marshal(border_surface, 6, ptr::null(), 1, 0);
-                let _ = flush(display);
-                border_shm = Some(bbuf);
-            }
+            border_shm = ShmBuf::create(shm, border_w, border_h, pool_iface, buf_iface, marshal, destroy);
+            ctx.border_needs_redraw = true;
         }
 
         let mut out_res = Err(err::ERR_UNSUPPORTED);
@@ -1500,6 +1514,62 @@ pub fn run_recording_session_wayland(
                 while ctx.session.phase != RecordPhase::Finalizing {
                     let _ = dispatch_pending(display);
                     if ctx.session.phase == RecordPhase::Finalizing { break; }
+
+                    if !border_surface.is_null() && ctx.session.live_draw.enabled != draw_input_enabled {
+                        draw_input_enabled = ctx.session.live_draw.enabled;
+                        let reg = if draw_input_enabled { ptr::null_mut() } else { empty_region };
+                        let _ = marshal(border_surface, 5, ptr::null(), 1, 0, reg);
+                        let _ = marshal(border_surface, 6, ptr::null(), 1, 0);
+                        let _ = flush(display);
+                    }
+
+                    if ctx.border_needs_redraw && !border_surface.is_null() {
+                        if let Some(ref mut bbuf) = border_shm {
+                            let px = bbuf.pixels_mut();
+                            px.fill(0x0000_0000);
+                            if !ctx.session.live_draw.store.is_empty() {
+                                draw_preview_buf.fill(0x0000_0000);
+                                ctx.session.live_draw.render_preview_on_overlay(
+                                    &mut draw_preview_buf,
+                                    region.w,
+                                    region.h,
+                                );
+                                let rw = region.w as usize;
+                                let rh = region.h as usize;
+                                let bw = border_w as usize;
+                                let bp = BORDER_PX as usize;
+                                for y in 0..rh {
+                                    let srow = y * rw;
+                                    let drow = (y + bp) * bw + bp;
+                                    for x in 0..rw {
+                                        let c = draw_preview_buf[srow + x];
+                                        if c != 0 {
+                                            px[drow + x] = c | 0xFF00_0000;
+                                        }
+                                    }
+                                }
+                            }
+                            let bw = border_w as usize;
+                            let bh = border_h as usize;
+                            let bp = BORDER_PX as usize;
+                            for y in 0..bh {
+                                let row = y * bw;
+                                if y < bp || y >= bh.saturating_sub(bp) {
+                                    px[row..row + bw].fill(COL_ORANGE_ARGB);
+                                } else {
+                                    for x in 0..bp.min(bw) {
+                                        px[row + x] = COL_ORANGE_ARGB;
+                                        px[row + bw - 1 - x] = COL_ORANGE_ARGB;
+                                    }
+                                }
+                            }
+                            let _ = marshal(border_surface, 1, ptr::null(), 1, 0, bbuf.buffer, 0i32, 0i32);
+                            let _ = marshal(border_surface, 2, ptr::null(), 1, 0, 0i32, 0i32, border_w as i32, border_h as i32);
+                            let _ = marshal(border_surface, 6, ptr::null(), 1, 0);
+                            let _ = flush(display);
+                        }
+                        ctx.border_needs_redraw = false;
+                    }
 
                     if ctx.restart_requested {
                         ctx.restart_requested = false;

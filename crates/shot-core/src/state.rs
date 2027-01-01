@@ -164,8 +164,53 @@ enum DragMode {
     Drawing { tool: ToolKind },
     MovingAnnotation { idx: usize, last_x: i32, last_y: i32 },
     EditingAnnotationPoint { idx: usize, is_p2: bool },
+    ResizingPencil { idx: usize, handle: ResizeHandle, origin_bounds: Rect },
+    ResizingBox { idx: usize, handle: ResizeHandle, origin_bounds: Rect },
     ColorSv,
     ColorHue,
+}
+
+/// Immutable un-rotated snapshot of a selected annotation so repeated `R`/`Shift+R` rotations
+/// always compute from the exact original coordinates with zero cumulative rounding distortion.
+#[derive(Clone, Debug)]
+struct RotateOrigin {
+    idx: usize,
+    deg: i32,
+    cx: f32,
+    cy: f32,
+    p1: (i16, i16),
+    p2: (i16, i16),
+    pencil_pts: Vec<(i16, i16)>,
+}
+
+fn is_box_resizable(kind: ToolKind) -> bool {
+    matches!(
+        kind,
+        ToolKind::RectOutline
+            | ToolKind::RectFilled
+            | ToolKind::Circle
+            | ToolKind::CircleFilled
+            | ToolKind::Pixelate
+            | ToolKind::Blur
+    )
+}
+
+fn tight_box_rect(ann: &Annotation) -> Rect {
+    let x1 = (ann.p1.0 as i32).min(ann.p2.0 as i32);
+    let y1 = (ann.p1.1 as i32).min(ann.p2.1 as i32);
+    let x2 = (ann.p1.0 as i32).max(ann.p2.0 as i32);
+    let y2 = (ann.p1.1 as i32).max(ann.p2.1 as i32);
+    Rect::new(x1, y1, (x2 - x1 + 1).max(1) as u32, (y2 - y1 + 1).max(1) as u32)
+}
+
+fn hit_test_box_handle(r: Rect, x: i32, y: i32) -> Option<ResizeHandle> {
+    for h in ResizeHandle::ALL {
+        let (hx, hy) = h.anchor_point(r);
+        if (x - hx).abs() <= 8 && (y - hy).abs() <= 8 {
+            return Some(h);
+        }
+    }
+    None
 }
 
 const CORNER_HIT_RADIUS: i32 = 8; // 16x16 px hitbox for L-brackets
@@ -207,6 +252,8 @@ pub struct AppState {
     /// Window currently highlighted under the pointer before a selection is created.
     pub hovered_window: Option<Rect>,
     drag: DragMode,
+    rotate_origin: Option<RotateOrigin>,
+    pencil_resize_origin: Vec<(i16, i16)>,
 }
 
 impl Default for AppState {
@@ -239,6 +286,8 @@ impl Default for AppState {
             window_rects: Vec::new(),
             hovered_window: None,
             drag: DragMode::Idle,
+            rotate_origin: None,
+            pencil_resize_origin: Vec::new(),
         }
     }
 }
@@ -429,6 +478,39 @@ impl AppState {
             ToolKind::Marker => CursorKind::Highlighter,
             ToolKind::Select => {
                 if let Some((x, y)) = self.cursor_pos {
+                    if let Some(sel_idx) = self.selected_ann {
+                        if let Some(ann) = self.store.get(sel_idx) {
+                            let tb_opt = if ann.kind == ToolKind::Pencil {
+                                Some(
+                                    self.store
+                                        .pencil_tight_bounds(ann.extra_id)
+                                        .unwrap_or_else(|| self.store.bounds(ann)),
+                                )
+                            } else if is_box_resizable(ann.kind) {
+                                Some(tight_box_rect(ann))
+                            } else {
+                                None
+                            };
+                            if let Some(tb) = tb_opt {
+                                if let Some(handle) = hit_test_box_handle(tb, x, y) {
+                                    return match handle {
+                                        ResizeHandle::TopLeft | ResizeHandle::BottomRight => {
+                                            CursorKind::SizeNwSe
+                                        }
+                                        ResizeHandle::TopRight | ResizeHandle::BottomLeft => {
+                                            CursorKind::SizeNeSw
+                                        }
+                                        ResizeHandle::Top | ResizeHandle::Bottom => {
+                                            CursorKind::SizeNs
+                                        }
+                                        ResizeHandle::Left | ResizeHandle::Right => {
+                                            CursorKind::SizeEw
+                                        }
+                                    };
+                                }
+                            }
+                        }
+                    }
                     if let Some(handle) = self.hit_test_handle(x, y) {
                         return match handle {
                             ResizeHandle::TopLeft | ResizeHandle::BottomRight => {
@@ -899,24 +981,59 @@ impl AppState {
         // 5. Inside selection -> select/move/edit drawn annotation first, else move selection.
         if let Some(sel) = self.selection {
             if x >= sel.x && y >= sel.y && x < sel.x + sel.w as i32 && y < sel.y + sel.h as i32 {
-                // 5a. Check endpoint grab handles (`p1` / `p2`) of currently selected annotation.
+                // 5a. Check grab handles of currently selected annotation (8-handle box for Pencil
+                // and box shapes, 2-point endpoints for lines/arrows/dimensions).
                 if let Some(sel_idx) = self.selected_ann {
                     if let Some(ann) = self.store.get(sel_idx).copied() {
-                        let d1 = (x - ann.p1.0 as i32).abs().max((y - ann.p1.1 as i32).abs());
-                        let d2 = (x - ann.p2.0 as i32).abs().max((y - ann.p2.1 as i32).abs());
-                        if d2 <= 10 && ann.kind != ToolKind::Text && ann.kind != ToolKind::Counter {
-                            self.drag = DragMode::EditingAnnotationPoint { idx: sel_idx, is_p2: true };
-                            return None;
-                        }
-                        if d1 <= 10 && ann.kind != ToolKind::Text && ann.kind != ToolKind::Counter {
-                            self.drag = DragMode::EditingAnnotationPoint { idx: sel_idx, is_p2: false };
-                            return None;
+                        if ann.kind == ToolKind::Pencil {
+                            let tb = self
+                                .store
+                                .pencil_tight_bounds(ann.extra_id)
+                                .unwrap_or_else(|| self.store.bounds(&ann));
+                            if let Some(handle) = hit_test_box_handle(tb, x, y) {
+                                self.rotate_origin = None;
+                                self.pencil_resize_origin =
+                                    self.store.pencil_points(ann.extra_id).to_vec();
+                                self.drag = DragMode::ResizingPencil {
+                                    idx: sel_idx,
+                                    handle,
+                                    origin_bounds: tb,
+                                };
+                                return None;
+                            }
+                        } else if is_box_resizable(ann.kind) {
+                            let tb = tight_box_rect(&ann);
+                            if let Some(handle) = hit_test_box_handle(tb, x, y) {
+                                self.rotate_origin = None;
+                                self.drag = DragMode::ResizingBox {
+                                    idx: sel_idx,
+                                    handle,
+                                    origin_bounds: tb,
+                                };
+                                return None;
+                            }
+                        } else if ann.kind != ToolKind::Text && ann.kind != ToolKind::Counter {
+                            let d1 = (x - ann.p1.0 as i32).abs().max((y - ann.p1.1 as i32).abs());
+                            let d2 = (x - ann.p2.0 as i32).abs().max((y - ann.p2.1 as i32).abs());
+                            if d2 <= 10 {
+                                self.rotate_origin = None;
+                                self.drag = DragMode::EditingAnnotationPoint { idx: sel_idx, is_p2: true };
+                                return None;
+                            }
+                            if d1 <= 10 {
+                                self.rotate_origin = None;
+                                self.drag = DragMode::EditingAnnotationPoint { idx: sel_idx, is_p2: false };
+                                return None;
+                            }
                         }
                     }
                 }
                 // 5b. Hit-test existing drawn annotations (topmost first).
                 if let Some(hit_idx) = self.store.hit_test(x, y) {
                     let was_same = self.selected_ann == Some(hit_idx);
+                    if !was_same {
+                        self.rotate_origin = None;
+                    }
                     if let Some(old_idx) = self.selected_ann {
                         if let Some(old_ann) = self.store.get(old_idx).copied() {
                             self.dirty.mark(self.store.bounds(&old_ann));
@@ -938,6 +1055,7 @@ impl AppState {
                     };
                     return None;
                 }
+                self.rotate_origin = None;
                 if let Some(old_idx) = self.selected_ann.take() {
                     if let Some(old_ann) = self.store.get(old_idx).copied() {
                         self.dirty.mark(self.store.bounds(&old_ann));
@@ -1125,16 +1243,65 @@ impl AppState {
                 let dx = x - last_x;
                 let dy = y - last_y;
                 if dx != 0 || dy != 0 {
+                    self.rotate_origin = None;
                     if let Some(old_ann) = self.store.get(idx).copied() {
                         let ob = self.store.bounds(&old_ann);
                         self.store.translate(idx, dx, dy);
-                        self.dirty.mark(Rect::new(ob.x - 8, ob.y - 8, ob.w + 16, ob.h + 16));
+                        self.dirty.mark(Rect::new(ob.x - 10, ob.y - 10, ob.w + 20, ob.h + 20));
                         if let Some(new_ann) = self.store.get(idx).copied() {
                             let nb = self.store.bounds(&new_ann);
-                            self.dirty.mark(Rect::new(nb.x - 8, nb.y - 8, nb.w + 16, nb.h + 16));
+                            self.dirty.mark(Rect::new(nb.x - 10, nb.y - 10, nb.w + 20, nb.h + 20));
                         }
                     }
                     self.drag = DragMode::MovingAnnotation { idx, last_x: x, last_y: y };
+                }
+            }
+            DragMode::ResizingPencil {
+                idx,
+                handle,
+                origin_bounds,
+            } => {
+                if let Some(old_ann) = self.store.get(idx).copied() {
+                    let ob = self.store.bounds(&old_ann);
+                    let next_b = apply_resize(origin_bounds, handle, x, y, screen_w, screen_h);
+                    self.store.scale_pencil_from_snapshot(
+                        idx,
+                        &self.pencil_resize_origin,
+                        origin_bounds,
+                        next_b,
+                    );
+                    self.dirty.mark(Rect::new(ob.x - 10, ob.y - 10, ob.w + 20, ob.h + 20));
+                    if let Some(new_ann) = self.store.get(idx).copied() {
+                        let nb = self.store.bounds(&new_ann);
+                        self.dirty.mark(Rect::new(nb.x - 10, nb.y - 10, nb.w + 20, nb.h + 20));
+                    }
+                }
+            }
+            DragMode::ResizingBox {
+                idx,
+                handle,
+                origin_bounds,
+            } => {
+                if let Some(old_ann) = self.store.get(idx).copied() {
+                    let ob = self.store.bounds(&old_ann);
+                    let next_b = apply_resize(origin_bounds, handle, x, y, screen_w, screen_h);
+                    if let Some(ann) = self.store.get_mut(idx) {
+                        ann.p1 = (
+                            next_b.x.clamp(i16::MIN as i32, i16::MAX as i32) as i16,
+                            next_b.y.clamp(i16::MIN as i32, i16::MAX as i32) as i16,
+                        );
+                        ann.p2 = (
+                            (next_b.x + next_b.w as i32 - 1)
+                                .clamp(i16::MIN as i32, i16::MAX as i32) as i16,
+                            (next_b.y + next_b.h as i32 - 1)
+                                .clamp(i16::MIN as i32, i16::MAX as i32) as i16,
+                        );
+                    }
+                    self.dirty.mark(Rect::new(ob.x - 10, ob.y - 10, ob.w + 20, ob.h + 20));
+                    if let Some(new_ann) = self.store.get(idx).copied() {
+                        let nb = self.store.bounds(&new_ann);
+                        self.dirty.mark(Rect::new(nb.x - 10, nb.y - 10, nb.w + 20, nb.h + 20));
+                    }
                 }
             }
             DragMode::EditingAnnotationPoint { idx, is_p2 } => {
@@ -1222,6 +1389,7 @@ impl AppState {
                     | ToolKind::Dimension
                     | ToolKind::RectOutline
                     | ToolKind::RectFilled
+                    | ToolKind::CircleFilled
             )
         ) {
             if let Some(ann) = self.store.active().last().copied() {
@@ -1348,13 +1516,15 @@ impl AppState {
     pub fn perform_undo(&mut self) {
         self.pending_caption_anchor = None;
         self.selected_ann = None;
+        self.rotate_origin = None;
         if let Some(ann) = self.store.undo() {
             let b = self.store.bounds(&ann);
-            self.dirty.mark(Rect::new(b.x - 8, b.y - 8, b.w + 16, b.h + 16));
+            self.dirty.mark(Rect::new(b.x - 10, b.y - 10, b.w + 20, b.h + 20));
         }
     }
 
     pub fn perform_redo(&mut self) {
+        self.rotate_origin = None;
         if let Some(ann) = self.store.redo() {
             self.dirty.mark(self.store.bounds(&ann));
         }
@@ -1397,9 +1567,10 @@ impl AppState {
         match key {
             KeyCode::Escape => {
                 if let Some(sel_idx) = self.selected_ann.take() {
+                    self.rotate_origin = None;
                     if let Some(ann) = self.store.get(sel_idx).copied() {
                         let b = self.store.bounds(&ann);
-                        self.dirty.mark(Rect::new(b.x - 8, b.y - 8, b.w + 16, b.h + 16));
+                        self.dirty.mark(Rect::new(b.x - 10, b.y - 10, b.w + 20, b.h + 20));
                     }
                     return None;
                 }
@@ -1411,13 +1582,27 @@ impl AppState {
                     self.color_picker_active = false;
                     return None;
                 }
+                if self.active_tool != ToolKind::Select {
+                    let old_brush = self.brush_preview_rect();
+                    self.active_tool = ToolKind::Select;
+                    self.pending_caption_anchor = None;
+                    if let Some(r) = old_brush {
+                        self.dirty.mark(r);
+                    }
+                    if let Some(sel) = self.selection {
+                        self.dirty
+                            .mark(toolbar::toolbar_visual_rect(sel, screen_w, screen_h));
+                    }
+                    return None;
+                }
                 Some(OverlayAction::Cancel)
             }
             KeyCode::Delete | KeyCode::Backspace => {
                 if let Some(sel_idx) = self.selected_ann.take() {
+                    self.rotate_origin = None;
                     if let Some(removed) = self.store.remove_at(sel_idx) {
                         let b = self.store.bounds(&removed);
-                        self.dirty.mark(Rect::new(b.x - 8, b.y - 8, b.w + 16, b.h + 16));
+                        self.dirty.mark(Rect::new(b.x - 10, b.y - 10, b.w + 20, b.h + 20));
                     }
                 }
                 None
@@ -1426,8 +1611,49 @@ impl AppState {
                 if let Some(sel_idx) = self.selected_ann {
                     if let Some(old_ann) = self.store.get(sel_idx).copied() {
                         let ob = self.store.bounds(&old_ann);
-                        self.store.rotate_15deg(sel_idx, mods.shift);
-                        self.dirty.mark(Rect::new(ob.x - 8, ob.y - 8, ob.w + 16, ob.h + 16));
+                        let need_new = self
+                            .rotate_origin
+                            .as_ref()
+                            .map_or(true, |o| o.idx != sel_idx);
+                        if need_new {
+                            let tb = if old_ann.kind == ToolKind::Pencil {
+                                self.store
+                                    .pencil_tight_bounds(old_ann.extra_id)
+                                    .unwrap_or(ob)
+                            } else {
+                                ob
+                            };
+                            let cx = tb.x as f32 + (tb.w as f32 - 1.0) * 0.5;
+                            let cy = tb.y as f32 + (tb.h as f32 - 1.0) * 0.5;
+                            let pencil_pts = if old_ann.kind == ToolKind::Pencil {
+                                self.store.pencil_points(old_ann.extra_id).to_vec()
+                            } else {
+                                Vec::new()
+                            };
+                            self.rotate_origin = Some(RotateOrigin {
+                                idx: sel_idx,
+                                deg: 0,
+                                cx,
+                                cy,
+                                p1: old_ann.p1,
+                                p2: old_ann.p2,
+                                pencil_pts,
+                            });
+                        }
+                        if let Some(ref mut orig) = self.rotate_origin {
+                            let delta = if mods.shift { -15 } else { 15 };
+                            orig.deg = (orig.deg + delta).rem_euclid(360);
+                            self.store.apply_rotation_from_snapshot(
+                                sel_idx,
+                                orig.p1,
+                                orig.p2,
+                                &orig.pencil_pts,
+                                orig.cx,
+                                orig.cy,
+                                orig.deg,
+                            );
+                        }
+                        self.dirty.mark(Rect::new(ob.x - 10, ob.y - 10, ob.w + 20, ob.h + 20));
                         if let Some(new_ann) = self.store.get(sel_idx).copied() {
                             let nb = self.store.bounds(&new_ann);
                             self.dirty.mark(Rect::new(nb.x - 8, nb.y - 8, nb.w + 16, nb.h + 16));
@@ -1954,5 +2180,55 @@ mod tests {
         st.handle_key_down(KeyCode::Delete, Modifiers::default(), 1920, 1080);
         assert_eq!(st.store.len(), 0);
         assert_eq!(st.selected_ann, None);
+    }
+
+    #[test]
+    fn pencil_8_handle_resize_and_lossless_repeated_rotation() {
+        let mut st = AppState::with_config(OverlayConfig::default(), 1920, 1080);
+        st.selection = Some(Rect::new(50, 50, 900, 600));
+        st.active_tool = ToolKind::Pencil;
+        st.handle_mouse_down(200, 200, 1920, 1080);
+        st.handle_mouse_move(250, 220, 1920, 1080);
+        st.handle_mouse_move(300, 300, 1920, 1080);
+        st.handle_mouse_up(300, 300, 1920, 1080);
+
+        let orig_pts = st.store.pencil_points(0).to_vec();
+        assert_eq!(orig_pts, vec![(200, 200), (250, 220), (300, 300)]);
+
+        // Select the Pencil stroke.
+        st.active_tool = ToolKind::Select;
+        st.handle_mouse_down(250, 220, 1920, 1080);
+        st.handle_mouse_up(250, 220, 1920, 1080);
+        assert_eq!(st.selected_ann, Some(0));
+
+        // 1. Rotate 48 times (720° = 2 full revolutions): must return to EXACT original points!
+        for _ in 0..48 {
+            st.handle_key_down(KeyCode::KeyR, Modifiers::default(), 1920, 1080);
+        }
+        assert_eq!(st.store.pencil_points(0), orig_pts.as_slice());
+
+        // 2. Drag the Right edge handle from x=300 to x=400 (doubles width from 100 -> 200).
+        let tb = st.store.pencil_tight_bounds(0).unwrap();
+        let (rx, ry) = ResizeHandle::Right.anchor_point(tb);
+        st.handle_mouse_down(rx, ry, 1920, 1080);
+        st.handle_mouse_move(400, ry, 1920, 1080);
+        st.handle_mouse_up(400, ry, 1920, 1080);
+        let scaled = st.store.pencil_points(0);
+        assert_eq!(scaled[0], (200, 200));
+        assert_eq!(scaled[1], (300, 220));
+        assert_eq!(scaled[2], (400, 300));
+
+        // 3. Pressing Esc while a drawing tool is active returns to Select instead of exiting.
+        st.selected_ann = None;
+        st.active_tool = ToolKind::CircleFilled;
+        assert_eq!(
+            st.handle_key_down(KeyCode::Escape, Modifiers::default(), 1920, 1080),
+            None
+        );
+        assert_eq!(st.active_tool, ToolKind::Select);
+        assert_eq!(
+            st.handle_key_down(KeyCode::Escape, Modifiers::default(), 1920, 1080),
+            Some(OverlayAction::Cancel)
+        );
     }
 }

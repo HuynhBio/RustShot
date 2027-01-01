@@ -469,6 +469,46 @@ fn draw_text_bitmap(scratch: &mut [u32], band: Rect, ann: &Annotation, store: &A
     }
 }
 
+/// Draws a filled anti-aliased ellipse tightly inscribed inside `rect`, clipped to `band`.
+fn draw_ellipse_filled(scratch: &mut [u32], band: Rect, rect: Rect, color: u32) {
+    let Some(vis) = rect.intersect(band) else {
+        return;
+    };
+    let rx = (rect.w as f32) * 0.5;
+    let ry = (rect.h as f32) * 0.5;
+    if rx < 0.5 || ry < 0.5 {
+        return;
+    }
+    let cx = rect.x as f32 + rx;
+    let cy = rect.y as f32 + ry;
+    let inv_rx = 1.0 / rx;
+    let inv_ry = 1.0 / ry;
+    let min_r = rx.min(ry);
+    let stride = band.w as usize;
+    let rgb = color & 0x00FF_FFFF;
+
+    for y in vis.y..vis.y + vis.h as i32 {
+        let ny = (y as f32 + 0.5 - cy) * inv_ry;
+        let ny2 = ny * ny;
+        let row = ((y - band.y) as usize) * stride;
+        for x in vis.x..vis.x + vis.w as i32 {
+            let nx = (x as f32 + 0.5 - cx) * inv_rx;
+            let d = sqrt_f32(nx * nx + ny2);
+            let sdf = (d - 1.0) * min_r;
+            let cov = (0.5 - sdf).clamp(0.0, 1.0);
+            if cov > 0.0 {
+                let idx = row + (x - band.x) as usize;
+                if cov >= 1.0 {
+                    scratch[idx] = color;
+                } else {
+                    let a = (cov * 255.0 + 0.5) as u32;
+                    scratch[idx] = blend_pixel(scratch[idx], (a << 24) | rgb);
+                }
+            }
+        }
+    }
+}
+
 fn rect_from_points(p1: (i16, i16), p2: (i16, i16)) -> Rect {
     let x1 = (p1.0 as i32).min(p2.0 as i32);
     let y1 = (p1.1 as i32).min(p2.1 as i32);
@@ -566,6 +606,14 @@ fn render_one_band(scratch: &mut [u32], band: Rect, ann: &Annotation, store: &An
                 band,
                 rect_from_points(ann.p1, ann.p2),
                 ann.thickness,
+                ann.color | 0xFF00_0000,
+            );
+        }
+        ToolKind::CircleFilled => {
+            draw_ellipse_filled(
+                scratch,
+                band,
+                rect_from_points(ann.p1, ann.p2),
                 ann.color | 0xFF00_0000,
             );
         }

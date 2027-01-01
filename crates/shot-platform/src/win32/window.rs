@@ -506,6 +506,7 @@ unsafe extern "system" fn overlay_wnd_proc(
                     return 0;
                 }
                 sync_text_and_invalidate(hwnd, ctx);
+                apply_cursor(ctx.state.desired_cursor());
             }
             0
         }

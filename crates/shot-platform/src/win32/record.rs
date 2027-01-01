@@ -15,8 +15,8 @@ use core::ptr;
 use shot_core::gif::GifEncoder;
 use shot_core::mouse_fx::{
     cursor_hotspot, render_large_cursor_rgba, render_magnifier_standalone,
-    render_mouse_effects_on_frame, synthesize_click_wav_48k, CursorShape, MouseFxRuntime,
-    MOUSE_BTN_LEFT, MOUSE_BTN_MIDDLE, MOUSE_BTN_RIGHT,
+    render_mouse_effects_on_frame, render_mouse_effects_overlay_premul, synthesize_click_wav_48k,
+    CursorShape, MouseFxRuntime, MOUSE_BTN_LEFT, MOUSE_BTN_MIDDLE, MOUSE_BTN_RIGHT,
 };
 use shot_core::rec_ui::{
     align_even_rect, rec_bar_position, render_rec_bar, RecBarHit, RecordFormat, RecordPhase,
@@ -24,12 +24,14 @@ use shot_core::rec_ui::{
 };
 use shot_core::{err, Rect};
 use windows_sys::Win32::Foundation::{
-    FreeLibrary, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
+    FreeLibrary, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM,
 };
 use windows_sys::Win32::Graphics::Gdi::{
-    BeginPaint, CreateBitmap, CreateDIBSection, CreateEllipticRgn, CreateRoundRectRgn,
-    CreateSolidBrush, DeleteObject, EndPaint, FillRect, InvalidateRect, SetDIBitsToDevice,
-    SetWindowRgn, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, PAINTSTRUCT,
+    BeginPaint, CreateBitmap, CreateCompatibleDC, CreateDIBSection, CreateEllipticRgn,
+    CreateRoundRectRgn, CreateSolidBrush, DeleteDC, DeleteObject, EndPaint, FillRect, GetDC,
+    InvalidateRect, ReleaseDC, SelectObject, SetDIBitsToDevice, SetWindowRgn, AC_SRC_ALPHA,
+    AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, DIB_RGB_COLORS, HBITMAP,
+    HDC, HGDIOBJ, PAINTSTRUCT,
 };
 use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryA};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
@@ -42,17 +44,18 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     GetWindowRect, KillTimer, LoadCursorW, PostQuitMessage, RegisterClassW, SetCursor,
     SetLayeredWindowAttributes, SetSystemCursor, SetTimer, SetWindowDisplayAffinity,
     SetWindowLongPtrW, SetWindowPos, ShowWindow, SystemParametersInfoW, TranslateMessage,
-    UnregisterClassW, CREATESTRUCTW, GWL_EXSTYLE, GWLP_USERDATA, ICONINFO, IDC_ARROW,
-    IDC_CROSS, IDC_HAND, LWA_COLORKEY, MSG, OCR_HAND, OCR_NORMAL, SM_CXVIRTUALSCREEN,
-    SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SPI_SETCURSORS, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNOACTIVATE,
-    WDA_EXCLUDEFROMCAPTURE, WM_CLOSE, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MOUSEMOVE, WM_NCCREATE, WM_NCHITTEST, WM_PAINT, WM_SETCURSOR, WM_TIMER, WNDCLASSW,
-    WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP, WS_VISIBLE,
+    UnregisterClassW, UpdateLayeredWindow, CREATESTRUCTW, GWLP_USERDATA, HWND_TOPMOST, ICONINFO,
+    IDC_ARROW, IDC_CROSS, IDC_HAND, LWA_ALPHA, LWA_COLORKEY, MSG, OCR_HAND, OCR_NORMAL,
+    SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SPI_SETCURSORS,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE,
+    SW_SHOWNOACTIVATE, ULW_ALPHA, WDA_EXCLUDEFROMCAPTURE, WM_CLOSE, WM_ERASEBKGND, WM_KEYDOWN,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCCREATE, WM_NCHITTEST, WM_PAINT, WM_SETCURSOR,
+    WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
+    WS_POPUP, WS_VISIBLE,
 };
 
 use super::audio::{WasapiAudioCapture, AUDIO_SAMPLE_RATE};
-use super::capture::capture_bitblt;
+use super::capture::capture_bitblt_with_cursor;
 use super::io::{monotonic_micros, write_file_bytes};
 use super::mp4::MfMp4Writer;
 
@@ -86,6 +89,10 @@ const MAG_CLASS_W: &[u16] = &[
 const DRAW_CLASS_W: &[u16] = &[
     b'R' as u16, b'S' as u16, b'R' as u16, b'e' as u16, b'c' as u16, b'D' as u16, b'r' as u16,
     b'w' as u16, 0,
+];
+const CATCHER_CLASS_W: &[u16] = &[
+    b'R' as u16, b'S' as u16, b'R' as u16, b'e' as u16, b'c' as u16, b'C' as u16, b't' as u16,
+    b'c' as u16, 0,
 ];
 
 const BORDER_PX: i32 = 2;
@@ -366,27 +373,111 @@ struct RecCtx {
     audio_mix_buf: Vec<i16>,
     bar_buf: Vec<u32>,
     bar_h: u32,
+    hwnd_bar: HWND,
     hwnd_mag: HWND,
     mag_buf: Vec<u32>,
     mag_visible: bool,
     hwnd_draw: HWND,
-    draw_buf: Vec<u32>,
+    hwnd_catcher: HWND,
+    draw_dc: HDC,
+    draw_bmp: HBITMAP,
+    draw_old_bmp: HGDIOBJ,
+    draw_bits: *mut u32,
+    overlay_has_content: bool,
 }
 
-unsafe fn sync_draw_overlay(ctx: &RecCtx) {
-    if ctx.hwnd_draw.is_null() {
+/// Presents live per-pixel alpha mouse effects (spotlight, click ripples, mouse HUD) + live
+/// annotations onto `hwnd_draw` via `UpdateLayeredWindow` (`ULW_ALPHA`, `WDA_EXCLUDEFROMCAPTURE`).
+unsafe fn present_draw_overlay(ctx: &mut RecCtx, now_us: u64) {
+    if ctx.hwnd_draw.is_null() || ctx.draw_dc.is_null() || ctx.draw_bits.is_null() {
         return;
     }
-    let ex = GetWindowLongPtrW(ctx.hwnd_draw, GWL_EXSTYLE);
-    let next_ex = if ctx.session.live_draw.enabled {
-        ex & !(WS_EX_TRANSPARENT as isize)
-    } else {
-        ex | (WS_EX_TRANSPARENT as isize)
-    };
-    if next_ex != ex {
-        SetWindowLongPtrW(ctx.hwnd_draw, GWL_EXSTYLE, next_ex);
+    let has_fx = ctx.session.phase == RecordPhase::Recording
+        && (ctx.session.mouse_fx.spotlight
+            || ctx.session.mouse_fx.click_ripple
+            || ctx.session.mouse_fx.mouse_hud);
+    let has_strokes = !ctx.session.live_draw.store.is_empty();
+    if !has_fx && !has_strokes && !ctx.overlay_has_content {
+        return;
     }
-    InvalidateRect(ctx.hwnd_draw, ptr::null(), 0);
+
+    let w = ctx.region.w;
+    let h = ctx.region.h;
+    let need = (w as usize) * (h as usize);
+    let buf = core::slice::from_raw_parts_mut(ctx.draw_bits, need);
+    buf.fill(0x0000_0000);
+
+    if has_strokes {
+        ctx.session.live_draw.render_preview_on_overlay(buf, w, h);
+    }
+    if has_fx {
+        render_mouse_effects_overlay_premul(
+            buf,
+            w,
+            h,
+            ctx.region.x,
+            ctx.region.y,
+            &ctx.session.mouse_fx,
+            &ctx.fx_rt,
+            now_us,
+        );
+    }
+
+    let screen_dc = GetDC(ptr::null_mut());
+    if !screen_dc.is_null() {
+        let pt_dst = POINT {
+            x: ctx.region.x,
+            y: ctx.region.y,
+        };
+        let pt_src = POINT { x: 0, y: 0 };
+        let sz = SIZE {
+            cx: w as i32,
+            cy: h as i32,
+        };
+        let blend = BLENDFUNCTION {
+            BlendOp: AC_SRC_OVER as u8,
+            BlendFlags: 0,
+            SourceConstantAlpha: 255,
+            AlphaFormat: AC_SRC_ALPHA as u8,
+        };
+        let _ = UpdateLayeredWindow(
+            ctx.hwnd_draw,
+            screen_dc,
+            &pt_dst,
+            &sz,
+            ctx.draw_dc,
+            &pt_src,
+            0,
+            &blend,
+            ULW_ALPHA,
+        );
+        ReleaseDC(ptr::null_mut(), screen_dc);
+    }
+    ctx.overlay_has_content = has_fx || has_strokes;
+}
+
+unsafe fn sync_draw_overlay(ctx: &mut RecCtx) {
+    // Toggle the invisible `LWA_ALPHA=1` input catcher window over `region` while Live Draw is ON,
+    // keeping `hwnd_bar` above it in Z-order, and immediately refresh the per-pixel alpha overlay.
+    if !ctx.hwnd_catcher.is_null() {
+        if ctx.session.live_draw.enabled {
+            ShowWindow(ctx.hwnd_catcher, SW_SHOWNOACTIVATE);
+            if !ctx.hwnd_bar.is_null() {
+                SetWindowPos(
+                    ctx.hwnd_bar,
+                    HWND_TOPMOST,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                );
+            }
+        } else {
+            ShowWindow(ctx.hwnd_catcher, SW_HIDE);
+        }
+    }
+    present_draw_overlay(ctx, monotonic_micros());
 }
 
 unsafe fn sync_bar_window_height(hwnd: HWND, ctx: &mut RecCtx) {
@@ -446,12 +537,12 @@ unsafe fn update_live_magnifier(ctx: &mut RecCtx, frame_pixels: &[u32], fw: u32,
             let half = (MAG_SIZE / 2) as i32;
             SetWindowPos(
                 ctx.hwnd_mag,
-                ptr::null_mut(),
+                HWND_TOPMOST,
                 ctx.fx_rt.cursor_x - half,
                 ctx.fx_rt.cursor_y - half,
                 0,
                 0,
-                SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
             );
             InvalidateRect(ctx.hwnd_mag, ptr::null(), 0);
             ctx.mag_visible = true;
@@ -491,7 +582,12 @@ unsafe fn begin_recording(hwnd: HWND, ctx: &mut RecCtx) {
         ctx.session.mouse_fx.cursor_color(),
     );
     poll_mouse_state(ctx, now);
-    if let Ok(mut first) = capture_bitblt(ctx.region) {
+    if let Ok(mut first) =
+        capture_bitblt_with_cursor(ctx.region, !ctx.session.mouse_fx.large_cursor)
+    {
+        ctx.session
+            .live_draw
+            .render_on_frame(&mut first.pixels, first.width, first.height);
         render_mouse_effects_on_frame(
             &mut first.pixels,
             first.width,
@@ -517,15 +613,22 @@ struct RecWindowGuard {
     hwnd_bar: HWND,
     hwnd_mag: HWND,
     hwnd_draw: HWND,
+    hwnd_catcher: HWND,
+    draw_dc: HDC,
+    draw_bmp: HBITMAP,
+    draw_old_bmp: HGDIOBJ,
 }
 
 impl Drop for RecWindowGuard {
     fn drop(&mut self) {
-        // SAFETY: Always cleans up timers, all HWNDs, and registered window classes.
+        // SAFETY: Always cleans up timers, GDI DIBSection, all HWNDs, and window classes.
         unsafe {
             if !self.hwnd_bar.is_null() {
                 KillTimer(self.hwnd_bar, TIMER_ID);
                 DestroyWindow(self.hwnd_bar);
+            }
+            if !self.hwnd_catcher.is_null() {
+                DestroyWindow(self.hwnd_catcher);
             }
             if !self.hwnd_draw.is_null() {
                 DestroyWindow(self.hwnd_draw);
@@ -536,7 +639,17 @@ impl Drop for RecWindowGuard {
             if !self.hwnd_border.is_null() {
                 DestroyWindow(self.hwnd_border);
             }
+            if !self.draw_dc.is_null() {
+                if !self.draw_old_bmp.is_null() {
+                    SelectObject(self.draw_dc, self.draw_old_bmp);
+                }
+                DeleteDC(self.draw_dc);
+            }
+            if !self.draw_bmp.is_null() {
+                DeleteObject(self.draw_bmp);
+            }
             UnregisterClassW(BAR_CLASS_W.as_ptr(), self.hinstance);
+            UnregisterClassW(CATCHER_CLASS_W.as_ptr(), self.hinstance);
             UnregisterClassW(DRAW_CLASS_W.as_ptr(), self.hinstance);
             UnregisterClassW(MAG_CLASS_W.as_ptr(), self.hinstance);
             UnregisterClassW(BORDER_CLASS_W.as_ptr(), self.hinstance);
@@ -544,7 +657,7 @@ impl Drop for RecWindowGuard {
     }
 }
 
-unsafe extern "system" fn draw_wnd_proc(
+unsafe extern "system" fn catcher_wnd_proc(
     hwnd: HWND,
     msg: u32,
     wparam: WPARAM,
@@ -564,47 +677,18 @@ unsafe extern "system" fn draw_wnd_proc(
     match msg {
         WM_ERASEBKGND => 1,
         WM_PAINT => {
-            let w = ctx.region.w;
-            let h = ctx.region.h;
-            let need = (w as usize) * (h as usize);
-            if ctx.draw_buf.len() >= need {
-                // `0xFFFF_00FF` matches `KEY_MAGENTA` (`0x00FF_00FF` in COLORREF) -> transparent!
-                ctx.draw_buf[..need].fill(0xFFFF_00FF);
-                ctx.session
-                    .live_draw
-                    .render_preview_on_overlay(&mut ctx.draw_buf[..need], w, h);
-            }
             let mut ps: PAINTSTRUCT = core::mem::zeroed();
             let hdc = BeginPaint(hwnd, &mut ps);
-            if !hdc.is_null() && ctx.draw_buf.len() >= need {
-                let mut bmi: BITMAPINFO = core::mem::zeroed();
-                bmi.bmiHeader = BITMAPINFOHEADER {
-                    biSize: core::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                    biWidth: w as i32,
-                    biHeight: -(h as i32),
-                    biPlanes: 1,
-                    biBitCount: 32,
-                    biCompression: BI_RGB,
-                    biSizeImage: 0,
-                    biXPelsPerMeter: 0,
-                    biYPelsPerMeter: 0,
-                    biClrUsed: 0,
-                    biClrImportant: 0,
+            if !hdc.is_null() {
+                let rc = RECT {
+                    left: 0,
+                    top: 0,
+                    right: ctx.region.w as i32,
+                    bottom: ctx.region.h as i32,
                 };
-                SetDIBitsToDevice(
-                    hdc,
-                    0,
-                    0,
-                    w,
-                    h,
-                    0,
-                    0,
-                    0,
-                    h,
-                    ctx.draw_buf.as_ptr().cast::<c_void>(),
-                    &bmi,
-                    DIB_RGB_COLORS,
-                );
+                let br = CreateSolidBrush(0);
+                FillRect(hdc, &rc, br);
+                DeleteObject(br);
                 EndPaint(hwnd, &ps);
             }
             0
@@ -622,7 +706,7 @@ unsafe extern "system" fn draw_wnd_proc(
                 let y = ((lparam >> 16) & 0xFFFF) as i16 as i32;
                 SetCapture(hwnd);
                 ctx.session.live_draw.begin_stroke(x, y);
-                InvalidateRect(hwnd, ptr::null(), 0);
+                present_draw_overlay(ctx, monotonic_micros());
             }
             0
         }
@@ -631,7 +715,7 @@ unsafe extern "system" fn draw_wnd_proc(
                 let x = (lparam & 0xFFFF) as i16 as i32;
                 let y = ((lparam >> 16) & 0xFFFF) as i16 as i32;
                 ctx.session.live_draw.update_stroke(x, y);
-                InvalidateRect(hwnd, ptr::null(), 0);
+                present_draw_overlay(ctx, monotonic_micros());
             }
             0
         }
@@ -639,7 +723,7 @@ unsafe extern "system" fn draw_wnd_proc(
             if ctx.session.live_draw.drawing {
                 ctx.session.live_draw.end_stroke();
                 ReleaseCapture();
-                InvalidateRect(hwnd, ptr::null(), 0);
+                present_draw_overlay(ctx, monotonic_micros());
             }
             0
         }
@@ -648,17 +732,33 @@ unsafe extern "system" fn draw_wnd_proc(
             let ctrl = (GetAsyncKeyState(VK_CONTROL as i32) as u16 & 0x8000) != 0;
             if vk == b'Z' as u16 && ctrl {
                 ctx.session.live_draw.undo();
-                InvalidateRect(hwnd, ptr::null(), 0);
+                present_draw_overlay(ctx, monotonic_micros());
             } else if vk == b'C' as u16 {
                 ctx.session.live_draw.clear();
-                InvalidateRect(hwnd, ptr::null(), 0);
+                present_draw_overlay(ctx, monotonic_micros());
             } else if vk == VK_ESCAPE {
                 ctx.session.live_draw.enabled = false;
                 ctx.session.live_draw.end_stroke();
                 sync_draw_overlay(ctx);
+                if !ctx.hwnd_bar.is_null() {
+                    sync_bar_window_height(ctx.hwnd_bar, ctx);
+                    InvalidateRect(ctx.hwnd_bar, ptr::null(), 0);
+                }
             }
             0
         }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+unsafe extern "system" fn draw_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match msg {
+        WM_ERASEBKGND => 1,
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
     }
 }
@@ -930,6 +1030,7 @@ unsafe extern "system" fn bar_wnd_proc(
                             ShowWindow(ctx.hwnd_mag, SW_HIDE);
                             ctx.mag_visible = false;
                         }
+                        present_draw_overlay(ctx, monotonic_micros());
                         InvalidateRect(hwnd, ptr::null(), 0);
                     }
                 }
@@ -950,8 +1051,11 @@ unsafe extern "system" fn bar_wnd_proc(
                 return 0;
             }
             poll_mouse_state(ctx, now);
+            present_draw_overlay(ctx, now);
             if ctx.session.tick(now) {
-                if let Ok(mut frame) = capture_bitblt(ctx.region) {
+                if let Ok(mut frame) =
+                    capture_bitblt_with_cursor(ctx.region, !ctx.session.mouse_fx.large_cursor)
+                {
                     update_live_magnifier(ctx, &frame.pixels, frame.width, frame.height);
                     ctx.session
                         .live_draw
@@ -1049,11 +1153,17 @@ pub fn run_recording_session(
         audio_mix_buf: Vec::with_capacity(9600),
         bar_buf: vec![0xFF18_1A1Fu32; (REC_BAR_W as usize) * (REC_BAR_MAX_H as usize)],
         bar_h: REC_BAR_H,
+        hwnd_bar: ptr::null_mut(),
         hwnd_mag: ptr::null_mut(),
         mag_buf: vec![0xFF18_1A1Fu32; (MAG_SIZE as usize) * (MAG_SIZE as usize)],
         mag_visible: false,
         hwnd_draw: ptr::null_mut(),
-        draw_buf: vec![0xFFFF_00FFu32; (region.w as usize) * (region.h as usize)],
+        hwnd_catcher: ptr::null_mut(),
+        draw_dc: ptr::null_mut(),
+        draw_bmp: ptr::null_mut(),
+        draw_old_bmp: ptr::null_mut(),
+        draw_bits: ptr::null_mut(),
+        overlay_has_content: false,
     };
 
     // SAFETY: Standard Win32 window + timer lifecycle with guaranteed RAII `RecWindowGuard`.
@@ -1107,10 +1217,23 @@ pub fn run_recording_session(
             lpszMenuName: ptr::null(),
             lpszClassName: DRAW_CLASS_W.as_ptr(),
         };
+        let wc_catcher = WNDCLASSW {
+            style: 0,
+            lpfnWndProc: Some(catcher_wnd_proc),
+            cbClsExtra: 0,
+            cbWndExtra: 0,
+            hInstance: hinstance,
+            hIcon: ptr::null_mut(),
+            hCursor: LoadCursorW(ptr::null_mut(), IDC_CROSS),
+            hbrBackground: ptr::null_mut(),
+            lpszMenuName: ptr::null(),
+            lpszClassName: CATCHER_CLASS_W.as_ptr(),
+        };
         RegisterClassW(&wc_border);
         RegisterClassW(&wc_bar);
         RegisterClassW(&wc_mag);
         RegisterClassW(&wc_draw);
+        RegisterClassW(&wc_catcher);
 
         let empty = [0u16; 1];
         let hwnd_border = CreateWindowExW(
@@ -1148,6 +1271,7 @@ pub fn run_recording_session(
             (&mut ctx as *mut RecCtx).cast::<c_void>(),
         );
         if !hwnd_mag.is_null() {
+            SetLayeredWindowAttributes(hwnd_mag, 0, 255, LWA_ALPHA);
             let er = CreateEllipticRgn(0, 0, MAG_SIZE as i32 + 1, MAG_SIZE as i32 + 1);
             if !er.is_null() && SetWindowRgn(hwnd_mag, er, 0) == 0 {
                 DeleteObject(er);
@@ -1171,10 +1295,73 @@ pub fn run_recording_session(
             (&mut ctx as *mut RecCtx).cast::<c_void>(),
         );
         if !hwnd_draw.is_null() {
-            SetLayeredWindowAttributes(hwnd_draw, KEY_MAGENTA, 0, LWA_COLORKEY);
             let _ = SetWindowDisplayAffinity(hwnd_draw, WDA_EXCLUDEFROMCAPTURE);
             ShowWindow(hwnd_draw, SW_SHOWNOACTIVATE);
             ctx.hwnd_draw = hwnd_draw;
+            // Create a reusable 32-bit top-down DIBSection for `UpdateLayeredWindow(ULW_ALPHA)`.
+            let screen_dc = GetDC(ptr::null_mut());
+            if !screen_dc.is_null() {
+                let ddc = CreateCompatibleDC(screen_dc);
+                if !ddc.is_null() {
+                    let mut bmi: BITMAPINFO = core::mem::zeroed();
+                    bmi.bmiHeader = BITMAPINFOHEADER {
+                        biSize: core::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                        biWidth: region.w as i32,
+                        biHeight: -(region.h as i32),
+                        biPlanes: 1,
+                        biBitCount: 32,
+                        biCompression: BI_RGB,
+                        biSizeImage: 0,
+                        biXPelsPerMeter: 0,
+                        biYPelsPerMeter: 0,
+                        biClrUsed: 0,
+                        biClrImportant: 0,
+                    };
+                    let mut bits: *mut c_void = ptr::null_mut();
+                    let dbmp = CreateDIBSection(
+                        ddc,
+                        &bmi,
+                        DIB_RGB_COLORS,
+                        &mut bits,
+                        ptr::null_mut(),
+                        0,
+                    );
+                    if !dbmp.is_null() && !bits.is_null() {
+                        let old = SelectObject(ddc, dbmp);
+                        ctx.draw_dc = ddc;
+                        ctx.draw_bmp = dbmp;
+                        ctx.draw_old_bmp = old;
+                        ctx.draw_bits = bits.cast::<u32>();
+                    } else {
+                        if !dbmp.is_null() {
+                            DeleteObject(dbmp);
+                        }
+                        DeleteDC(ddc);
+                    }
+                }
+                ReleaseDC(ptr::null_mut(), screen_dc);
+            }
+        }
+
+        // Invisible `LWA_ALPHA=1` click-catcher shown ONLY while Live Draw is enabled.
+        let hwnd_catcher = CreateWindowExW(
+            WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_LAYERED,
+            CATCHER_CLASS_W.as_ptr(),
+            empty.as_ptr(),
+            WS_POPUP,
+            region.x,
+            region.y,
+            region.w as i32,
+            region.h as i32,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            hinstance,
+            (&mut ctx as *mut RecCtx).cast::<c_void>(),
+        );
+        if !hwnd_catcher.is_null() {
+            SetLayeredWindowAttributes(hwnd_catcher, 0, 1, LWA_ALPHA);
+            let _ = SetWindowDisplayAffinity(hwnd_catcher, WDA_EXCLUDEFROMCAPTURE);
+            ctx.hwnd_catcher = hwnd_catcher;
         }
 
         let desktop = Rect::new(
@@ -1199,6 +1386,7 @@ pub fn run_recording_session(
             hinstance,
             (&mut ctx as *mut RecCtx).cast::<c_void>(),
         );
+        ctx.hwnd_bar = hwnd_bar;
 
         let _guard = RecWindowGuard {
             hinstance,
@@ -1206,6 +1394,10 @@ pub fn run_recording_session(
             hwnd_bar,
             hwnd_mag,
             hwnd_draw,
+            hwnd_catcher,
+            draw_dc: ctx.draw_dc,
+            draw_bmp: ctx.draw_bmp,
+            draw_old_bmp: ctx.draw_old_bmp,
         };
         if hwnd_bar.is_null() {
             return Err(err::ERR_CAPTURE_FAILED);
