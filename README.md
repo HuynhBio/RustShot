@@ -6,6 +6,12 @@
 - **Giấy phép:** `GPL-3.0-only` ([LICENSE](LICENSE))
 - **Ngôn ngữ giao diện:** Tiếng Việt (`vi`) & Tiếng Anh (`en`)
 
+### Ảnh chụp màn hình (Screenshots)
+
+| Chụp vùng & Thanh công cụ chú thích SDF | Quay màn hình Click-Through (MP4 / GIF + Âm thanh) |
+| :---: | :---: |
+| ![Giao diện chụp vùng và thanh công cụ chú thích RustShot](Screenshots/2.png) | ![Giao diện quay màn hình click-through và thanh điều khiển nổi RustShot](Screenshots/1.png) |
+
 ---
 
 ## 1. Thông tin chi tiết & Chỉ số hiệu năng (KPI)
