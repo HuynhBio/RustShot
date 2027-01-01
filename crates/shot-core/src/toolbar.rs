@@ -8,7 +8,7 @@ use crate::raster::{
     draw_rounded_rect_fill_aa, draw_rounded_rect_stroke_aa,
 };
 use crate::theme::{
-    self, fill_circle_clipped, fill_rounded_rect_clipped, put_blend, stroke_rounded_rect_clipped,
+    self, fill_rounded_rect_clipped, put_blend, stroke_rounded_rect_clipped,
 };
 use crate::{OverlayAction, Rect, ToolKind};
 
@@ -100,7 +100,7 @@ impl ToolbarButton {
             (Language::En, Self::Counter) => "Counter (Scroll: +/-)",
             (Language::En, Self::Pixelate) => "Pixelate (Mosaic)",
             (Language::En, Self::Text) => "Text (Scroll: Size / Tab: Font)",
-            (Language::En, Self::ColorSwatch) => "Color Wheel (Right-click)",
+            (Language::En, Self::ColorSwatch) => "Color Picker (Click / Right-click)",
             (Language::En, Self::Undo) => "Undo (Ctrl+Z)",
             (Language::En, Self::Redo) => "Redo (Ctrl+Shift+Z)",
             (Language::En, Self::Pin) => "Pin Window (Ctrl+P)",
@@ -118,7 +118,7 @@ impl ToolbarButton {
             (Language::Vi, Self::Counter) => "Đánh số (Cuộn: +/-)",
             (Language::Vi, Self::Pixelate) => "Làm mờ ô vuông",
             (Language::Vi, Self::Text) => "Chữ (Cuộn: Cỡ / Tab: Phông)",
-            (Language::Vi, Self::ColorSwatch) => "Chọn màu (Chuột phải)",
+            (Language::Vi, Self::ColorSwatch) => "Chọn màu (Bấm / Chuột phải)",
             (Language::Vi, Self::Undo) => "Hoàn tác (Ctrl+Z)",
             (Language::Vi, Self::Redo) => "Làm lại (Ctrl+Shift+Z)",
             (Language::Vi, Self::Pin) => "Ghim ảnh (Ctrl+P)",
@@ -363,7 +363,7 @@ pub fn color_wheel_hit_test(cx: i32, cy: i32, x: i32, y: i32) -> Option<u32> {
     None
 }
 
-/// Renders the Color Wheel popup clipped strictly to `band`.
+/// Renders the anti-aliased Color Wheel popup clipped strictly to `band`.
 pub fn render_color_wheel_band(
     scratch: &mut [u32],
     band: Rect,
@@ -374,16 +374,36 @@ pub fn render_color_wheel_band(
     if color_wheel_rect(cx, cy).intersect(band).is_none() {
         return;
     }
-    fill_circle_clipped(scratch, band, cx, cy, WHEEL_RADIUS, theme::SURFACE_BG);
-    fill_circle_clipped(scratch, band, cx, cy, 14, active_color | 0xFF00_0000);
+    let fcx = cx as f32 + 0.5;
+    let fcy = cy as f32 + 0.5;
+    draw_circle_fill_aa(scratch, band, fcx, fcy, WHEEL_RADIUS as f32, theme::SURFACE_BG);
+    draw_circle_ring_aa(
+        scratch,
+        band,
+        fcx,
+        fcy,
+        WHEEL_RADIUS as f32,
+        0.75,
+        theme::SURFACE_BORDER,
+    );
+    draw_circle_fill_aa(scratch, band, fcx, fcy, 13.5, active_color | 0xFF00_0000);
+    draw_circle_ring_aa(scratch, band, fcx, fcy, 14.2, 0.7, theme::WHITE);
     for (i, &(ox, oy)) in WHEEL_OFFSETS.iter().enumerate() {
-        let sx = cx + ox;
-        let sy = cy + oy;
+        let sx = (cx + ox) as f32 + 0.5;
+        let sy = (cy + oy) as f32 + 0.5;
         let col = WHEEL_COLORS[i];
+        draw_circle_fill_aa(scratch, band, sx, sy, SWATCH_RADIUS as f32, col);
         if (col & 0x00FF_FFFF) == (active_color & 0x00FF_FFFF) {
-            fill_circle_clipped(scratch, band, sx, sy, SWATCH_RADIUS + 2, theme::WHITE);
+            draw_circle_ring_aa(
+                scratch,
+                band,
+                sx,
+                sy,
+                (SWATCH_RADIUS + 2) as f32,
+                0.9,
+                theme::WHITE,
+            );
         }
-        fill_circle_clipped(scratch, band, sx, sy, SWATCH_RADIUS, col);
     }
 }
 

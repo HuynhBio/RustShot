@@ -291,7 +291,7 @@ fn draw_edge_handles(scratch: &mut [u32], band: Rect, s: Rect) {
     }
 }
 
-/// Computes the screen-space rect of the live Font/Size/B/I pill above an active Text box.
+/// Computes the screen-space rect of the live Font/Size/B/I/Color pill above an active Text box.
 #[must_use]
 pub fn text_font_pill_rect(state: &AppState, tid: u16) -> Option<Rect> {
     let ann = state
@@ -302,19 +302,25 @@ pub fn text_font_pill_rect(state: &AppState, tid: u16) -> Option<Rect> {
         .find(|a| a.kind == crate::ToolKind::Text && a.extra_id == tid)?;
     let x0 = (ann.p1.0 as i32 - 4).max(4);
     let y0 = (ann.p1.1 as i32 - 26).max(4);
-    Some(Rect::new(x0, y0, 146, 20))
+    Some(Rect::new(x0, y0, 168, 20))
 }
 
 #[inline]
 #[must_use]
 pub const fn text_bold_btn_rect(pill: Rect) -> Rect {
-    Rect::new(pill.x + pill.w as i32 - 44, pill.y + 2, 18, 16)
+    Rect::new(pill.x + pill.w as i32 - 64, pill.y + 2, 18, 16)
 }
 
 #[inline]
 #[must_use]
 pub const fn text_italic_btn_rect(pill: Rect) -> Rect {
-    Rect::new(pill.x + pill.w as i32 - 22, pill.y + 2, 18, 16)
+    Rect::new(pill.x + pill.w as i32 - 42, pill.y + 2, 18, 16)
+}
+
+#[inline]
+#[must_use]
+pub const fn text_color_btn_rect(pill: Rect) -> Rect {
+    Rect::new(pill.x + pill.w as i32 - 20, pill.y + 2, 16, 16)
 }
 
 /// Draws a clear high-contrast text-editing frame, I-beam caret, and clickable Font/Size/B/I pill.
@@ -417,6 +423,19 @@ fn draw_text_edit_caret(scratch: &mut [u32], band: Rect, state: &AppState, tid: 
                 b"I",
                 if italic { theme::ACCENT_ORANGE } else { theme::ICON_DEFAULT },
             );
+
+            let c_rect = text_color_btn_rect(pill);
+            let cx = c_rect.x as f32 + (c_rect.w as f32) * 0.5;
+            let cy = c_rect.y as f32 + (c_rect.h as f32) * 0.5;
+            crate::raster::draw_circle_fill_aa(
+                scratch,
+                band,
+                cx,
+                cy,
+                5.0,
+                ann.color | 0xFF00_0000,
+            );
+            crate::raster::draw_circle_ring_aa(scratch, band, cx, cy, 5.8, 0.7, theme::WHITE);
         }
     }
 

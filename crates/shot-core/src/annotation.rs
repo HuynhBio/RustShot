@@ -240,6 +240,19 @@ impl AnnotationStore {
         self.texts.get_mut(id as usize)
     }
 
+    /// Updates the color of the active Text annotation with `extra_id == tid` live.
+    pub fn set_text_color(&mut self, tid: u16, color: u32) -> bool {
+        if let Some(ann) = self.items[..self.active_len]
+            .iter_mut()
+            .rev()
+            .find(|a| a.kind == ToolKind::Text && a.extra_id == tid)
+        {
+            ann.color = color | 0xFF00_0000;
+            return true;
+        }
+        false
+    }
+
     /// Computes a conservative screen-space bounding rectangle for `ann` (for `DirtyRect`).
     #[must_use]
     pub fn bounds(&self, ann: &Annotation) -> Rect {
@@ -284,9 +297,9 @@ impl AnnotationStore {
             ToolKind::Text => {
                 let (w, h) = self
                     .text_entry(ann.extra_id)
-                    .map(|t| (t.width.max(160), t.height.max(t.font_size as u32 + 6)))
-                    .unwrap_or((160, 26));
-                // Include 32px headroom above the box for the live Font/Size/B/I pill.
+                    .map(|t| (t.width.max(180), t.height.max(t.font_size as u32 + 6)))
+                    .unwrap_or((180, 26));
+                // Include 32px headroom above the box for the live Font/Size/B/I/Color pill.
                 Rect::new(ann.p1.0 as i32 - 8, ann.p1.1 as i32 - 32, w + 28, h + 44)
             }
             _ => {

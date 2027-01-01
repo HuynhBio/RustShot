@@ -2,7 +2,8 @@
 
 use crate::annotation::{Annotation, AnnotationStore, FontFamily};
 use crate::compositor::{
-    dimension_badge_rect, text_bold_btn_rect, text_font_pill_rect, text_italic_btn_rect,
+    dimension_badge_rect, text_bold_btn_rect, text_color_btn_rect, text_font_pill_rect,
+    text_italic_btn_rect,
 };
 use crate::dirty::DirtyRegion;
 use crate::ini::Language;
@@ -258,6 +259,23 @@ impl AppState {
         None
     }
 
+    /// Updates `active_color`, updates any live Text being edited, and invalidates toolbar swatch.
+    pub fn set_active_color(&mut self, color: u32, screen_w: u32, screen_h: u32) {
+        let solid = color | 0xFF00_0000;
+        self.active_color = solid;
+        if let Some(tid) = self.editing_text_id {
+            if self.store.set_text_color(tid, solid) {
+                self.mark_text_dirty(tid);
+            }
+        }
+        if let Some(sel) = self.selection {
+            if !sel.is_empty() {
+                self.dirty
+                    .mark(toolbar::toolbar_visual_rect(sel, screen_w, screen_h));
+            }
+        }
+    }
+
     /// Samples a color from `bg` when Color Picker (`G`) is active.
     pub fn pick_color_at(&mut self, bg: &RawImage, x: i32, y: i32) -> bool {
         if !self.color_picker_active {
@@ -265,7 +283,7 @@ impl AppState {
         }
         if x >= 0 && y >= 0 && (x as u32) < bg.width && (y as u32) < bg.height {
             let px = bg.pixels[(y as usize) * (bg.width as usize) + (x as usize)];
-            self.active_color = px | 0xFF00_0000;
+            self.set_active_color(px, bg.width, bg.height);
         }
         self.color_picker_active = false;
         if let Some((cx, cy)) = self.color_wheel_pos {
@@ -383,14 +401,14 @@ impl AppState {
         // 1. Active Color Wheel takes priority.
         if let Some((cx, cy)) = self.color_wheel_pos {
             if let Some(color) = toolbar::color_wheel_hit_test(cx, cy, x, y) {
-                self.active_color = color;
+                self.set_active_color(color, screen_w, screen_h);
             }
             self.color_wheel_pos = None;
             self.dirty.mark(toolbar::color_wheel_rect(cx, cy));
             return None;
         }
 
-        // 1b. Clicking the live Text font/size/B/I pill controls style without closing edit mode.
+        // 1b. Clicking the live Text font/size/B/I/Color pill controls style without closing edit mode.
         if let Some(tid) = self.editing_text_id {
             if let Some(pill) = text_font_pill_rect(self, tid) {
                 if x >= pill.x
@@ -400,7 +418,20 @@ impl AppState {
                 {
                     let b_rect = text_bold_btn_rect(pill);
                     let i_rect = text_italic_btn_rect(pill);
-                    if x >= b_rect.x && x < b_rect.x + b_rect.w as i32 {
+                    let c_rect = text_color_btn_rect(pill);
+                    if x >= c_rect.x && x < c_rect.x + c_rect.w as i32 {
+                        let wy = if pill.y >= 132 {
+                            pill.y - 68
+                        } else {
+                            pill.y + pill.h as i32 + 68
+                        };
+                        let _ = self.handle_right_click(
+                            c_rect.x + (c_rect.w as i32) / 2,
+                            wy,
+                            screen_w,
+                            screen_h,
+                        );
+                    } else if x >= b_rect.x && x < b_rect.x + b_rect.w as i32 {
                         self.toggle_text_bold();
                     } else if x >= i_rect.x && x < i_rect.x + i_rect.w as i32 {
                         self.toggle_text_italic();
@@ -423,6 +454,19 @@ impl AppState {
                     y,
                     self.config.hidden_buttons_mask,
                 ) {
+                    if btn == ToolbarButton::ColorSwatch {
+                        // Keep live Text editing open and pop Color Wheel cleanly above/below the bar.
+                        let bar = toolbar::toolbar_rect(sel, screen_w, screen_h);
+                        let br = toolbar::button_rect(bar, ToolbarButton::ColorSwatch);
+                        let wx = br.x + (br.w as i32) / 2;
+                        let wy = if bar.y >= 132 {
+                            bar.y - 68
+                        } else {
+                            bar.y + bar.h as i32 + 68
+                        };
+                        let _ = self.handle_right_click(wx, wy, screen_w, screen_h);
+                        return None;
+                    }
                     self.finish_text_edit();
                     if let Some(tool) = btn.as_tool() {
                         // Clicking the already-active drawing tool toggles back to Select/Resize mode.
@@ -436,10 +480,6 @@ impl AppState {
                         return None;
                     }
                     match btn {
-                        ToolbarButton::ColorSwatch => {
-                            let _ = self.handle_right_click(x, y, screen_w, screen_h);
-                            return None;
-                        }
                         ToolbarButton::Undo => {
                             self.perform_undo();
                             self.dirty
@@ -1130,5 +1170,50 @@ mod tests {
         st.handle_key_down(KeyCode::KeyI, Modifiers { shift: false, ctrl: true }, 400, 400);
         assert!(st.store.text_entry(tid).unwrap().bold);
         assert!(st.store.text_entry(tid).unwrap().italic);
+    }
+
+    #[test]
+    fn color_selection_applies_to_draw_highlight_and_live_text() {
+        let mut st = AppState::with_config(
+            OverlayConfig {
+                last_region: Some(Rect::new(40, 80, 700, 400)),
+                ..OverlayConfig::default()
+            },
+            1280,
+            720,
+        );
+
+        // Start typing Text, then click toolbar ColorSwatch -> must NOT close text editing.
+        st.active_tool = ToolKind::Text;
+        st.handle_mouse_down(200, 200, 1280, 720);
+        let tid = st.editing_text_id.unwrap();
+        let bar = toolbar::toolbar_rect(st.selection.unwrap(), 1280, 720);
+        let sw = toolbar::button_rect(bar, ToolbarButton::ColorSwatch);
+        st.handle_mouse_down(sw.x + 5, sw.y + 5, 1280, 720);
+        assert_eq!(st.editing_text_id, Some(tid));
+        let (wx, wy) = st.color_wheel_pos.expect("color wheel should open");
+
+        // Pick Yellow (index 2: offset (36, -21)) -> updates active_color AND live Text annotation.
+        st.handle_mouse_down(wx + 36, wy - 21, 1280, 720);
+        assert_eq!(st.active_color, WHEEL_COLORS[2]);
+        assert_eq!(st.editing_text_id, Some(tid));
+        let text_ann = st
+            .store
+            .active()
+            .iter()
+            .rev()
+            .find(|a| a.kind == ToolKind::Text && a.extra_id == tid)
+            .unwrap();
+        assert_eq!(text_ann.color, WHEEL_COLORS[2]);
+
+        // Highlight (Marker) and Pencil inherit the selected color.
+        st.active_tool = ToolKind::Marker;
+        st.handle_mouse_down(100, 150, 1280, 720);
+        assert_eq!(st.store.active().last().unwrap().color, WHEEL_COLORS[2]);
+
+        st.set_active_color(WHEEL_COLORS[3], 1280, 720); // Green
+        st.active_tool = ToolKind::Pencil;
+        st.handle_mouse_down(140, 180, 1280, 720);
+        assert_eq!(st.store.active().last().unwrap().color, WHEEL_COLORS[3]);
     }
 }
