@@ -1,0 +1,326 @@
+# RustShot
+
+**RustShot** là công cụ chụp màn hình, chú thích trực quan và quay màn hình (MP4 / GIF kèm âm thanh) siêu nhẹ, đa nền tảng (**Windows & Linux**), được viết hoàn toàn bằng **Rust** theo triết lý **Zero-Bloat** (không dùng framework GUI nặng, không chạy tiến trình nền, tối ưu tuyệt đối dung lượng và tài nguyên hệ thống).
+
+- **Phiên bản:** `0.1.0`
+- **Giấy phép:** `GPL-3.0-only` ([LICENSE](LICENSE))
+- **Ngôn ngữ giao diện:** Tiếng Việt (`vi`) & Tiếng Anh (`en`)
+
+---
+
+## 1. Thông tin chi tiết & Chỉ số hiệu năng (KPI)
+
+RustShot được thiết kế để thay thế các công cụ chụp màn hình truyền thống (như Flameshot) nhưng nhẹ hơn hàng chục lần nhờ loại bỏ hoàn toàn các thư viện GUI/codec/runtime cồng kềnh và làm việc trực tiếp với API hệ điều hành.
+
+| Tiêu chí | Mục tiêu thiết kế | Thực đo hiện tại |
+| :--- | :--- | :--- |
+| **Kích thước file thực thi (`release-min`)** | `< 450 KB` (mục tiêu sâu `150–250 KB`) | **`166 KB`** (`169,984 bytes`) |
+| **RAM khi không hoạt động (Idle)** | `0 MB` (chạy theo yêu cầu, thoát ngay sau khi xong) | **`0 MB`** |
+| **CPU khi chờ thao tác (Idle)** | `0.0%` (100% Event-Driven, không vòng lặp 60/144Hz) | **`0.0%`** |
+| **RAM khi chụp/chỉnh sửa 1080p** | `< 14 MB` (Single-Buffer + Dirty-Rect) | **`< 14 MB`** |
+| **Thời gian khởi chạy lạnh (Cold Start)** | `< 15 ms` | **`< 15 ms`** |
+| **Phụ thuộc ngoài (Zero-Bloat)** | Windows: chỉ `windows-sys` tối giản; Linux: `0` crate binding (`dlopen`) | **Đạt 100%** |
+
+### Kiến trúc Workspace
+
+```text
+RustShot/
+├── .cargo/config.toml        # Cờ linker tối ưu dung lượng & alias `cargo check-linux`
+├── rust-toolchain.toml       # Ghim Rust Nightly + component `rust-src` ổn định
+├── Cargo.toml                # Workspace root & profile `release` / `release-min`
+├── scripts/
+│   ├── build.ps1             # Script kiểm tra phụ thuộc & build tự động cho Windows
+│   └── build.sh              # Script kiểm tra phụ thuộc & build tự động cho Linux
+└── crates/
+    ├── shot-core/            # `#![no_std]` + `alloc`, `#![forbid(unsafe_code)]`, 0 phụ thuộc OS
+    │                         # (State, DirtyRect, SDF 2D rasterizer, Pixelate/Blur, Toolbar, GIF LZW, INI)
+    ├── shot-platform/        # Giao tiếp OS & FFI tách biệt qua `#[cfg(windows)]` và `#[cfg(target_os = "linux")]`
+    │                         # (Win32/DXGI/WIC/WASAPI/Media Foundation & Wayland/X11/libpng/FreeType/ffmpeg)
+    └── shot-app/             # Điểm khởi chạy, bộ phân tích CLI thủ công, cửa sổ ghim ảnh (Pin)
+```
+
+---
+
+## 2. Tính năng nổi bật
+
+### Chụp màn hình đa chế độ
+- **Chọn vùng (Region):** Kéo thả vùng tùy ý, hỗ trợ tinh chỉnh chính xác từng pixel bằng phím mũi tên.
+- **Chụp 1 cửa sổ (Window):** Tự động nhận diện và bám khung cửa sổ khi rê chuột trong giao diện chụp, hoặc chụp tức thì cửa sổ đang focus bằng lệnh `RustShot window`.
+- **Toàn màn hình & Đa màn hình:** Hỗ trợ chụp toàn bộ màn hình ảo (`full` hoặc `Ctrl+A`), chụp riêng từng màn hình (`screen [số]`), xử lý chuẩn tọa độ âm (màn hình đặt bên trái/trên màn hình chính) và tỷ lệ **HiDPI**.
+- **Lưu nhanh & Lưu thành (Save As):** Hỗ trợ xuất PNG chuẩn xác qua WIC (Windows) và `libpng` (Linux), sao chép thẳng vào Clipboard (`Ctrl+C`), xuất luồng PNG thô ra `stdout` (`-r`) để ghép pipeline, hoặc ghim ảnh nổi lên trên mọi cửa sổ (**Pin**).
+
+### Bộ công cụ chú thích sắc nét (SDF Anti-Aliased)
+- **Đầy đủ công cụ vẽ:** Bút chì (Pencil), Đường thẳng (Line), Mũi tên (Arrow), Hình chữ nhật rỗng & đặc, Hình tròn/Elip, Bút dạ quang trong suốt (Highlight/Marker — nhìn rõ chữ bên dưới), Che mờ **Pixelate** & **Box Blur**, Đánh số thứ tự tự động (**Counter**).
+- **Công cụ Văn bản (Text) đầy đủ:** Hỗ trợ gõ tiếng Việt (UTF-8), con trỏ nhập liệu rõ ràng, tùy chọn họ font (**Sans / Serif / Mono**), cỡ chữ, **Chữ đậm (Bold)** và *Chữ nghiêng (Italic)*.
+- **Bảng chọn màu HSV 16.7 triệu màu:** Chọn màu linh hoạt cho bút vẽ, dạ quang, hình khối và văn bản; có nút xác nhận thoát nhanh.
+- **Con trỏ thông minh:** Tự đổi biểu tượng con trỏ theo công cụ (bút vẽ, bút dạ quang, chữ thập...), hiển thị vòng tròn vùng cọ và nhãn kích thước nét vẽ (`px`) trực tiếp bên con trỏ.
+- **Hoàn tác / Làm lại không giới hạn:** `Ctrl+Z` / `Ctrl+Y` với bộ nhớ nhẹ (chỉ lưu vector chú thích, không nhân bản toàn bộ ảnh màn hình).
+- **Tải nhanh lên Imgur:** Tích hợp tải ảnh lên Imgur và tự copy liên kết vào Clipboard.
+
+### Quay màn hình (MP4 phần cứng & GIF tích hợp + Âm thanh)
+- **Khung viền Click-Through:** Sau khi chọn vùng và bấm nút **Quay (Record)**, lớp phủ đóng băng biến mất và chuyển thành khung viền cam `#EA580C` vẽ **bên ngoài** vùng quay — mọi thao tác chuột bên trong đi xuyên qua bình thường và khung viền không bao giờ dính vào video.
+- **Thanh điều khiển nổi (Mini Control Bar):**
+  - Ở trạng thái chờ (`READY`): cho phép chọn định dạng **`MP4`** hoặc **`GIF`**, bật/tắt **Âm thanh hệ thống (Loa)** và **Micro** (mặc định tắt) trước khi bấm bắt đầu quay (`Play` / `Space` / `Enter`).
+  - Khi đang quay: hiển thị bộ đếm `MM:SS`, nút **Tạm dừng / Tiếp tục (Pause/Resume)** và **Dừng & Lưu (Stop / Esc)**.
+- **Mã hóa tối ưu theo nền tảng:**
+  - **Windows:** Quay **MP4 (H.264)** tăng tốc phần cứng qua **Windows Media Foundation** (`IMFSinkWriter` + NV12); thu âm **WASAPI Loopback** (âm thanh hệ thống) + **WASAPI Capture** (Micro), trộn PCM stereo 48 kHz và mã hóa **AAC 128 kbps** với bộ đồng bộ PTS chống lệch tiếng khi Pause/Resume.
+  - **Linux:** Truyền luồng khung hình sang `ffmpeg` (H.264 + âm thanh **PipeWire / PulseAudio** AAC); nếu máy không cài `ffmpeg` sẽ tự động chuyển mượt sang bộ mã hóa **GIF89a + LZW** tích hợp sẵn trong `shot-core`.
+
+### Cài đặt gọn nhẹ & Đa ngôn ngữ
+- Cửa sổ cài đặt nổi (`RustShot --setting`) cho phép chọn: **Chế độ chụp mặc định**, **Ngôn ngữ (`EN`/`VI`)**, **Phím tắt** và **Thư mục lưu file mặc định**.
+- Thanh chọn chế độ nhanh (`RustShot gui` / `RustShot --gui`).
+
+---
+
+## 3. Hướng dẫn sử dụng chi tiết
+
+### 3.1. Sử dụng qua dòng lệnh (CLI)
+
+```text
+RustShot [gui | full | screen [số] | window | setting] [TÙY CHỌN]
+```
+
+| Lệnh / Cờ | Ý nghĩa |
+| :--- | :--- |
+| *(không tham số)* | Chạy theo chế độ mặc định cấu hình trong `rustshot.ini` (mặc định là chụp vùng tương tác) |
+| `gui` hoặc `--gui` | Mở thanh chọn chế độ chụp nhanh (Chọn vùng / Cửa sổ / Toàn màn hình) |
+| `full` | Chụp toàn bộ màn hình ảo (tất cả các màn hình) |
+| `screen [số]` | Chụp riêng 1 màn hình theo chỉ số bắt đầu từ `0` (mặc định `0`) |
+| `window` | Chụp ngay cửa sổ đang hoạt động (active window) |
+| `setting` / `--setting` | Mở cửa sổ Cài đặt gọn nhẹ |
+| `-p, --path <file>` | Lưu file ảnh PNG vào đường dẫn chỉ định |
+| `-d, --delay <ms>` | Trễ trước khi chụp tính bằng mili-giây (vd: `-d 2000` là chờ 2 giây) |
+| `-c, --clipboard` | Sao chép ảnh PNG thẳng vào Clipboard |
+| `-r, --raw` | Xuất dữ liệu nhị phân PNG ra `stdout` |
+| `--accept-on-select` | Tự động chấp nhận (lưu/copy) ngay khi thả chuột chọn vùng |
+| `--last-region` | Tự động khôi phục khung vùng chọn của lần chụp trước |
+| `--lang <en\|vi>` | Đặt ngôn ngữ giao diện (`en`: Tiếng Anh, `vi`: Tiếng Việt) |
+| `-v, --version` | Hiển thị phiên bản ứng dụng |
+| `-h, --help` | Hiển thị hướng dẫn sử dụng |
+
+#### Một số ví dụ thực tế
+
+```powershell
+# Mở cửa sổ cài đặt với giao diện tiếng Việt
+RustShot --setting --lang vi
+
+# Mở thanh chọn chế độ chụp nhanh
+RustShot gui
+
+# Chụp toàn màn hình sau 3 giây và lưu vào Desktop
+RustShot full -d 3000 -p C:\Users\Public\screenshot.png
+
+# Chụp cửa sổ đang mở và copy thẳng vào Clipboard
+RustShot window -c
+
+# Chụp màn hình thứ 2 (chỉ số 1) và đẩy dữ liệu PNG ra stdout
+RustShot screen 1 -r > monitor2.png
+```
+
+### 3.2. Phím tắt & Thao tác trong giao diện chụp
+
+| Thao tác / Phím tắt | Chức năng |
+| :--- | :--- |
+| **Kéo chuột trái** | Vẽ vùng chọn mới hoặc vẽ chú thích theo công cụ đang chọn |
+| **Rê chuột + Nhấp chuột trái** *(khi chưa chọn vùng)* | Tự động bắt khung và chọn nhanh 1 cửa sổ |
+| **Phím mũi tên (`↑ ↓ ← →`)** | Dịch chuyển vùng chọn chính xác `1 px` |
+| **`Shift` + Phím mũi tên** | Mở rộng / thu hẹp kích thước vùng chọn `1 px` |
+| **Cuộn con lăn chuột (Scroll)** | Tăng / giảm độ dày nét vẽ hoặc cỡ chữ |
+| **`Ctrl + A`** | Chọn nhanh toàn bộ màn hình |
+| **`Ctrl + C`** | Sao chép ảnh vùng chọn (kèm chú thích) vào Clipboard và thoát |
+| **`Ctrl + S`** | Lưu nhanh file PNG theo thư mục mặc định (`RustShot_YYYYMMDD_HHMMSS.png`) |
+| **`Ctrl + Shift + S`** | Mở hộp thoại **Save As** để tự chọn nơi lưu và tên file |
+| **`Ctrl + Z` / `Ctrl + Y`** | Hoàn tác (Undo) / Làm lại (Redo) nét vẽ |
+| **`Enter`** | Xác nhận lưu nhanh (hoặc tải lên Imgur nếu bật `enter_uploads=true`) |
+| **`Esc`** | Hủy bỏ và thoát ngay lập tức (`0 MB` RAM) |
+
+### 3.3. Quy trình quay màn hình (MP4 / GIF + Âm thanh)
+
+1. Mở RustShot và chọn vùng cần quay.
+2. Nhấn nút **Quay màn hình (biểu tượng máy quay)** trên thanh công cụ.
+3. Khung viền cam xuất hiện xung quanh vùng quay cùng **Thanh điều khiển nổi** đang ở trạng thái `READY`:
+   - Nhấp nút **`MP4` / `GIF`** để chọn định dạng (MP4 mặc định 30 FPS; GIF mặc định 15 FPS).
+   - *(Tùy chọn với MP4)* Nhấp biểu tượng **Loa** để thu âm thanh hệ thống và/hoặc biểu tượng **Micro** để thu giọng nói.
+4. Nhấn nút **Bắt đầu (Play)** (hoặc phím `Space` / `Enter`) để bắt đầu quay.
+5. Trong khi quay:
+   - Nhấn nút **Pause / Resume** để tạm dừng hoặc tiếp tục (âm thanh và video tự đồng bộ, không bị lệch tiếng).
+   - Nhấn nút **Stop** (hoặc `Esc`) để dừng và xuất file `.mp4` / `.gif` vào thư mục lưu mặc định.
+
+### 3.4. File cấu hình `rustshot.ini` & Chế độ Portable
+
+RustShot tự tìm `rustshot.ini` theo thứ tự:
+1. Cùng thư mục chứa file thực thi `RustShot.exe` / `RustShot` (**Chế độ Portable** — chỉ cần đặt file `rustshot.ini` cạnh file chạy).
+2. Thư mục cấu hình người dùng (`%APPDATA%\RustShot\rustshot.ini` trên Windows; `~/.config/rustshot/rustshot.ini` trên Linux).
+
+Ví dụ nội dung `rustshot.ini`:
+
+```ini
+[General]
+portable=false
+language=vi
+default_mode=region
+save_dir=C:\Users\TenBan\Pictures\RustShot
+accept_on_select=false
+enter_uploads=false
+dim_alpha=128
+
+[Drawing]
+default_color=0xFFEA580C
+default_thickness=3
+default_font=sans
+default_font_size=24
+
+[Hotkeys]
+region=PrintScreen
+full=Ctrl+PrintScreen
+window=Alt+PrintScreen
+
+[Imgur]
+client_id=
+```
+
+---
+
+## 4. Hướng dẫn Build chi tiết
+
+### 4.1. Yêu cầu tiên quyết
+
+#### Trên Windows
+1. **Rustup** ([https://rustup.rs](https://rustup.rs)): Khi chạy lệnh trong thư mục dự án, `rustup` sẽ tự động đọc [rust-toolchain.toml](rust-toolchain.toml) để dùng đúng phiên bản `nightly-2026-12-29` và cài sẵn component `rust-src`.
+2. **Visual Studio Build Tools (C++ / MSVC)** kèm **Windows 10/11 SDK** (chứa `link.exe` và `rc.exe` để nhúng biểu tượng ứng dụng).
+3. *(Tùy chọn để kiểm tra chéo mã Linux ngay trên Windows)*:
+   ```powershell
+   rustup target add x86_64-unknown-linux-gnu
+   ```
+
+#### Trên Linux
+1. **Rustup** ([https://rustup.rs](https://rustup.rs)) — tự động kích hoạt `rust-toolchain.toml`.
+2. **Trình biên dịch C / Linker:** `gcc` hoặc `clang` (`build-essential` trên Ubuntu/Debian, `base-devel` trên Arch).
+3. **Thư viện hệ thống runtime (tải động qua `dlopen`, không cần gói `-dev` khi biên dịch):**
+   - Bắt buộc cho ảnh/chữ: `libpng16`, `libfreetype6`.
+   - Tùy phiên desktop: `libx11`, `libxext` (X11) và/hoặc `libwayland-client` (Wayland).
+   - Tùy chọn: `libcurl4` (tải lên Imgur), `ffmpeg` + PipeWire-Pulse / PulseAudio (quay MP4 kèm âm thanh; nếu thiếu sẽ tự fallback sang GIF tích hợp).
+
+```bash
+# Ví dụ cài nhanh thư viện runtime trên Ubuntu / Debian
+sudo apt update && sudo apt install -y build-essential libpng16-16 libfreetype6 libx11-6 libxext6 libwayland-client0 libcurl4 ffmpeg
+```
+
+---
+
+### 4.2. Cách 1: Build bằng Script tự động (Khuyên dùng)
+
+Các script tự động thực hiện trọn gói 5 bước: kiểm tra Rust toolchain & `rust-src`, xác minh chính sách Zero-Bloat (cấm crate ngoài), chạy `cargo check` + `cargo test`, biên dịch binary và kiểm tra ngưỡng dung lượng KPI Gate.
+
+#### Windows (PowerShell)
+
+```powershell
+# Build bản tối ưu dung lượng siêu nhẹ (~166 KB, mặc định profile release-min)
+.\scripts\build.ps1
+
+# Chỉ kiểm tra môi trường và chính sách phụ thuộc (không build)
+.\scripts\build.ps1 -CheckOnly
+
+# Build bản release thông thường (không cần build-std)
+.\scripts\build.ps1 -Profile release
+
+# Build bản debug để phát triển nhanh
+.\scripts\build.ps1 -Profile dev
+
+# Bỏ qua unit test và đặt ngưỡng kiểm tra kích thước 250 KB
+.\scripts\build.ps1 -SkipTests -MaxSizeKB 250
+```
+
+File đầu ra (`release-min`): `target-min\x86_64-pc-windows-msvc\release-min\RustShot.exe`
+
+#### Linux (Bash)
+
+```bash
+# Cấp quyền chạy script (chỉ cần làm 1 lần)
+chmod +x scripts/build.sh
+
+# Build bản tối ưu dung lượng siêu nhẹ (profile release-min)
+./scripts/build.sh
+
+# Chỉ kiểm tra môi trường, thư viện dlopen và chính sách Zero-Bloat
+./scripts/build.sh --check-only
+
+# Build bản release hoặc dev
+./scripts/build.sh --profile release
+./scripts/build.sh --profile dev
+
+# Bỏ qua unit test và giới hạn kích thước tối đa 250 KB
+./scripts/build.sh --skip-tests --max-size-kb 250
+```
+
+File đầu ra (`release-min`): `target-min/<target-triple>/release-min/RustShot`
+
+---
+
+### 4.3. Cách 2: Build thủ công từng bước
+
+Nếu bạn muốn tự kiểm soát từng lệnh hoặc tích hợp vào hệ thống CI/CD riêng:
+
+#### Bước 1: Chuẩn bị Toolchain (nếu `rustup` chưa tự tải)
+
+```bash
+rustup toolchain install nightly-2026-12-29 --profile minimal --component rust-src
+```
+
+#### Bước 2: Kiểm tra biên dịch & chạy toàn bộ Unit Test
+
+```bash
+# Kiểm tra toàn bộ 3 crate trong workspace
+cargo check --workspace
+
+# Chạy toàn bộ unit test (shot-core, shot-platform, shot-app)
+cargo test --workspace
+
+# (Tùy chọn trên Windows) Kiểm tra chéo đảm bảo mã Linux không lỗi biên dịch
+cargo check-linux
+```
+
+#### Bước 3: Biên dịch các cấu hình
+
+- **Bản phát triển (`dev`):**
+  ```bash
+  cargo build -p shot-app
+  # Output: target/debug/RustShot(.exe)
+  ```
+
+- **Bản phát hành tiêu chuẩn (`release`):**
+  ```bash
+  cargo build -p shot-app --release
+  # Output: target/release/RustShot(.exe)
+  ```
+
+- **Bản siêu nhẹ (`release-min` — biên dịch lại `std` với `panic=immediate-abort`):**
+
+  *Trên Windows (PowerShell):*
+  ```powershell
+  $env:CARGO_PROFILE_RELEASE_MIN_PANIC = "immediate-abort"
+  cargo build -p shot-app --profile release-min `
+      --target x86_64-pc-windows-msvc --target-dir target-min `
+      -Z build-std=std,panic_abort -Z panic-immediate-abort
+  Remove-Item Env:CARGO_PROFILE_RELEASE_MIN_PANIC -ErrorAction SilentlyContinue
+  ```
+  *Output:* `target-min\x86_64-pc-windows-msvc\release-min\RustShot.exe`
+
+  *Trên Linux (Bash):*
+  ```bash
+  TARGET_TRIPLE="$(rustc -vV | awk '/host:/ {print $2}')"
+  CARGO_PROFILE_RELEASE_MIN_PANIC=immediate-abort \
+  cargo build -p shot-app --profile release-min \
+      --target "$TARGET_TRIPLE" --target-dir target-min \
+      -Z build-std=std,panic_abort -Z panic-immediate-abort
+  ```
+  *Output:* `target-min/<target-triple>/release-min/RustShot`
+
+> **Lưu ý về cờ Nightly:** Với các bản Rust Nightly cũ hơn 1.90 (chưa có `-Z panic-immediate-abort`), thay `-Z panic-immediate-abort` và biến môi trường bằng `-Z build-std-features=panic_immediate_abort`. Các script trong `scripts/` tự động nhận diện cờ phù hợp cho bạn.
+
+---
+
+## 5. Giấy phép
+
+Dự án được phát hành theo giấy phép **GNU General Public License v3.0 (GPL-3.0-only)**. Xem chi tiết tại tệp [LICENSE](LICENSE).
+
