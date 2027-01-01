@@ -300,20 +300,26 @@ impl AppState {
         let pad = (r as i32) + 4;
         let has_pen_cursor = !self.color_picker_active
             && matches!(self.active_tool, ToolKind::Pencil | ToolKind::Marker);
-        let has_shape_badge = !self.color_picker_active
+        let has_size_badge = !self.color_picker_active
             && matches!(
                 self.active_tool,
-                ToolKind::RectOutline | ToolKind::RectFilled | ToolKind::Circle
+                ToolKind::Pencil
+                    | ToolKind::Marker
+                    | ToolKind::Line
+                    | ToolKind::Arrow
+                    | ToolKind::RectOutline
+                    | ToolKind::RectFilled
+                    | ToolKind::Circle
             );
         let top_pad = if has_pen_cursor { pad.max(24) } else { pad };
-        let right_pad = if has_shape_badge {
+        let right_pad = if has_size_badge {
             pad.max(66)
         } else if has_pen_cursor {
             pad.max(24)
         } else {
             pad
         };
-        let bottom_pad = if has_shape_badge { pad.max(36) } else { pad };
+        let bottom_pad = if has_size_badge { pad.max(36) } else { pad };
         Some(Rect::new(
             x - pad,
             y - top_pad,
