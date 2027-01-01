@@ -143,6 +143,45 @@ pub fn composite_band(bg: &RawImage, state: &AppState, band: Rect, scratch: &mut
         render_annotations_band(scratch, band, &state.store);
     }
 
+    // 2a. Selection outline + endpoint grab handles for an actively selected annotation.
+    if let Some(sel_idx) = state.selected_ann {
+        if let Some(ann) = state.store.get(sel_idx) {
+            let b = state.store.bounds(ann);
+            if b.intersect(band).is_some() {
+                crate::raster::draw_rounded_rect_stroke_aa(
+                    scratch,
+                    band,
+                    b.x as f32 - 2.0,
+                    b.y as f32 - 2.0,
+                    b.w as f32 + 4.0,
+                    b.h as f32 + 4.0,
+                    3.0,
+                    0.8,
+                    0xCC38_BDF8,
+                );
+                for pt in [ann.p1, ann.p2] {
+                    crate::raster::draw_circle_fill_aa(
+                        scratch,
+                        band,
+                        pt.0 as f32,
+                        pt.1 as f32,
+                        5.0,
+                        theme::WHITE,
+                    );
+                    crate::raster::draw_circle_ring_aa(
+                        scratch,
+                        band,
+                        pt.0 as f32,
+                        pt.1 as f32,
+                        5.0,
+                        1.1,
+                        theme::ACCENT_ORANGE,
+                    );
+                }
+            }
+        }
+    }
+
     // 2b. Render active text-input caret & subtle edit box while typing (never baked into PNG).
     if let Some(tid) = state.editing_text_id {
         draw_text_edit_caret(scratch, band, state, tid);

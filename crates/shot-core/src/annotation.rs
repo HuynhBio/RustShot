@@ -14,6 +14,7 @@ pub enum ToolKind {
     Pencil,
     Line,
     Arrow,
+    Dimension,
     Marker,
     RectOutline,
     RectFilled,
@@ -95,7 +96,7 @@ pub struct TextGlyphEntry {
 }
 
 /// Flat annotation store with O(1) cursor-based Undo/Redo and auxiliary pools.
-#[derive(Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct AnnotationStore {
     items: Vec<Annotation>,
     active_len: usize,
@@ -106,8 +107,14 @@ pub struct AnnotationStore {
 
 impl AnnotationStore {
     #[inline]
-    pub fn new() -> Self {
-        Self::default()
+    pub const fn new() -> Self {
+        Self {
+            items: Vec::new(),
+            active_len: 0,
+            pencil_points: Vec::new(),
+            pencil_ranges: Vec::new(),
+            texts: Vec::new(),
+        }
     }
 
     #[inline]
@@ -123,6 +130,169 @@ impl AnnotationStore {
     #[inline]
     pub fn active(&self) -> &[Annotation] {
         &self.items[..self.active_len]
+    }
+
+    #[inline]
+    pub fn get(&self, idx: usize) -> Option<&Annotation> {
+        if idx < self.active_len {
+            self.items.get(idx)
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    pub fn get_mut(&mut self, idx: usize) -> Option<&mut Annotation> {
+        if idx < self.active_len {
+            self.items.get_mut(idx)
+        } else {
+            None
+        }
+    }
+
+    /// Removes the active annotation at `idx` (discarding redo branch) and returns it.
+    pub fn remove_at(&mut self, idx: usize) -> Option<Annotation> {
+        if idx >= self.active_len {
+            return None;
+        }
+        self.items.truncate(self.active_len);
+        let removed = self.items.remove(idx);
+        self.active_len = self.items.len();
+        Some(removed)
+    }
+
+    /// Translates annotation `idx` by `(dx, dy)` pixels (including all Pencil polyline points).
+    pub fn translate(&mut self, idx: usize, dx: i32, dy: i32) {
+        if idx >= self.active_len || (dx == 0 && dy == 0) {
+            return;
+        }
+        let clamp16 = |v: i32| v.clamp(i16::MIN as i32, i16::MAX as i32) as i16;
+        let ann = &mut self.items[idx];
+        ann.p1 = (clamp16(ann.p1.0 as i32 + dx), clamp16(ann.p1.1 as i32 + dy));
+        ann.p2 = (clamp16(ann.p2.0 as i32 + dx), clamp16(ann.p2.1 as i32 + dy));
+        if ann.kind == ToolKind::Pencil {
+            let pid = ann.extra_id as usize;
+            if let Some(&(start, len)) = self.pencil_ranges.get(pid) {
+                let s = start as usize;
+                let e = s.saturating_add(len as usize).min(self.pencil_points.len());
+                for pt in &mut self.pencil_points[s..e] {
+                    pt.0 = clamp16(pt.0 as i32 + dx);
+                    pt.1 = clamp16(pt.1 as i32 + dy);
+                }
+            }
+        }
+    }
+
+    /// Rotates annotation `idx` by `+15°` (clockwise) or `-15°` (`ccw = true`) around its center
+    /// using fixed-point integer trigonometry (`cos 15° = 9659/10000`, `sin 15° = 2588/10000`).
+    pub fn rotate_15deg(&mut self, idx: usize, ccw: bool) {
+        if idx >= self.active_len {
+            return;
+        }
+        let b = self.bounds(&self.items[idx]);
+        let cx = b.x + (b.w as i32) / 2;
+        let cy = b.y + (b.h as i32) / 2;
+        const COS15: i64 = 9659;
+        let sin15: i64 = if ccw { -2588 } else { 2588 };
+        let rot = |pt: (i16, i16)| -> (i16, i16) {
+            let dx = (pt.0 as i64) - (cx as i64);
+            let dy = (pt.1 as i64) - (cy as i64);
+            let nx = cx as i64 + (dx * COS15 - dy * sin15) / 10_000;
+            let ny = cy as i64 + (dx * sin15 + dy * COS15) / 10_000;
+            (
+                nx.clamp(i16::MIN as i64, i16::MAX as i64) as i16,
+                ny.clamp(i16::MIN as i64, i16::MAX as i64) as i16,
+            )
+        };
+        let ann = &mut self.items[idx];
+        match ann.kind {
+            ToolKind::RectOutline | ToolKind::RectFilled | ToolKind::Circle | ToolKind::Pixelate | ToolKind::Blur => {
+                // Swap width & height around center (90° aspect rotation for axis-aligned boxes).
+                let hw = ((ann.p2.0 as i32) - (ann.p1.0 as i32)).abs() / 2;
+                let hh = ((ann.p2.1 as i32) - (ann.p1.1 as i32)).abs() / 2;
+                ann.p1 = (
+                    (cx - hh).clamp(i16::MIN as i32, i16::MAX as i32) as i16,
+                    (cy - hw).clamp(i16::MIN as i32, i16::MAX as i32) as i16,
+                );
+                ann.p2 = (
+                    (cx + hh).clamp(i16::MIN as i32, i16::MAX as i32) as i16,
+                    (cy + hw).clamp(i16::MIN as i32, i16::MAX as i32) as i16,
+                );
+            }
+            ToolKind::Pencil => {
+                ann.p1 = rot(ann.p1);
+                ann.p2 = rot(ann.p2);
+                let pid = ann.extra_id as usize;
+                if let Some(&(start, len)) = self.pencil_ranges.get(pid) {
+                    let s = start as usize;
+                    let e = s.saturating_add(len as usize).min(self.pencil_points.len());
+                    for pt in &mut self.pencil_points[s..e] {
+                        *pt = rot(*pt);
+                    }
+                }
+            }
+            _ => {
+                ann.p1 = rot(ann.p1);
+                ann.p2 = rot(ann.p2);
+            }
+        }
+    }
+
+    /// Hit-tests active annotations from topmost (newest) to bottommost, returning the index.
+    #[must_use]
+    pub fn hit_test(&self, x: i32, y: i32) -> Option<usize> {
+        let seg_dist_sq = |px: i32, py: i32, a: (i16, i16), b: (i16, i16)| -> i64 {
+            let ax = a.0 as i64;
+            let ay = a.1 as i64;
+            let bx = b.0 as i64;
+            let by = b.1 as i64;
+            let abx = bx - ax;
+            let aby = by - ay;
+            let apx = px as i64 - ax;
+            let apy = py as i64 - ay;
+            let len2 = abx * abx + aby * aby;
+            if len2 == 0 {
+                return apx * apx + apy * apy;
+            }
+            let num = (apx * abx + apy * aby).clamp(0, len2);
+            let cx = ax * len2 + abx * num;
+            let cy = ay * len2 + aby * num;
+            let dx = (px as i64 * len2 - cx) / len2;
+            let dy = (py as i64 * len2 - cy) / len2;
+            dx * dx + dy * dy
+        };
+
+        for idx in (0..self.active_len).rev() {
+            let ann = &self.items[idx];
+            let hit = match ann.kind {
+                ToolKind::Line | ToolKind::Arrow | ToolKind::Dimension | ToolKind::Marker => {
+                    let tol = (ann.thickness as i64 + 8).max(10);
+                    seg_dist_sq(x, y, ann.p1, ann.p2) <= tol * tol
+                }
+                ToolKind::Pencil => {
+                    let pts = self.pencil_points(ann.extra_id);
+                    let tol = (ann.thickness as i64 + 8).max(10);
+                    let tol2 = tol * tol;
+                    if pts.len() == 1 {
+                        seg_dist_sq(x, y, pts[0], pts[0]) <= tol2
+                    } else {
+                        pts.windows(2).any(|w| seg_dist_sq(x, y, w[0], w[1]) <= tol2)
+                    }
+                }
+                ToolKind::Select => false,
+                _ => {
+                    let r = self.bounds(ann);
+                    x >= r.x - 4
+                        && i64::from(x) <= r.right() + 4
+                        && y >= r.y - 4
+                        && i64::from(y) <= r.bottom() + 4
+                }
+            };
+            if hit {
+                return Some(idx);
+            }
+        }
+        None
     }
 
     #[inline]

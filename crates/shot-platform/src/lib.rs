@@ -90,6 +90,16 @@ pub trait PlatformBackend {
     ) -> Result<Option<String>, i32> {
         Err(shot_core::err::ERR_UNSUPPORTED)
     }
+
+    /// Runs an interactive scrolling capture session (auto-scroll + manual scroll) over
+    /// `region_virtual` and returns the stitched tall `RawImage`, or `Ok(None)` if cancelled.
+    fn run_scroll_capture(
+        &mut self,
+        _region_virtual: Rect,
+        _canvas_size: (u32, u32),
+    ) -> Result<Option<RawImage>, i32> {
+        Err(shot_core::err::ERR_UNSUPPORTED)
+    }
 }
 
 #[cfg(windows)]

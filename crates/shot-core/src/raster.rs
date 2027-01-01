@@ -220,6 +220,75 @@ fn draw_arrow(
     draw_thick_line(scratch, band, x2, y2, rx, ry, thickness, color);
 }
 
+/// Draws a CAD/diagram dimension arrow (`|<--- ... --->|`) with arrowheads and perpendicular
+/// extension ticks at both endpoints.
+fn draw_dimension(
+    scratch: &mut [u32],
+    band: Rect,
+    p1: (i16, i16),
+    p2: (i16, i16),
+    thickness: u8,
+    color: u32,
+) {
+    let x1 = p1.0 as i32;
+    let y1 = p1.1 as i32;
+    let x2 = p2.0 as i32;
+    let y2 = p2.1 as i32;
+
+    draw_thick_line(scratch, band, x1, y1, x2, y2, thickness, color);
+
+    let dx = (x2 - x1) as i64;
+    let dy = (y2 - y1) as i64;
+    let len = isqrt_i64(dx * dx + dy * dy);
+    if len < 4 {
+        return;
+    }
+
+    let head_len = ((thickness as i64) * 3 + 9).min(len / 2);
+    let head_w = head_len / 2 + 2;
+    let tick_half = (thickness as i64) * 2 + 7;
+
+    let px_h = (-dy * head_w) / len;
+    let py_h = (dx * head_w) / len;
+    let px_t = (-dy * tick_half) / len;
+    let py_t = (dx * tick_half) / len;
+
+    // Arrowhead at p2 (`-->`)
+    let b2x = x2 as i64 - (dx * head_len) / len;
+    let b2y = y2 as i64 - (dy * head_len) / len;
+    draw_thick_line(scratch, band, x2, y2, (b2x + px_h) as i32, (b2y + py_h) as i32, thickness, color);
+    draw_thick_line(scratch, band, x2, y2, (b2x - px_h) as i32, (b2y - py_h) as i32, thickness, color);
+
+    // Arrowhead at p1 (`<--`)
+    let b1x = x1 as i64 + (dx * head_len) / len;
+    let b1y = y1 as i64 + (dy * head_len) / len;
+    draw_thick_line(scratch, band, x1, y1, (b1x + px_h) as i32, (b1y + py_h) as i32, thickness, color);
+    draw_thick_line(scratch, band, x1, y1, (b1x - px_h) as i32, (b1y - py_h) as i32, thickness, color);
+
+    // Perpendicular extension ticks (`|`) at both ends
+    let tick_t = (thickness.saturating_sub(1)).max(1);
+    draw_thick_line(
+        scratch,
+        band,
+        (x1 as i64 - px_t) as i32,
+        (y1 as i64 - py_t) as i32,
+        (x1 as i64 + px_t) as i32,
+        (y1 as i64 + py_t) as i32,
+        tick_t,
+        color,
+    );
+    draw_thick_line(
+        scratch,
+        band,
+        (x2 as i64 - px_t) as i32,
+        (y2 as i64 - py_t) as i32,
+        (x2 as i64 + px_t) as i32,
+        (y2 as i64 + py_t) as i32,
+        tick_t,
+        color,
+    );
+}
+
 fn draw_rect_filled(scratch: &mut [u32], band: Rect, rect: Rect, color: u32) {
     let Some(vis) = rect.intersect(band) else {
         return;
@@ -454,6 +523,9 @@ fn render_one_band(scratch: &mut [u32], band: Rect, ann: &Annotation, store: &An
         }
         ToolKind::Arrow => {
             draw_arrow(scratch, band, ann.p1, ann.p2, ann.thickness, ann.color | 0xFF00_0000);
+        }
+        ToolKind::Dimension => {
+            draw_dimension(scratch, band, ann.p1, ann.p2, ann.thickness, ann.color | 0xFF00_0000);
         }
         ToolKind::Marker => {
             // Single-pass SDF capsule blend (~35% alpha) so each pixel is blended exactly once,

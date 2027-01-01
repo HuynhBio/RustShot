@@ -23,13 +23,17 @@ Phiên bản phát hành đầu tiên của **RustShot** — công cụ chụp m
   - Chọn vùng tương tác (`gui`), chụp toàn màn hình (`full` / `Ctrl+A`), chụp theo chỉ số màn hình (`screen [index]`), chụp riêng 1 cửa sổ (`window`).
   - Hỗ trợ bấm 1 chạm chọn cửa sổ không bật hộp thoại hệ thống trên Windows, Cinnamon (`SelectWindow` + `ScreenshotWindowById`), KDE Plasma Wayland (`spectacle -u -w -b -n`), Hyprland (`hyprctl clients -j`), Sway (`swaymsg -t get_tree`), mọi DE/WM X11 (`XGrabPointer` + `XGrabKeyboard`), và tự nhận diện khung cửa sổ thuần `#![no_std]` từ ảnh nền (`detect_window_rects`) cho GNOME Wayland.
 - **Bộ phân tích CLI thủ công không phụ thuộc ngoài:** Hỗ trợ `gui`, `full`, `screen`, `window`, `setting`, `-p/--path`, `-d/--delay`, `-c/--clipboard`, `-r/--raw`, `--accept-on-select`, `--last-region`, `--lang <en|vi>`, `-v/--version`, `-h/--help`.
-- **Xuất ảnh, Clipboard, Ghim cửa sổ & Tải lên Imgur:**
+- **Chụp cuộn trang dài (`ScrollStitcher`):** Hỗ trợ nút **Chụp cuộn** trên thanh công cụ — tự cuộn (`SendInput` trên Windows / `libXtst` trên X11) hoặc cuộn tay mượt trên Wayland (PipeWire), tự loại trùng Header/Footer cố định và ghép thành một ảnh PNG dài duy nhất.
+- **Xuất ảnh, Clipboard, Ghim ảnh đối chiếu & Tải lên Imgur:**
   - Lưu nhanh (`Ctrl+S`) và hộp thoại **Save As** gốc của hệ điều hành (`Ctrl+Shift+S`, Win32 `comdlg32` & Linux portal/dialog).
   - Sao chép PNG trực tiếp vào Clipboard (trên Linux tự động `fork()` tiến trình giữ clipboard `< 1 MB` rồi thoát tiến trình chính).
-  - Ghim ảnh nổi lên trên các cửa sổ khác (**Pin**) và tải ảnh nhanh lên **Imgur**.
+  - **Ghim ảnh nổi đối chiếu (**Pin** / `Ctrl+P`):** Luôn nổi trên mọi cửa sổ, có viền cam `1px`, cuộn chuột phóng to/thu nhỏ (`25%–400%` với `HALFTONE`/`wp_viewporter`), giữ `Ctrl + Cuộn chuột` chỉnh độ trong suốt (`25%–100%`) để đặt chồng đối chiếu, bấm đúp hoặc `0`/`R` đặt lại `100%`.
+  - Tải ảnh nhanh lên **Imgur**.
 
 #### Chú thích trực quan & Giao diện
-- **Bộ công cụ chú thích SDF Anti-Aliased (`shot-core`, `#![no_std]`):** Bút chì (Pencil), Đường thẳng (Line), Mũi tên (Arrow), Hình chữ nhật rỗng/đặc, Hình tròn/Elip, Bút dạ quang trong suốt (Highlight/Marker), Che mờ **Pixelate** & **Box Blur**, Đếm số thứ tự (**Counter**), và Undo/Redo (`Ctrl+Z` / `Ctrl+Y`).
+- **Bộ công cụ chú thích SDF Anti-Aliased (`shot-core`, `#![no_std]`):** Bút chì (Pencil), Đường thẳng (Line), Mũi tên (Arrow), **Mũi tên đo kích thước `|<-- 1200 mm -->|`** (`Dimension`), Hình chữ nhật rỗng/đặc, Hình tròn/Elip, Bút dạ quang trong suốt (Highlight/Marker), **Che mờ / Redact** (`Pixelate` & `Box Blur` cho SĐT/email/địa chỉ), Đếm số thứ tự (**Counter**), và Undo/Redo (`Ctrl+Z` / `Ctrl+Y`).
+- **Mũi tên, Khung & Kích thước kèm chữ liền tay:** Vẽ xong Mũi tên, Khung hoặc Mũi tên đo kích thước có thể gõ ngay lời ghi chú / số đo tiếng Việt UTF-8 mà không cần đổi công cụ.
+- **Chọn, Dời, Xoay, Sửa & Xoá hình đã vẽ:** Ở chế độ `Select`, bấm chọn hình đã vẽ để kéo dời, kéo 2 chấm đầu/cuối chỉnh sửa/co giãn, xoay `±15°` (`R`/`Shift+R`), đổi màu trực tiếp, mở lại sửa chữ (`Enter` / bấm lần 2) hoặc xóa (`Delete`/`Backspace`).
 - **Công cụ Văn bản (Text) nâng cao:** Hỗ trợ gõ tiếng Việt UTF-8 (Win32 GDI/IME & Linux FreeType), con trỏ I-beam nổi bật kèm khung soạn thảo, tùy chỉnh họ font (**Sans / Serif / Mono**), cỡ chữ, **Đậm (Bold)** và *Nghiêng (Italic)*.
 - **Bảng chọn màu HSV 16.7 triệu màu:** Hỗ trợ chọn màu linh hoạt trực tiếp cho bút vẽ, dạ quang, hình khối và văn bản, có nút xác nhận thoát nhanh.
 - **Con trỏ ngữ cảnh thông minh:** Tự đổi con trỏ SDF (Bút chì, Bút dạ quang, chữ thập), hiển thị vòng tròn vùng cọ và nhãn kích thước nét vẽ (`px`) trực tiếp trên con trỏ.
@@ -44,11 +48,13 @@ Phiên bản phát hành đầu tiên của **RustShot** — công cụ chụp m
 - **Quay MP4 tăng tốc phần cứng (Milestone 1B):**
   - Windows: mã hóa H.264 MP4 phần cứng qua **Windows Media Foundation** (`IMFSinkWriter` + chuyển đổi BT.601 BGRA→NV12 căn chẵn kích thước).
   - Linux: hỗ trợ quay 30 FPS qua **PipeWire** (`org.cinnamon.Muffin.ScreenCast` v3 `RecordMonitor`, `org.gnome.Mutter.ScreenCast`, và chuẩn `org.freedesktop.portal.ScreenCast` + `OpenPipeWireRemote` kèm lưu `restore_token` `persist_mode=2` tại `~/.cache/rustshot_pw_token` để bỏ qua hộp thoại chọn màn hình từ lần quay thứ 2 trên KDE/GNOME), `zwlr_screencopy` (wlroots) và X11 `XShmGetImage`; chuẩn hóa tỷ lệ HiDPI trước `videocrop`, poll song song X11 fd + PipeWire fd (`1 MB` pipe buffer) và truyền sang `ffmpeg` (fallback mượt sang GIF tích hợp nếu thiếu `ffmpeg`).
-- **Thu âm thanh tùy chọn & Đồng bộ A/V (Milestone 2):**
-  - Thêm 2 nút bật/tắt **Âm thanh hệ thống (Loa)** và **Micro** (mặc định tắt) trên thanh điều khiển nổi.
-  - Windows: thu âm **WASAPI Loopback** + **WASAPI Capture** (48 kHz stereo 16-bit PCM, xả gói đồng bộ không dùng luồng nền để loại bỏ hoàn toàn deadlock) và mã hóa luồng **AAC 128 kbps** vào MP4.
-  - Linux: tích hợp thu âm **PipeWire / PulseAudio** (`-f pulse`, trộn `amix=inputs=2`, AAC 128 kbps) qua `ffmpeg`.
-  - Cơ chế đồng bộ PTS đơn điệu chống lệch tiếng khi Pause/Resume hoặc rớt khung hình.
+- **Thu âm thanh tùy chọn bật/tắt bất cứ lúc nào & Đồng bộ A/V (Milestone 2+):**
+  - Thêm 2 nút bật/tắt **Âm thanh hệ thống (Loa)** và **Micro** (mặc định tắt) trên thanh điều khiển nổi — cho phép bật/tắt **tự do cả trước lẫn giữa lúc đang quay** mà không cần dừng hay khởi động lại phiên quay.
+  - Windows: luôn gắn luồng **AAC 128 kbps** 48 kHz stereo (chèn im lặng khi tắt tiếng) kết hợp mở/đóng tức thì **WASAPI Loopback** + **WASAPI Capture** với đồng bộ PTS chống lệch tiếng.
+  - Linux: dùng 2 pipe song song (`pipe:0` video + `pipe:3` 48 kHz stereo PCM) tới `ffmpeg` kèm bộ trộn `parec` (`LinuxAudioMixer`) bật/tắt tức thì giữa lúc quay.
+- **6 Hiệu ứng chuột & Vẽ / Làm mờ trực tiếp khi đang quay (`mouse_fx.rs`, `rec_ui.rs`):**
+  - Dãy **6 hiệu ứng chuột** tự mở sẵn dưới nút Con trỏ khi bắt đầu quay (bấm nút Con trỏ để cất/mở lại, tất cả mặc định tắt): **Làm nổi con trỏ**, **Con trỏ to** (Mũi tên / Bàn tay chỉ, 6 màu — Windows thay trực tiếp con trỏ hệ thống kèm RAII `SPI_SETCURSORS` tự khôi phục; Linux chỉ hiện trong video), **Làm nổi cú nhấp**, **Hình con chuột HUD**, **Tiếng nhấp chuột** (tổng hợp WAV 48 kHz trong RAM), và **Kính lúp** (giữ `Ctrl` phóng to `2×`, nhả `Ctrl` rồi nhấp).
+  - **Vẽ & Che mờ trực tiếp khi quay:** Nút Bút vẽ trên thanh quay hỗ trợ vẽ tự do (`PEN`), mũi tên (`ARR`), khung (`BOX`), và **làm mờ che thông tin nhạy cảm (`BLR`)** trực tiếp vào video (4 màu, `UNDO`, `CLR`).
 
 ### Thay đổi & Cải tiến (Changed)
 - Chuyển hoàn toàn lớp phủ chụp màn hình sang kiến trúc **Single-Buffer + Dirty-Rect** với góc chữ L màu cam `#EA580C`, viền mảnh và nhãn kích thước trực quan.

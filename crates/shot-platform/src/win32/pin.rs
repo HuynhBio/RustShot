@@ -1,7 +1,9 @@
-//! Windows borderless Always-on-Top Pin Window (Phase 4).
+//! Windows borderless Always-on-Top Pin Window (Phase 4 + Reference Mode).
 //!
 //! - 100% Event-Driven (`GetMessageW`, 0.0% idle CPU).
-//! - Left-drag to move, mouse wheel to zoom (25%–400%), `Esc` or right-click to close.
+//! - Left-drag to move, mouse wheel to zoom (25%–400%), `Ctrl + Wheel` to adjust opacity
+//!   (25%–100% for side-by-side / overlay comparison), double-click or `0`/`R` to reset,
+//!   `Esc` or right-click to close.
 
 use core::ffi::c_void;
 use core::ptr;
@@ -9,8 +11,9 @@ use core::ptr;
 use shot_core::{err, RawImage};
 use windows_sys::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
-    BeginPaint, EndPaint, InvalidateRect, SetStretchBltMode, StretchDIBits, BITMAPINFO,
-    BITMAPINFOHEADER, BI_RGB, COLORONCOLOR, DIB_RGB_COLORS, PAINTSTRUCT, SRCCOPY,
+    BeginPaint, CreateSolidBrush, DeleteObject, EndPaint, FrameRect, InvalidateRect,
+    SetBrushOrgEx, SetStretchBltMode, StretchDIBits, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
+    DIB_RGB_COLORS, HALFTONE, PAINTSTRUCT, SRCCOPY,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
@@ -19,12 +22,16 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW,
     GetWindowLongPtrW, GetWindowRect, LoadCursorW, PostQuitMessage, RegisterClassW,
-    SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage,
-    UnregisterClassW, CREATESTRUCTW, GWLP_USERDATA, HWND_TOPMOST, IDC_SIZEALL, MSG,
-    SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SW_SHOW, WM_CLOSE, WM_ERASEBKGND, WM_KEYDOWN,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCREATE, WM_PAINT,
-    WM_RBUTTONDOWN, WNDCLASSW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
+    SetForegroundWindow, SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+    TranslateMessage, UnregisterClassW, CREATESTRUCTW, CS_DBLCLKS, GWLP_USERDATA, HWND_TOPMOST,
+    IDC_SIZEALL, LWA_ALPHA, MSG, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SW_SHOW, WM_CLOSE,
+    WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
+    WM_MOUSEWHEEL, WM_NCCREATE, WM_PAINT, WM_RBUTTONDOWN, WNDCLASSW, WS_EX_LAYERED,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
 };
+
+const MK_CONTROL: usize = 0x0008;
+const COL_BORDER_ORANGE: u32 = 0x000C_58EA; // #EA580C in COLORREF
 
 const PIN_CLASS_W: &[u16] = &[
     b'R' as u16,
@@ -44,6 +51,7 @@ const PIN_CLASS_W: &[u16] = &[
 struct PinCtx {
     img: RawImage,
     zoom_pct: u32,
+    opacity_pct: u32,
     dragging: bool,
     drag_off_x: i32,
     drag_off_y: i32,
@@ -77,6 +85,7 @@ pub fn open_pin_window(img: RawImage, pos: (i32, i32)) -> Result<(), i32> {
     let mut ctx = PinCtx {
         img,
         zoom_pct: 100,
+        opacity_pct: 100,
         dragging: false,
         drag_off_x: 0,
         drag_off_y: 0,
@@ -86,7 +95,7 @@ pub fn open_pin_window(img: RawImage, pos: (i32, i32)) -> Result<(), i32> {
     unsafe {
         let hinstance = GetModuleHandleW(ptr::null());
         let wc = WNDCLASSW {
-            style: 0,
+            style: CS_DBLCLKS,
             lpfnWndProc: Some(pin_wnd_proc),
             cbClsExtra: 0,
             cbWndExtra: 0,
@@ -103,7 +112,7 @@ pub fn open_pin_window(img: RawImage, pos: (i32, i32)) -> Result<(), i32> {
         }
 
         let hwnd = CreateWindowExW(
-            WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
+            WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_LAYERED,
             PIN_CLASS_W.as_ptr(),
             PIN_CLASS_W.as_ptr(),
             WS_POPUP | WS_VISIBLE,
@@ -121,6 +130,7 @@ pub fn open_pin_window(img: RawImage, pos: (i32, i32)) -> Result<(), i32> {
         if hwnd.is_null() {
             return Err(err::ERR_CAPTURE_FAILED);
         }
+        SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA);
 
         ShowWindow(hwnd, SW_SHOW);
         SetForegroundWindow(hwnd);
@@ -180,7 +190,8 @@ unsafe extern "system" fn pin_wnd_proc(
                     biClrUsed: 0,
                     biClrImportant: 0,
                 };
-                SetStretchBltMode(hdc, COLORONCOLOR as i32);
+                SetStretchBltMode(hdc, HALFTONE as i32);
+                SetBrushOrgEx(hdc, 0, 0, ptr::null_mut());
                 StretchDIBits(
                     hdc,
                     0,
@@ -196,6 +207,17 @@ unsafe extern "system" fn pin_wnd_proc(
                     DIB_RGB_COLORS,
                     SRCCOPY,
                 );
+                let br = CreateSolidBrush(COL_BORDER_ORANGE);
+                if !br.is_null() {
+                    let frame_rc = RECT {
+                        left: 0,
+                        top: 0,
+                        right: dst_w,
+                        bottom: dst_h,
+                    };
+                    FrameRect(hdc, &frame_rc, br);
+                    DeleteObject(br);
+                }
                 EndPaint(hwnd, &ps);
             }
             0
@@ -234,21 +256,54 @@ unsafe extern "system" fn pin_wnd_proc(
             }
             0
         }
+        WM_LBUTTONDBLCLK => {
+            ctx.zoom_pct = 100;
+            ctx.opacity_pct = 100;
+            SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA);
+            let mut rc: RECT = core::mem::zeroed();
+            GetWindowRect(hwnd, &mut rc);
+            SetWindowPos(
+                hwnd,
+                ptr::null_mut(),
+                rc.left,
+                rc.top,
+                ctx.img.width as i32,
+                ctx.img.height as i32,
+                SWP_NOZORDER,
+            );
+            InvalidateRect(hwnd, ptr::null(), 0);
+            0
+        }
         WM_MOUSEWHEEL => {
             let delta = ((wparam >> 16) & 0xFFFF) as i16 as i32;
-            let next_zoom = if delta > 0 {
-                (ctx.zoom_pct + 10).min(400)
+            let keys = wparam & 0xFFFF;
+            if (keys & MK_CONTROL) != 0 {
+                // `Ctrl + Wheel` adjusts opacity (25%–100%) for transparent overlay comparison.
+                let next_op = if delta > 0 {
+                    (ctx.opacity_pct + 10).min(100)
+                } else {
+                    ctx.opacity_pct.saturating_sub(10).max(25)
+                };
+                if next_op != ctx.opacity_pct {
+                    ctx.opacity_pct = next_op;
+                    let alpha = ((next_op * 255) / 100).clamp(64, 255) as u8;
+                    SetLayeredWindowAttributes(hwnd, 0, alpha, LWA_ALPHA);
+                }
             } else {
-                ctx.zoom_pct.saturating_sub(10).max(25)
-            };
-            if next_zoom != ctx.zoom_pct {
-                ctx.zoom_pct = next_zoom;
-                let nw = ((ctx.img.width as u64 * next_zoom as u64) / 100).max(16) as i32;
-                let nh = ((ctx.img.height as u64 * next_zoom as u64) / 100).max(16) as i32;
-                let mut rc: RECT = core::mem::zeroed();
-                GetWindowRect(hwnd, &mut rc);
-                SetWindowPos(hwnd, ptr::null_mut(), rc.left, rc.top, nw, nh, SWP_NOZORDER);
-                InvalidateRect(hwnd, ptr::null(), 0);
+                let next_zoom = if delta > 0 {
+                    (ctx.zoom_pct + 10).min(400)
+                } else {
+                    ctx.zoom_pct.saturating_sub(10).max(25)
+                };
+                if next_zoom != ctx.zoom_pct {
+                    ctx.zoom_pct = next_zoom;
+                    let nw = ((ctx.img.width as u64 * next_zoom as u64) / 100).max(16) as i32;
+                    let nh = ((ctx.img.height as u64 * next_zoom as u64) / 100).max(16) as i32;
+                    let mut rc: RECT = core::mem::zeroed();
+                    GetWindowRect(hwnd, &mut rc);
+                    SetWindowPos(hwnd, ptr::null_mut(), rc.left, rc.top, nw, nh, SWP_NOZORDER);
+                    InvalidateRect(hwnd, ptr::null(), 0);
+                }
             }
             0
         }
@@ -257,8 +312,25 @@ unsafe extern "system" fn pin_wnd_proc(
             0
         }
         WM_KEYDOWN => {
-            if (wparam as u16) == VK_ESCAPE {
+            let vk = wparam as u16;
+            if vk == VK_ESCAPE {
                 PostQuitMessage(0);
+            } else if vk == b'0' as u16 || vk == b'R' as u16 {
+                ctx.zoom_pct = 100;
+                ctx.opacity_pct = 100;
+                SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA);
+                let mut rc: RECT = core::mem::zeroed();
+                GetWindowRect(hwnd, &mut rc);
+                SetWindowPos(
+                    hwnd,
+                    ptr::null_mut(),
+                    rc.left,
+                    rc.top,
+                    ctx.img.width as i32,
+                    ctx.img.height as i32,
+                    SWP_NOZORDER,
+                );
+                InvalidateRect(hwnd, ptr::null(), 0);
             }
             0
         }

@@ -711,6 +711,7 @@ fn map_xkb_sym(sym: u32) -> Option<KeyCode> {
         0xff1b => Some(KeyCode::Escape),
         0xff0d | 0xff8d => Some(KeyCode::Enter),
         0xff08 => Some(KeyCode::Backspace),
+        0xffff => Some(KeyCode::Delete),
         0xff09 => Some(KeyCode::Tab),
         0xff51 => Some(KeyCode::Left),
         0xff52 => Some(KeyCode::Up),
@@ -723,6 +724,7 @@ fn map_xkb_sym(sym: u32) -> Option<KeyCode> {
         0x69 | 0x49 => Some(KeyCode::KeyI),
         0x6f | 0x4f => Some(KeyCode::KeyO),
         0x70 | 0x50 => Some(KeyCode::KeyP),
+        0x72 | 0x52 => Some(KeyCode::KeyR),
         0x73 | 0x53 => Some(KeyCode::KeyS),
         0x75 | 0x55 => Some(KeyCode::KeyU),
         0x7a | 0x5a => Some(KeyCode::KeyZ),
@@ -735,6 +737,7 @@ fn map_evdev_key(key: u32) -> Option<KeyCode> {
         1 => Some(KeyCode::Escape),
         28 | 96 => Some(KeyCode::Enter),
         14 => Some(KeyCode::Backspace),
+        111 => Some(KeyCode::Delete),
         15 => Some(KeyCode::Tab),
         105 => Some(KeyCode::Left),
         103 => Some(KeyCode::Up),
@@ -747,6 +750,7 @@ fn map_evdev_key(key: u32) -> Option<KeyCode> {
         23 => Some(KeyCode::KeyI),
         24 => Some(KeyCode::KeyO),
         25 => Some(KeyCode::KeyP),
+        19 => Some(KeyCode::KeyR),
         31 => Some(KeyCode::KeyS),
         22 => Some(KeyCode::KeyU),
         44 => Some(KeyCode::KeyZ),
@@ -823,11 +827,20 @@ unsafe extern "C" fn kb_key(
         map_evdev_key(key)
     };
 
-    if ctx.state.is_editing_text()
+    if ctx.state.can_accept_text_input()
         && !ctx.mods.ctrl
         && !matches!(
             kc,
-            Some(KeyCode::Escape | KeyCode::Enter | KeyCode::Backspace | KeyCode::Tab)
+            Some(
+                KeyCode::Escape
+                    | KeyCode::Enter
+                    | KeyCode::Backspace
+                    | KeyCode::Tab
+                    | KeyCode::Left
+                    | KeyCode::Right
+                    | KeyCode::Up
+                    | KeyCode::Down
+            )
         )
     {
         if let Some(ref xkb) = ctx.xkb {

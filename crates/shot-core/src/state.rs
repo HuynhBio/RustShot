@@ -24,6 +24,7 @@ pub enum OverlayAction {
     Copy(Rect),
     Pin(Rect),
     Record(Rect),
+    Scroll(Rect),
     Upload(Rect),
     OpenExternal(Rect),
 }
@@ -84,6 +85,7 @@ pub enum KeyCode {
     Escape,
     Enter,
     Backspace,
+    Delete,
     Tab,
     Left,
     Right,
@@ -96,6 +98,7 @@ pub enum KeyCode {
     KeyI,
     KeyO,
     KeyP,
+    KeyR,
     KeyS,
     KeyU,
     KeyZ,
@@ -159,6 +162,8 @@ enum DragMode {
     Moving { offset_x: i32, offset_y: i32 },
     Resizing { handle: ResizeHandle, origin: Rect },
     Drawing { tool: ToolKind },
+    MovingAnnotation { idx: usize, last_x: i32, last_y: i32 },
+    EditingAnnotationPoint { idx: usize, is_p2: bool },
     ColorSv,
     ColorHue,
 }
@@ -185,6 +190,12 @@ pub struct AppState {
     pub color_picker_active: bool,
     pub color_wheel_pos: Option<(i32, i32)>,
     pub editing_text_id: Option<u16>,
+    /// Index of the currently selected drawn annotation (Select mode: move, resize endpoints,
+    /// rotate with `R`/`Shift+R`, recolor, resize stroke, or delete with `Delete`/`Backspace`).
+    pub selected_ann: Option<usize>,
+    /// Optional `(x, y)` anchor armed right after drawing an Arrow or Rectangle so the user can
+    /// start typing a caption immediately without switching tools.
+    pub pending_caption_anchor: Option<(i32, i32)>,
     /// Signals platform layer to rasterize this text entry via GDI / FreeType.
     pub text_needs_raster: Option<u16>,
     pub config: OverlayConfig,
@@ -218,6 +229,8 @@ impl Default for AppState {
             color_picker_active: false,
             color_wheel_pos: None,
             editing_text_id: None,
+            selected_ann: None,
+            pending_caption_anchor: None,
             text_needs_raster: None,
             config: OverlayConfig::default(),
             dirty: DirtyRegion::new(),
@@ -515,6 +528,14 @@ impl AppState {
 
     fn apply_active_color_visuals(&mut self, solid: u32, screen_w: u32, screen_h: u32) {
         self.active_color = solid;
+        if let Some(sel_idx) = self.selected_ann {
+            if let Some(ann) = self.store.get_mut(sel_idx) {
+                ann.color = solid;
+                let ann_copy = *ann;
+                let b = self.store.bounds(&ann_copy);
+                self.dirty.mark(b);
+            }
+        }
         if let Some(tid) = self.editing_text_id {
             if self.store.set_text_color(tid, solid) {
                 self.mark_text_dirty(tid);
@@ -645,7 +666,16 @@ impl AppState {
         }
     }
 
+    /// Returns `true` when either a Text box is actively being edited OR an Arrow/Rectangle was
+    /// just drawn and is ready to accept an immediate typed caption.
+    #[inline]
+    #[must_use]
+    pub const fn can_accept_text_input(&self) -> bool {
+        self.editing_text_id.is_some() || self.pending_caption_anchor.is_some()
+    }
+
     fn finish_text_edit(&mut self) {
+        self.pending_caption_anchor = None;
         if let Some(old_id) = self.editing_text_id.take() {
             self.mark_text_dirty(old_id);
         }
@@ -866,9 +896,53 @@ impl AppState {
             }
         }
 
-        // 5. Inside selection -> move selection (Select mode).
+        // 5. Inside selection -> select/move/edit drawn annotation first, else move selection.
         if let Some(sel) = self.selection {
             if x >= sel.x && y >= sel.y && x < sel.x + sel.w as i32 && y < sel.y + sel.h as i32 {
+                // 5a. Check endpoint grab handles (`p1` / `p2`) of currently selected annotation.
+                if let Some(sel_idx) = self.selected_ann {
+                    if let Some(ann) = self.store.get(sel_idx).copied() {
+                        let d1 = (x - ann.p1.0 as i32).abs().max((y - ann.p1.1 as i32).abs());
+                        let d2 = (x - ann.p2.0 as i32).abs().max((y - ann.p2.1 as i32).abs());
+                        if d2 <= 10 && ann.kind != ToolKind::Text && ann.kind != ToolKind::Counter {
+                            self.drag = DragMode::EditingAnnotationPoint { idx: sel_idx, is_p2: true };
+                            return None;
+                        }
+                        if d1 <= 10 && ann.kind != ToolKind::Text && ann.kind != ToolKind::Counter {
+                            self.drag = DragMode::EditingAnnotationPoint { idx: sel_idx, is_p2: false };
+                            return None;
+                        }
+                    }
+                }
+                // 5b. Hit-test existing drawn annotations (topmost first).
+                if let Some(hit_idx) = self.store.hit_test(x, y) {
+                    let was_same = self.selected_ann == Some(hit_idx);
+                    if let Some(old_idx) = self.selected_ann {
+                        if let Some(old_ann) = self.store.get(old_idx).copied() {
+                            self.dirty.mark(self.store.bounds(&old_ann));
+                        }
+                    }
+                    self.selected_ann = Some(hit_idx);
+                    if let Some(ann) = self.store.get(hit_idx).copied() {
+                        self.dirty.mark(self.store.bounds(&ann));
+                        if was_same && ann.kind == ToolKind::Text {
+                            self.editing_text_id = Some(ann.extra_id);
+                            self.mark_text_dirty(ann.extra_id);
+                            return None;
+                        }
+                    }
+                    self.drag = DragMode::MovingAnnotation {
+                        idx: hit_idx,
+                        last_x: x,
+                        last_y: y,
+                    };
+                    return None;
+                }
+                if let Some(old_idx) = self.selected_ann.take() {
+                    if let Some(old_ann) = self.store.get(old_idx).copied() {
+                        self.dirty.mark(self.store.bounds(&old_ann));
+                    }
+                }
                 self.drag = DragMode::Moving {
                     offset_x: x - sel.x,
                     offset_y: y - sel.y,
@@ -1030,7 +1104,8 @@ impl AppState {
                         last.p2 = pt;
                     }
                 } else {
-                    let snapped = if mods.ctrl && (tool == ToolKind::Line || tool == ToolKind::Arrow)
+                    let snapped = if mods.ctrl
+                        && matches!(tool, ToolKind::Line | ToolKind::Arrow | ToolKind::Dimension)
                     {
                         snap_angle_45(old_ann.p1, pt)
                     } else {
@@ -1044,6 +1119,51 @@ impl AppState {
                 if let Some(new_ann) = self.store.active().last().copied() {
                     self.dirty.mark(old_bounds);
                     self.dirty.mark(self.store.bounds(&new_ann));
+                }
+            }
+            DragMode::MovingAnnotation { idx, last_x, last_y } => {
+                let dx = x - last_x;
+                let dy = y - last_y;
+                if dx != 0 || dy != 0 {
+                    if let Some(old_ann) = self.store.get(idx).copied() {
+                        let ob = self.store.bounds(&old_ann);
+                        self.store.translate(idx, dx, dy);
+                        self.dirty.mark(Rect::new(ob.x - 8, ob.y - 8, ob.w + 16, ob.h + 16));
+                        if let Some(new_ann) = self.store.get(idx).copied() {
+                            let nb = self.store.bounds(&new_ann);
+                            self.dirty.mark(Rect::new(nb.x - 8, nb.y - 8, nb.w + 16, nb.h + 16));
+                        }
+                    }
+                    self.drag = DragMode::MovingAnnotation { idx, last_x: x, last_y: y };
+                }
+            }
+            DragMode::EditingAnnotationPoint { idx, is_p2 } => {
+                let pt = (
+                    x.clamp(i16::MIN as i32, i16::MAX as i32) as i16,
+                    y.clamp(i16::MIN as i32, i16::MAX as i32) as i16,
+                );
+                if let Some(old_ann) = self.store.get(idx).copied() {
+                    let ob = self.store.bounds(&old_ann);
+                    let anchor = if is_p2 { old_ann.p1 } else { old_ann.p2 };
+                    let snapped = if mods.ctrl
+                        && matches!(old_ann.kind, ToolKind::Line | ToolKind::Arrow | ToolKind::Dimension)
+                    {
+                        snap_angle_45(anchor, pt)
+                    } else {
+                        pt
+                    };
+                    if let Some(ann) = self.store.get_mut(idx) {
+                        if is_p2 {
+                            ann.p2 = snapped;
+                        } else {
+                            ann.p1 = snapped;
+                        }
+                    }
+                    self.dirty.mark(Rect::new(ob.x - 8, ob.y - 8, ob.w + 16, ob.h + 16));
+                    if let Some(new_ann) = self.store.get(idx).copied() {
+                        let nb = self.store.bounds(&new_ann);
+                        self.dirty.mark(Rect::new(nb.x - 8, nb.y - 8, nb.w + 16, nb.h + 16));
+                    }
                 }
             }
             DragMode::ColorSv => {
@@ -1086,8 +1206,54 @@ impl AppState {
             } => Some(wr),
             _ => None,
         };
+        let finished_draw_tool = match self.drag {
+            DragMode::Drawing { tool } => Some(tool),
+            _ => None,
+        };
         let was_creating = self.is_creating();
         self.drag = DragMode::Idle;
+
+        // Arm an instant caption anchor right after drawing an Arrow or Rectangle/Frame so the
+        // user can immediately type a note without switching to the Text tool.
+        if matches!(
+            finished_draw_tool,
+            Some(
+                ToolKind::Arrow
+                    | ToolKind::Dimension
+                    | ToolKind::RectOutline
+                    | ToolKind::RectFilled
+            )
+        ) {
+            if let Some(ann) = self.store.active().last().copied() {
+                let fh = self.text_font_size as i32;
+                let anchor = if ann.kind == ToolKind::Dimension {
+                    // Place measurement label (e.g. `1200 mm`) centered right above the shaft.
+                    let mx = ((ann.p1.0 as i32) + (ann.p2.0 as i32)) / 2 - 28;
+                    let my = ((ann.p1.1 as i32) + (ann.p2.1 as i32)) / 2 - fh - 6;
+                    (
+                        mx.clamp(4, (screen_w as i32 - 60).max(4)),
+                        my.clamp(4, (screen_h as i32 - fh - 4).max(4)),
+                    )
+                } else if ann.kind == ToolKind::Arrow {
+                    let (tx, ty) = (ann.p1.0 as i32, ann.p1.1 as i32);
+                    let ay = if ty >= fh + 10 { ty - fh - 6 } else { ty + 8 };
+                    (
+                        tx.clamp(4, (screen_w as i32 - 40).max(4)),
+                        ay.clamp(4, (screen_h as i32 - fh - 4).max(4)),
+                    )
+                } else {
+                    let bx = (ann.p1.0.min(ann.p2.0)) as i32;
+                    let by = (ann.p1.1.min(ann.p2.1)) as i32;
+                    let ay = if by >= fh + 12 { by - fh - 8 } else { by + 6 };
+                    let ax = if by >= fh + 12 { bx } else { bx + 6 };
+                    (
+                        ax.clamp(4, (screen_w as i32 - 40).max(4)),
+                        ay.clamp(4, (screen_h as i32 - fh - 4).max(4)),
+                    )
+                };
+                self.pending_caption_anchor = Some(anchor);
+            }
+        }
 
         if let Some(wr) = snap_window {
             let prev = self.selection;
@@ -1116,13 +1282,39 @@ impl AppState {
     }
 
     /// Appends UTF-8 text (including Vietnamese IME composition results) to active text entry.
+    /// If an Arrow or Rectangle was just drawn (`pending_caption_anchor`), automatically spawns
+    /// a live caption at that anchor so the user can type immediately after drawing.
     pub fn handle_text_input(&mut self, text: &str) {
-        let Some(id) = self.editing_text_id else {
-            return;
-        };
         if text.is_empty() {
             return;
         }
+        let id = if let Some(existing) = self.editing_text_id {
+            existing
+        } else if let Some((ax, ay)) = self.pending_caption_anchor.take() {
+            let new_id = self.store.alloc_text(
+                self.text_font_size,
+                self.text_font_family,
+                self.text_bold,
+                self.text_italic,
+            );
+            let pt = (
+                ax.clamp(i16::MIN as i32, i16::MAX as i32) as i16,
+                ay.clamp(i16::MIN as i32, i16::MAX as i32) as i16,
+            );
+            let ann = Annotation {
+                kind: ToolKind::Text,
+                color: self.active_color,
+                thickness: self.thickness,
+                p1: pt,
+                p2: pt,
+                extra_id: new_id,
+            };
+            self.store.push(ann);
+            self.editing_text_id = Some(new_id);
+            new_id
+        } else {
+            return;
+        };
         if let Some(entry) = self.store.text_entry_mut(id) {
             entry.text.push_str(text);
             self.text_needs_raster = Some(id);
@@ -1154,8 +1346,11 @@ impl AppState {
     }
 
     pub fn perform_undo(&mut self) {
+        self.pending_caption_anchor = None;
+        self.selected_ann = None;
         if let Some(ann) = self.store.undo() {
-            self.dirty.mark(self.store.bounds(&ann));
+            let b = self.store.bounds(&ann);
+            self.dirty.mark(Rect::new(b.x - 8, b.y - 8, b.w + 16, b.h + 16));
         }
     }
 
@@ -1201,6 +1396,13 @@ impl AppState {
 
         match key {
             KeyCode::Escape => {
+                if let Some(sel_idx) = self.selected_ann.take() {
+                    if let Some(ann) = self.store.get(sel_idx).copied() {
+                        let b = self.store.bounds(&ann);
+                        self.dirty.mark(Rect::new(b.x - 8, b.y - 8, b.w + 16, b.h + 16));
+                    }
+                    return None;
+                }
                 if let Some((cx, cy)) = self.color_wheel_pos.take() {
                     self.dirty.mark(toolbar::color_wheel_rect(cx, cy));
                     return None;
@@ -1211,13 +1413,47 @@ impl AppState {
                 }
                 Some(OverlayAction::Cancel)
             }
-            KeyCode::Enter => self.selection.filter(|s| !s.is_empty()).map(|r| {
-                if self.config.enter_uploads {
-                    OverlayAction::Upload(r)
-                } else {
-                    OverlayAction::Save(r)
+            KeyCode::Delete | KeyCode::Backspace => {
+                if let Some(sel_idx) = self.selected_ann.take() {
+                    if let Some(removed) = self.store.remove_at(sel_idx) {
+                        let b = self.store.bounds(&removed);
+                        self.dirty.mark(Rect::new(b.x - 8, b.y - 8, b.w + 16, b.h + 16));
+                    }
                 }
-            }),
+                None
+            }
+            KeyCode::KeyR if !mods.ctrl => {
+                if let Some(sel_idx) = self.selected_ann {
+                    if let Some(old_ann) = self.store.get(sel_idx).copied() {
+                        let ob = self.store.bounds(&old_ann);
+                        self.store.rotate_15deg(sel_idx, mods.shift);
+                        self.dirty.mark(Rect::new(ob.x - 8, ob.y - 8, ob.w + 16, ob.h + 16));
+                        if let Some(new_ann) = self.store.get(sel_idx).copied() {
+                            let nb = self.store.bounds(&new_ann);
+                            self.dirty.mark(Rect::new(nb.x - 8, nb.y - 8, nb.w + 16, nb.h + 16));
+                        }
+                    }
+                }
+                None
+            }
+            KeyCode::Enter => {
+                if let Some(sel_idx) = self.selected_ann {
+                    if let Some(ann) = self.store.get(sel_idx).copied() {
+                        if ann.kind == ToolKind::Text {
+                            self.editing_text_id = Some(ann.extra_id);
+                            self.mark_text_dirty(ann.extra_id);
+                            return None;
+                        }
+                    }
+                }
+                self.selection.filter(|s| !s.is_empty()).map(|r| {
+                    if self.config.enter_uploads {
+                        OverlayAction::Upload(r)
+                    } else {
+                        OverlayAction::Save(r)
+                    }
+                })
+            }
             KeyCode::KeyA if mods.ctrl => {
                 // Ctrl+A: select the entire virtual screen immediately.
                 let old_hw = self.hovered_window.take();
@@ -1638,5 +1874,85 @@ mod tests {
             1080,
         );
         assert_eq!(st.selection, Some(Rect::new(0, 0, 1920, 1080)));
+    }
+
+    #[test]
+    fn arrow_and_rect_support_immediate_typed_caption() {
+        let mut st = AppState::with_config(OverlayConfig::default(), 1920, 1080);
+        st.selection = Some(Rect::new(100, 100, 800, 600));
+        st.active_tool = ToolKind::Arrow;
+
+        // Draw an arrow from (200, 220) to (420, 320).
+        st.handle_mouse_down(200, 220, 1920, 1080);
+        st.handle_mouse_move(420, 320, 1920, 1080);
+        st.handle_mouse_up(420, 320, 1920, 1080);
+        assert!(st.can_accept_text_input());
+        assert!(!st.is_editing_text());
+        assert_eq!(st.store.len(), 1);
+
+        // Immediately typing spawns a live Text annotation at the arrow tail without changing tool.
+        st.handle_text_input("Ghi chú");
+        assert!(st.is_editing_text());
+        assert_eq!(st.active_tool, ToolKind::Arrow);
+        assert_eq!(st.store.len(), 2);
+        let tid = st.editing_text_id.unwrap();
+        assert_eq!(st.store.text_entry(tid).unwrap().text, "Ghi chú");
+
+        // Pressing Enter finishes captioning and leaves Arrow ready for the next stroke.
+        st.handle_key_down(KeyCode::Enter, Modifiers::default(), 1920, 1080);
+        assert!(!st.is_editing_text());
+        assert!(!st.can_accept_text_input());
+
+        // Drawing a Rectangle and NOT typing creates zero stray text annotations.
+        st.active_tool = ToolKind::RectOutline;
+        st.handle_mouse_down(300, 200, 1920, 1080);
+        st.handle_mouse_move(500, 350, 1920, 1080);
+        st.handle_mouse_up(500, 350, 1920, 1080);
+        assert!(st.can_accept_text_input());
+        assert_eq!(st.store.len(), 3);
+        // Drawing another rect clears the unused pending anchor cleanly.
+        st.handle_mouse_down(520, 200, 1920, 1080);
+        st.handle_mouse_move(620, 300, 1920, 1080);
+        st.handle_mouse_up(620, 300, 1920, 1080);
+        // Drawing a Dimension arrow and immediately typing `1200 mm` anchors centered above shaft.
+        st.active_tool = ToolKind::Dimension;
+        st.handle_mouse_down(200, 300, 1920, 1080);
+        st.handle_mouse_move(600, 300, 1920, 1080);
+        st.handle_mouse_up(600, 300, 1920, 1080);
+        assert!(st.can_accept_text_input());
+        st.handle_text_input("1200 mm");
+        let did = st.editing_text_id.unwrap();
+        assert_eq!(st.store.text_entry(did).unwrap().text, "1200 mm");
+    }
+
+    #[test]
+    fn select_move_rotate_edit_and_delete_drawn_annotation() {
+        let mut st = AppState::with_config(OverlayConfig::default(), 1920, 1080);
+        st.selection = Some(Rect::new(50, 50, 900, 600));
+        st.active_tool = ToolKind::Arrow;
+        st.handle_mouse_down(200, 200, 1920, 1080);
+        st.handle_mouse_move(400, 200, 1920, 1080);
+        st.handle_mouse_up(400, 200, 1920, 1080);
+        assert_eq!(st.store.len(), 1);
+
+        st.active_tool = ToolKind::Select;
+        st.handle_mouse_down(300, 200, 1920, 1080);
+        assert_eq!(st.selected_ann, Some(0));
+        st.handle_mouse_move(320, 230, 1920, 1080);
+        st.handle_mouse_up(320, 230, 1920, 1080);
+        let moved = st.store.get(0).copied().unwrap();
+        assert_eq!(moved.p1, (220, 230));
+        assert_eq!(moved.p2, (420, 230));
+
+        st.handle_key_down(KeyCode::KeyR, Modifiers::default(), 1920, 1080);
+        let rotated = st.store.get(0).copied().unwrap();
+        assert_ne!(rotated.p1.1, rotated.p2.1);
+
+        st.set_active_color(0xFF00_FF00, 1920, 1080);
+        assert_eq!(st.store.get(0).unwrap().color, 0xFF00_FF00);
+
+        st.handle_key_down(KeyCode::Delete, Modifiers::default(), 1920, 1080);
+        assert_eq!(st.store.len(), 0);
+        assert_eq!(st.selected_ann, None);
     }
 }

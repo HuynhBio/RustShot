@@ -493,6 +493,7 @@ fn map_keysym(sym: c_ulong) -> Option<KeyCode> {
         XK_ESCAPE => Some(KeyCode::Escape),
         XK_RETURN => Some(KeyCode::Enter),
         XK_BACKSPACE => Some(KeyCode::Backspace),
+        0xffff => Some(KeyCode::Delete),
         XK_TAB => Some(KeyCode::Tab),
         XK_LEFT => Some(KeyCode::Left),
         XK_RIGHT => Some(KeyCode::Right),
@@ -505,6 +506,7 @@ fn map_keysym(sym: c_ulong) -> Option<KeyCode> {
         0x69 | 0x49 => Some(KeyCode::KeyI),
         0x6f | 0x4f => Some(KeyCode::KeyO),
         0x70 | 0x50 => Some(KeyCode::KeyP),
+        0x72 | 0x52 => Some(KeyCode::KeyR),
         0x73 | 0x53 => Some(KeyCode::KeyS),
         0x75 | 0x55 => Some(KeyCode::KeyU),
         0x7a | 0x5a => Some(KeyCode::KeyZ),
@@ -813,9 +815,19 @@ pub fn run_overlay(bg: &RawImage, state: &mut AppState) -> Result<OverlayAction,
                             ctrl: (k.state & CONTROL_MASK) != 0,
                         };
                         let sym = x_lookup_keysym(&mut k, 0);
-                        if state.is_editing_text()
+                        if state.can_accept_text_input()
                             && !mods.ctrl
-                            && !matches!(sym, XK_ESCAPE | XK_RETURN | XK_BACKSPACE | XK_TAB)
+                            && !matches!(
+                                sym,
+                                XK_ESCAPE
+                                    | XK_RETURN
+                                    | XK_BACKSPACE
+                                    | XK_TAB
+                                    | XK_LEFT
+                                    | XK_RIGHT
+                                    | XK_UP
+                                    | XK_DOWN
+                            )
                         {
                             let mut buf = [0u8; 64];
                             let mut ks: c_ulong = 0;

@@ -465,6 +465,28 @@ fn run() -> i32 {
                         }
                     }
                 }
+                OverlayAction::Scroll(rect) => {
+                    let virt = Rect::new(
+                        bg.origin_x + rect.x,
+                        bg.origin_y + rect.y,
+                        rect.w,
+                        rect.h,
+                    );
+                    let canvas_size = (bg.width, bg.height);
+                    // Free frozen screenshot BEFORE scrolling capture starts.
+                    drop(bg);
+                    match backend.run_scroll_capture(virt, canvas_size) {
+                        Ok(Some(stitched)) => {
+                            let full = stitched.full_rect();
+                            export_capture(&backend, stitched, full, &opts, &cfg, opts.clipboard)
+                        }
+                        Ok(None) => 0,
+                        Err(code) => {
+                            write_err_code(b"error: scroll capture failed: ", code);
+                            1
+                        }
+                    }
+                }
                 OverlayAction::Upload(rect) => {
                     let png = if state.store.is_empty() {
                         backend.encode_png(&bg, rect)

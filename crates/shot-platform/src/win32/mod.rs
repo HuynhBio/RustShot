@@ -9,6 +9,7 @@ pub mod http;
 pub mod mp4;
 pub mod pin;
 pub mod record;
+pub mod scroll;
 pub mod settings;
 pub mod text;
 pub mod wic;
@@ -185,6 +186,14 @@ impl PlatformBackend for Win32Backend {
         fps: u32,
     ) -> Result<Option<String>, i32> {
         record::run_recording_session(region_virtual, output_base_no_ext, initial_format, fps)
+    }
+
+    fn run_scroll_capture(
+        &mut self,
+        region_virtual: Rect,
+        _canvas_size: (u32, u32),
+    ) -> Result<Option<RawImage>, i32> {
+        scroll::run_scroll_capture(region_virtual)
     }
 }
 

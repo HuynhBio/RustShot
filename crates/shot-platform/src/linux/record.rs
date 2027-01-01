@@ -12,9 +12,13 @@ use core::ptr;
 
 use shot_core::fmt_ascii::format_u64;
 use shot_core::gif::GifEncoder;
+use shot_core::mouse_fx::{
+    render_mouse_effects_on_frame, synthesize_click_wav_48k, MouseFxRuntime, MOUSE_BTN_LEFT,
+    MOUSE_BTN_MIDDLE, MOUSE_BTN_RIGHT,
+};
 use shot_core::rec_ui::{
-    align_even_rect, rec_bar_position, render_rec_bar, RecBarHit, RecordFormat, RecordPhase,
-    RecordSessionState, REC_BAR_H, REC_BAR_W,
+    align_even_rect, mix_pcm_i16_stereo, rec_bar_position, render_rec_bar, RecBarHit,
+    RecordFormat, RecordPhase, RecordSessionState, REC_BAR_H, REC_BAR_MAX_H, REC_BAR_W,
 };
 use shot_core::{err, RawImage, Rect};
 
@@ -406,10 +410,159 @@ impl Drop for PipeWireFrameReader {
     }
 }
 
-/// RAII child-process pipe streaming raw BGRA frames (plus optional PipeWire/PulseAudio) to `ffmpeg`.
+/// Single non-blocking `parec` raw 48 kHz stereo `s16le` PCM capture stream (PipeWire/PulseAudio).
+struct ParecStream {
+    pid: c_int,
+    fd: c_int,
+}
+
+impl ParecStream {
+    fn spawn(device: Option<&[u8]>) -> Option<Self> {
+        let mut fds = [0 as c_int; 2];
+        // SAFETY: Spawns `parec --raw --format=s16le --rate=48000 --channels=2` on non-blocking pipe.
+        unsafe {
+            if pipe(fds.as_mut_ptr()) != 0 {
+                return None;
+            }
+            let pid = fork();
+            if pid < 0 {
+                let _ = close(fds[0]);
+                let _ = close(fds[1]);
+                return None;
+            }
+            if pid == 0 {
+                let _ = signal(SIGPIPE, SIG_DFL);
+                let _ = close(fds[0]);
+                let _ = dup2(fds[1], 1);
+                let _ = close(fds[1]);
+                let mut argv: alloc::vec::Vec<*const c_char> = alloc::vec::Vec::with_capacity(10);
+                let mut push = |s: &[u8]| argv.push(s.as_ptr().cast::<c_char>());
+                push(b"parec\0");
+                push(b"--raw\0");
+                push(b"--format=s16le\0");
+                push(b"--rate=48000\0");
+                push(b"--channels=2\0");
+                push(b"--latency-msec=30\0");
+                if let Some(dev) = device {
+                    push(b"-d\0");
+                    push(dev);
+                }
+                argv.push(ptr::null());
+                execvp(b"parec\0".as_ptr().cast::<c_char>(), argv.as_ptr());
+                _exit(127);
+            }
+            let _ = close(fds[1]);
+            let fl = fcntl(fds[0], F_GETFL, 0);
+            if fl >= 0 {
+                let _ = fcntl(fds[0], F_SETFL, fl | O_NONBLOCK);
+            }
+            Some(Self { pid, fd: fds[0] })
+        }
+    }
+
+    fn read_samples(&mut self, out: &mut [i16]) {
+        out.fill(0);
+        if self.fd < 0 || out.is_empty() {
+            return;
+        }
+        let need_bytes = out.len() * 2;
+        let ptr_u8 = out.as_mut_ptr().cast::<u8>();
+        let mut got = 0usize;
+        // SAFETY: Non-blocking read into aligned `i16` slice.
+        unsafe {
+            while got < need_bytes {
+                let n = read(self.fd, ptr_u8.add(got).cast::<c_void>(), need_bytes - got);
+                if n <= 0 {
+                    break;
+                }
+                got += n as usize;
+            }
+        }
+    }
+}
+
+impl Drop for ParecStream {
+    fn drop(&mut self) {
+        // SAFETY: Cleanly stops and reaps `parec` child process.
+        unsafe {
+            if self.fd >= 0 {
+                let _ = close(self.fd);
+                self.fd = -1;
+            }
+            if self.pid > 0 {
+                let _ = kill(self.pid, SIGTERM);
+                let mut st: c_int = 0;
+                let _ = waitpid(self.pid, &mut st, 0);
+                self.pid = 0;
+            }
+        }
+    }
+}
+
+/// Live-toggleable Linux System Audio + Microphone mixer feeding `ffmpeg`'s `pipe:3` AAC stream.
+pub(super) struct LinuxAudioMixer {
+    sys: Option<ParecStream>,
+    mic: Option<ParecStream>,
+    want_sys: bool,
+    want_mic: bool,
+    mix_buf: alloc::vec::Vec<i16>,
+    tmp_buf: alloc::vec::Vec<i16>,
+}
+
+impl LinuxAudioMixer {
+    pub(super) fn new() -> Self {
+        Self {
+            sys: None,
+            mic: None,
+            want_sys: false,
+            want_mic: false,
+            mix_buf: alloc::vec::Vec::new(),
+            tmp_buf: alloc::vec::Vec::new(),
+        }
+    }
+
+    /// Dynamically starts or stops System Audio / Microphone capture at any point during recording.
+    pub(super) fn sync(&mut self, want_sys: bool, want_mic: bool) {
+        if want_sys != self.want_sys {
+            self.want_sys = want_sys;
+            self.sys = if want_sys {
+                ParecStream::spawn(Some(b"@DEFAULT_MONITOR@\0"))
+            } else {
+                None
+            };
+        }
+        if want_mic != self.want_mic {
+            self.want_mic = want_mic;
+            self.mic = if want_mic { ParecStream::spawn(None) } else { None };
+        }
+    }
+
+    /// Produces exactly `stereo_frames` of mixed 48 kHz stereo PCM (silence when muted).
+    pub(super) fn next_chunk(&mut self, stereo_frames: usize) -> &[i16] {
+        let samples = stereo_frames * 2;
+        self.mix_buf.clear();
+        self.mix_buf.resize(samples, 0);
+        if let Some(ref mut s) = self.sys {
+            self.tmp_buf.resize(samples, 0);
+            s.read_samples(&mut self.tmp_buf);
+            mix_pcm_i16_stereo(&mut self.mix_buf, &self.tmp_buf);
+        }
+        if let Some(ref mut m) = self.mic {
+            self.tmp_buf.resize(samples, 0);
+            m.read_samples(&mut self.tmp_buf);
+            mix_pcm_i16_stereo(&mut self.mix_buf, &self.tmp_buf);
+        }
+        &self.mix_buf
+    }
+}
+
+/// RAII child-process pipe streaming raw BGRA frames (`pipe:0`) + live mixed PCM audio (`pipe:3`) to `ffmpeg`.
 pub(super) struct FfmpegPipe {
     pid: c_int,
     stdin_fd: c_int,
+    audio_fd: c_int,
+    fps: u32,
+    audio: LinuxAudioMixer,
     path: String,
     frames: u64,
     failed: bool,
@@ -425,24 +578,36 @@ impl FfmpegPipe {
         want_mic: bool,
     ) -> Option<Self> {
         let mut fds = [0 as c_int; 2];
-        // SAFETY: Standard POSIX pipe + fork + execvp("ffmpeg"); ignores SIGPIPE in parent so
-        // broken pipe returns EPIPE for graceful GIF fallback instead of terminating the process.
+        let mut afds = [0 as c_int; 2];
+        // SAFETY: Dual POSIX pipes (video `pipe:0`, stereo 48kHz PCM `pipe:3`) to `ffmpeg`.
         unsafe {
             let _ = signal(SIGPIPE, SIG_IGN);
             if pipe(fds.as_mut_ptr()) != 0 {
+                return None;
+            }
+            if pipe(afds.as_mut_ptr()) != 0 {
+                let _ = close(fds[0]);
+                let _ = close(fds[1]);
                 return None;
             }
             let pid = fork();
             if pid < 0 {
                 let _ = close(fds[0]);
                 let _ = close(fds[1]);
+                let _ = close(afds[0]);
+                let _ = close(afds[1]);
                 return None;
             }
             if pid == 0 {
                 let _ = signal(SIGPIPE, SIG_DFL);
                 let _ = close(fds[1]);
+                let _ = close(afds[1]);
                 let _ = dup2(fds[0], 0);
                 let _ = close(fds[0]);
+                let _ = dup2(afds[0], 3);
+                if afds[0] != 3 {
+                    let _ = close(afds[0]);
+                }
 
                 let mut sb = [0u8; 20];
                 let mut size_arg = String::with_capacity(16);
@@ -465,12 +630,13 @@ impl FfmpegPipe {
                 out_arg.push_str(&path);
                 out_arg.push('\0');
 
-                let mut argv: alloc::vec::Vec<*const c_char> = alloc::vec::Vec::with_capacity(40);
+                let mut argv: alloc::vec::Vec<*const c_char> = alloc::vec::Vec::with_capacity(44);
                 let mut push = |s: &[u8]| argv.push(s.as_ptr().cast::<c_char>());
                 push(b"ffmpeg\0");
                 push(b"-y\0");
                 push(b"-loglevel\0");
                 push(b"error\0");
+                // Input 0: raw BGRA video frames
                 push(b"-f\0");
                 push(b"rawvideo\0");
                 push(b"-pix_fmt\0");
@@ -481,36 +647,20 @@ impl FfmpegPipe {
                 push(fps_arg.as_bytes());
                 push(b"-i\0");
                 push(b"pipe:0\0");
+                // Input 1: live-mixed 48 kHz stereo PCM audio (allows mid-recording mute/unmute!)
+                push(b"-f\0");
+                push(b"s16le\0");
+                push(b"-ar\0");
+                push(b"48000\0");
+                push(b"-ac\0");
+                push(b"2\0");
+                push(b"-i\0");
+                push(b"pipe:3\0");
 
-                // Optional PipeWire/PulseAudio inputs (`-f pulse`).
-                if want_sys_audio {
-                    push(b"-f\0");
-                    push(b"pulse\0");
-                    push(b"-i\0");
-                    push(b"@DEFAULT_MONITOR@\0");
-                }
-                if want_mic {
-                    push(b"-f\0");
-                    push(b"pulse\0");
-                    push(b"-i\0");
-                    push(b"default\0");
-                }
-                if want_sys_audio && want_mic {
-                    push(b"-filter_complex\0");
-                    push(b"[1:a][2:a]amix=inputs=2:duration=shortest[aout]\0");
-                    push(b"-map\0");
-                    push(b"0:v\0");
-                    push(b"-map\0");
-                    push(b"[aout]\0");
-                }
-                if want_sys_audio || want_mic {
-                    push(b"-c:a\0");
-                    push(b"aac\0");
-                    push(b"-b:a\0");
-                    push(b"128k\0");
-                    push(b"-shortest\0");
-                }
-
+                push(b"-map\0");
+                push(b"0:v\0");
+                push(b"-map\0");
+                push(b"1:a\0");
                 push(b"-c:v\0");
                 push(b"libx264\0");
                 push(b"-preset\0");
@@ -519,8 +669,13 @@ impl FfmpegPipe {
                 push(b"zerolatency\0");
                 push(b"-pix_fmt\0");
                 push(b"yuv420p\0");
+                push(b"-c:a\0");
+                push(b"aac\0");
+                push(b"-b:a\0");
+                push(b"128k\0");
                 push(b"-movflags\0");
                 push(b"+faststart\0");
+                push(b"-shortest\0");
                 push(out_arg.as_bytes());
                 argv.push(ptr::null());
 
@@ -528,14 +683,24 @@ impl FfmpegPipe {
                 _exit(127);
             }
             let _ = close(fds[0]);
+            let _ = close(afds[0]);
+            let mut audio = LinuxAudioMixer::new();
+            audio.sync(want_sys_audio, want_mic);
             Some(Self {
                 pid,
                 stdin_fd: fds[1],
+                audio_fd: afds[1],
+                fps: fps.max(1),
+                audio,
                 path,
                 frames: 0,
                 failed: false,
             })
         }
+    }
+
+    fn sync_audio(&mut self, want_sys: bool, want_mic: bool) {
+        self.audio.sync(want_sys, want_mic);
     }
 
     fn push_frame(&mut self, pixels: &[u32]) -> bool {
@@ -545,7 +710,7 @@ impl FfmpegPipe {
         let byte_len = pixels.len() * 4;
         let base = pixels.as_ptr().cast::<u8>();
         let mut written = 0usize;
-        // SAFETY: Writes valid contiguous pixel bytes into ffmpeg stdin pipe.
+        // SAFETY: Writes contiguous video pixels (`pipe:0`) and matching 48kHz PCM (`pipe:3`).
         unsafe {
             while written < byte_len {
                 let n = write(
@@ -558,6 +723,24 @@ impl FfmpegPipe {
                     return false;
                 }
                 written += n as usize;
+            }
+            if self.audio_fd >= 0 {
+                let stereo_frames = (48_000 / self.fps.max(1)) as usize;
+                let pcm = self.audio.next_chunk(stereo_frames);
+                let abytes = pcm.len() * 2;
+                let abase = pcm.as_ptr().cast::<u8>();
+                let mut aw = 0usize;
+                while aw < abytes {
+                    let n = write(
+                        self.audio_fd,
+                        abase.add(aw).cast::<c_void>(),
+                        abytes - aw,
+                    );
+                    if n <= 0 {
+                        break;
+                    }
+                    aw += n as usize;
+                }
             }
         }
         self.frames += 1;
@@ -574,12 +757,17 @@ impl FfmpegPipe {
     }
 
     fn close_and_wait(&mut self) -> bool {
-        if self.stdin_fd >= 0 {
-            // SAFETY: Closes write end so ffmpeg receives EOF and writes MP4 moov atom.
-            unsafe {
+        self.audio.sync(false, false);
+        // SAFETY: Closes both pipes so ffmpeg receives EOF on video & audio and writes moov atom.
+        unsafe {
+            if self.stdin_fd >= 0 {
                 let _ = close(self.stdin_fd);
+                self.stdin_fd = -1;
             }
-            self.stdin_fd = -1;
+            if self.audio_fd >= 0 {
+                let _ = close(self.audio_fd);
+                self.audio_fd = -1;
+            }
         }
         if self.pid > 0 {
             let mut status: c_int = 0;
@@ -640,6 +828,12 @@ impl LinuxEncoder {
         }
     }
 
+    pub(super) fn sync_audio(&mut self, want_sys: bool, want_mic: bool) {
+        if let Self::Mp4(ff) = self {
+            ff.sync_audio(want_sys, want_mic);
+        }
+    }
+
     pub(super) fn push_frame(&mut self, pixels: &[u32], delay_cs: u16, base_no_ext: &str, region: Rect) {
         let fell_back = match self {
             Self::Mp4(ff) => !ff.push_frame(pixels),
@@ -697,8 +891,21 @@ type XCreateWindowFn = unsafe extern "C" fn(
     *mut XSetWindowAttributes,
 ) -> c_ulong;
 type XMapRaisedFn = unsafe extern "C" fn(*mut c_void, c_ulong) -> c_int;
+type XUnmapWindowFn = unsafe extern "C" fn(*mut c_void, c_ulong) -> c_int;
 type XMoveWindowFn = unsafe extern "C" fn(*mut c_void, c_ulong, c_int, c_int) -> c_int;
+type XResizeWindowFn = unsafe extern "C" fn(*mut c_void, c_ulong, c_uint, c_uint) -> c_int;
 type XDestroyWindowFn = unsafe extern "C" fn(*mut c_void, c_ulong) -> c_int;
+type XQueryPointerFn = unsafe extern "C" fn(
+    *mut c_void,
+    c_ulong,
+    *mut c_ulong,
+    *mut c_ulong,
+    *mut c_int,
+    *mut c_int,
+    *mut c_int,
+    *mut c_int,
+    *mut c_uint,
+) -> c_int;
 type XCreateGCFn = unsafe extern "C" fn(*mut c_void, c_ulong, c_ulong, *mut c_void) -> *mut c_void;
 type XFreeGCFn = unsafe extern "C" fn(*mut c_void, *mut c_void) -> c_int;
 type XCreateImageFn = unsafe extern "C" fn(
@@ -729,6 +936,171 @@ type XPendingFn = unsafe extern "C" fn(*mut c_void) -> c_int;
 type XNextEventFn = unsafe extern "C" fn(*mut c_void, *mut XEvent) -> c_int;
 type XFlushFn = unsafe extern "C" fn(*mut c_void) -> c_int;
 type XLookupKeysymFn = unsafe extern "C" fn(*mut XKeyEvent, c_int) -> c_ulong;
+
+/// Non-blocking synthesized click sound player for Linux (`paplay` / `aplay` via double-fork).
+pub(super) struct LinuxClickSound {
+    ready: bool,
+}
+
+impl LinuxClickSound {
+    pub(super) fn new() -> Self {
+        let l = synthesize_click_wav_48k(false);
+        let r = synthesize_click_wav_48k(true);
+        let ok = write_file_bytes("/tmp/rustshot_click_l.wav", &l).is_ok()
+            && write_file_bytes("/tmp/rustshot_click_r.wav", &r).is_ok();
+        Self { ready: ok }
+    }
+
+    pub(super) fn play(&self, is_right: bool) {
+        if !self.ready {
+            return;
+        }
+        let path: &[u8] = if is_right {
+            b"/tmp/rustshot_click_r.wav\0"
+        } else {
+            b"/tmp/rustshot_click_l.wav\0"
+        };
+        // SAFETY: Double-fork detaches child so `paplay`/`aplay` never blocks or leaves zombies.
+        unsafe {
+            let pid = fork();
+            if pid == 0 {
+                let pid2 = fork();
+                if pid2 == 0 {
+                    let argv_pa: [*const c_char; 3] = [
+                        b"paplay\0".as_ptr().cast(),
+                        path.as_ptr().cast(),
+                        ptr::null(),
+                    ];
+                    execvp(argv_pa[0], argv_pa.as_ptr());
+                    let argv_a: [*const c_char; 4] = [
+                        b"aplay\0".as_ptr().cast(),
+                        b"-q\0".as_ptr().cast(),
+                        path.as_ptr().cast(),
+                        ptr::null(),
+                    ];
+                    execvp(argv_a[0], argv_a.as_ptr());
+                    _exit(127);
+                }
+                _exit(0);
+            } else if pid > 0 {
+                let mut st: c_int = 0;
+                let _ = waitpid(pid, &mut st, 0);
+            }
+        }
+    }
+}
+
+impl Drop for LinuxClickSound {
+    fn drop(&mut self) {
+        if self.ready {
+            let _ = std::fs::remove_file("/tmp/rustshot_click_l.wav");
+            let _ = std::fs::remove_file("/tmp/rustshot_click_r.wav");
+        }
+    }
+}
+
+/// Optional X11/XWayland global pointer + button + Ctrl poller for video-only mouse effects on Linux.
+pub(super) struct LinuxPointerPoller {
+    _x11: DynLib,
+    dpy: *mut c_void,
+    root: c_ulong,
+    query: XQueryPointerFn,
+    close: XCloseDisplayFn,
+}
+
+impl LinuxPointerPoller {
+    pub(super) fn try_open() -> Option<Self> {
+        let x11 = DynLib::open_any(&[b"libX11.so.6\0", b"libX11.so\0"]).ok()?;
+        // SAFETY: Standard libX11 connection for `XQueryPointer`.
+        unsafe {
+            let open: XOpenDisplayFn = x11.symbol(b"XOpenDisplay\0").ok()?;
+            let close: XCloseDisplayFn = x11.symbol(b"XCloseDisplay\0").ok()?;
+            let root_fn: XDefaultRootWindowFn = x11.symbol(b"XDefaultRootWindow\0").ok()?;
+            let query: XQueryPointerFn = x11.symbol(b"XQueryPointer\0").ok()?;
+            let dpy = open(ptr::null());
+            if dpy.is_null() {
+                return None;
+            }
+            let root = root_fn(dpy);
+            Some(Self {
+                _x11: x11,
+                dpy,
+                root,
+                query,
+                close,
+            })
+        }
+    }
+
+    pub(super) fn poll_into(
+        &self,
+        rt: &mut MouseFxRuntime,
+        now_us: u64,
+        scale_x_num: i64,
+        scale_x_den: i64,
+        scale_y_num: i64,
+        scale_y_den: i64,
+    ) -> u8 {
+        let mut r_ret: c_ulong = 0;
+        let mut c_ret: c_ulong = 0;
+        let mut rx: c_int = 0;
+        let mut ry: c_int = 0;
+        let mut wx: c_int = 0;
+        let mut wy: c_int = 0;
+        let mut mask: c_uint = 0;
+        // SAFETY: Valid X11 display and root window.
+        let ok = unsafe {
+            (self.query)(
+                self.dpy,
+                self.root,
+                &mut r_ret,
+                &mut c_ret,
+                &mut rx,
+                &mut ry,
+                &mut wx,
+                &mut wy,
+                &mut mask,
+            )
+        };
+        if ok == 0 {
+            return 0;
+        }
+        let px = if scale_x_den > 0 {
+            ((rx as i64) * scale_x_num / scale_x_den) as i32
+        } else {
+            rx
+        };
+        let py = if scale_y_den > 0 {
+            ((ry as i64) * scale_y_num / scale_y_den) as i32
+        } else {
+            ry
+        };
+        let mut btns = 0u8;
+        if (mask & (1 << 8)) != 0 {
+            btns |= MOUSE_BTN_LEFT;
+        }
+        if (mask & (1 << 9)) != 0 {
+            btns |= MOUSE_BTN_MIDDLE;
+        }
+        if (mask & (1 << 10)) != 0 {
+            btns |= MOUSE_BTN_RIGHT;
+        }
+        let ctrl = (mask & (1 << 2)) != 0;
+        rt.update(px, py, btns, ctrl, now_us)
+    }
+}
+
+impl Drop for LinuxPointerPoller {
+    fn drop(&mut self) {
+        if !self.dpy.is_null() {
+            // SAFETY: Valid X11 Display opened in `try_open`.
+            unsafe {
+                let _ = (self.close)(self.dpy);
+            }
+            self.dpy = ptr::null_mut();
+        }
+    }
+}
 
 fn is_wayland_session() -> bool {
     // SAFETY: NUL-terminated env var name.
@@ -864,8 +1236,11 @@ pub fn run_recording_session(
         let x_fd: XConnectionNumberFn = x11.symbol(b"XConnectionNumber\0")?;
         let x_create_win: XCreateWindowFn = x11.symbol(b"XCreateWindow\0")?;
         let x_map_raised: XMapRaisedFn = x11.symbol(b"XMapRaised\0")?;
+        let x_unmap_win: XUnmapWindowFn = x11.symbol(b"XUnmapWindow\0")?;
         let x_move_win: XMoveWindowFn = x11.symbol(b"XMoveWindow\0")?;
+        let x_resize_win: XResizeWindowFn = x11.symbol(b"XResizeWindow\0")?;
         let x_destroy_win: XDestroyWindowFn = x11.symbol(b"XDestroyWindow\0")?;
+        let x_query_ptr: XQueryPointerFn = x11.symbol(b"XQueryPointer\0")?;
         let x_create_gc: XCreateGCFn = x11.symbol(b"XCreateGC\0")?;
         let x_free_gc: XFreeGCFn = x11.symbol(b"XFreeGC\0")?;
         let x_create_img: XCreateImageFn = x11.symbol(b"XCreateImage\0")?;
@@ -956,12 +1331,52 @@ pub fn run_recording_session(
         super::x11::apply_x11_rounded_shape(dpy, bar_win, REC_BAR_W, REC_BAR_H, 8);
         let _ = x_map_raised(dpy, bar_win);
 
-        let mut bar_buf = vec![0xFF18_1A1Fu32; (REC_BAR_W as usize) * (REC_BAR_H as usize)];
+        // Transparent InputOnly drawing catcher over `ui_region` (mapped ONLY while Live Draw is ON).
+        let mut draw_attrs: XSetWindowAttributes = core::mem::zeroed();
+        draw_attrs.override_redirect = 1;
+        draw_attrs.event_mask = BUTTON_PRESS_MASK | BUTTON_RELEASE_MASK | POINTER_MOTION_MASK;
+        let draw_win = x_create_win(
+            dpy,
+            root,
+            ui_region.x,
+            ui_region.y,
+            ui_region.w,
+            ui_region.h,
+            0,
+            0,
+            2, // InputOnly
+            ptr::null_mut(),
+            CW_OVERRIDE_REDIRECT | CW_EVENT_MASK,
+            &mut draw_attrs,
+        );
+        let mut draw_mapped = false;
+
+        let mut bar_buf = vec![0xFF18_1A1Fu32; (REC_BAR_W as usize) * (REC_BAR_MAX_H as usize)];
+        let mut bar_h = REC_BAR_H;
+        let mut fx_rt = MouseFxRuntime::new();
+        let click_sound = LinuxClickSound::new();
         let mut needs_redraw = true;
         let mut dragging: Option<(i32, i32)> = None;
         let fd = x_fd(dpy);
 
         while session.phase != RecordPhase::Finalizing {
+            if session.live_draw.enabled != draw_mapped && draw_win != 0 {
+                if session.live_draw.enabled {
+                    let _ = x_map_raised(dpy, draw_win);
+                    let _ = x_map_raised(dpy, bar_win);
+                } else {
+                    let _ = x_unmap_win(dpy, draw_win);
+                }
+                let _ = x_flush(dpy);
+                draw_mapped = session.live_draw.enabled;
+            }
+            let want_h = session.bar_height();
+            if want_h != bar_h {
+                bar_h = want_h;
+                let _ = x_resize_win(dpy, bar_win, REC_BAR_W, bar_h);
+                super::x11::apply_x11_rounded_shape(dpy, bar_win, REC_BAR_W, bar_h, 8);
+                needs_redraw = true;
+            }
             if needs_redraw {
                 render_rec_bar(&mut bar_buf, &session);
                 let ximg = x_create_img(
@@ -972,12 +1387,12 @@ pub fn run_recording_session(
                     0,
                     bar_buf.as_mut_ptr().cast::<c_char>(),
                     REC_BAR_W,
-                    REC_BAR_H,
+                    bar_h,
                     32,
                     (REC_BAR_W * 4) as c_int,
                 );
                 if !ximg.is_null() {
-                    let _ = x_put_img(dpy, bar_win, gc, ximg, 0, 0, 0, 0, REC_BAR_W, REC_BAR_H);
+                    let _ = x_put_img(dpy, bar_win, gc, ximg, 0, 0, 0, 0, REC_BAR_W, bar_h);
                     (*ximg).data = ptr::null_mut();
                     if let Some(destroy) = (*ximg).f_destroy_image {
                         let _ = destroy(ximg);
@@ -1012,6 +1427,53 @@ pub fn run_recording_session(
             }
 
             let now = monotonic_micros();
+            if session.phase == RecordPhase::Recording && session.mouse_fx.any_enabled() {
+                let mut r_ret: c_ulong = 0;
+                let mut c_ret: c_ulong = 0;
+                let mut rx: c_int = 0;
+                let mut ry: c_int = 0;
+                let mut wx: c_int = 0;
+                let mut wy: c_int = 0;
+                let mut mask: c_uint = 0;
+                if x_query_ptr(
+                    dpy,
+                    root,
+                    &mut r_ret,
+                    &mut c_ret,
+                    &mut rx,
+                    &mut ry,
+                    &mut wx,
+                    &mut wy,
+                    &mut mask,
+                ) != 0
+                {
+                    let px = if desktop.w > 0 {
+                        ((rx as i64) * (canvas.w as i64) / (desktop.w as i64)) as i32
+                    } else {
+                        rx
+                    };
+                    let py = if desktop.h > 0 {
+                        ((ry as i64) * (canvas.h as i64) / (desktop.h as i64)) as i32
+                    } else {
+                        ry
+                    };
+                    let mut btns = 0u8;
+                    if (mask & (1 << 8)) != 0 {
+                        btns |= MOUSE_BTN_LEFT;
+                    }
+                    if (mask & (1 << 9)) != 0 {
+                        btns |= MOUSE_BTN_MIDDLE;
+                    }
+                    if (mask & (1 << 10)) != 0 {
+                        btns |= MOUSE_BTN_RIGHT;
+                    }
+                    let ctrl = (mask & (1 << 2)) != 0;
+                    let newly = fx_rt.update(px, py, btns, ctrl, now);
+                    if newly != 0 && session.mouse_fx.click_sound {
+                        click_sound.play((newly & MOUSE_BTN_RIGHT) != 0);
+                    }
+                }
+            }
             if let Some(ref mut pw) = pw_reader {
                 pw.drain_latest();
                 if pw.eof && !pw.has_frame {
@@ -1019,7 +1481,7 @@ pub fn run_recording_session(
                 }
             }
             if session.tick(now) {
-                let captured_pixels: Option<alloc::vec::Vec<u32>> = if let Some(ref mut pw) = pw_reader {
+                let mut captured_pixels: Option<alloc::vec::Vec<u32>> = if let Some(ref mut pw) = pw_reader {
                     pw.drain_latest();
                     if pw.has_frame {
                         Some(pw.latest.clone())
@@ -1031,7 +1493,21 @@ pub fn run_recording_session(
                         .ok()
                         .map(|f| f.pixels.into_vec())
                 };
-                if let (Some(pixels), Some(ref mut e)) = (captured_pixels, &mut enc) {
+                if let (Some(ref mut pixels), Some(ref mut e)) = (&mut captured_pixels, &mut enc) {
+                    session.live_draw.render_on_frame(pixels, region.w, region.h);
+                    // On Linux, spotlight, large cursor, click ripples, mouse HUD, and magnifier
+                    // are composited strictly into the recorded video frames.
+                    render_mouse_effects_on_frame(
+                        pixels,
+                        region.w,
+                        region.h,
+                        region.x,
+                        region.y,
+                        &session.mouse_fx,
+                        &fx_rt,
+                        now,
+                        true,
+                    );
                     let dt_us = session.elapsed_us.saturating_sub(last_frame_elapsed_us);
                     last_frame_elapsed_us = session.elapsed_us;
                     match e.actual_format() {
@@ -1040,7 +1516,7 @@ pub fn run_recording_session(
                             let repeats = ((dt_us + interval / 2) / interval).clamp(1, 30);
                             for _ in 0..repeats {
                                 e.push_frame(
-                                    &pixels,
+                                    pixels,
                                     session.gif_delay_cs(),
                                     output_base_no_ext,
                                     region,
@@ -1052,7 +1528,7 @@ pub fn run_recording_session(
                         }
                         RecordFormat::Gif => {
                             let delay_cs = ((dt_us + 5_000) / 10_000).clamp(2, 500) as u16;
-                            e.push_frame(&pixels, delay_cs, output_base_no_ext, region);
+                            e.push_frame(pixels, delay_cs, output_base_no_ext, region);
                         }
                     }
                     session.format = e.actual_format();
@@ -1067,7 +1543,19 @@ pub fn run_recording_session(
                     EV_EXPOSE => needs_redraw = true,
                     EV_MOTION_NOTIFY => {
                         let m = ev.motion;
-                        if let Some((ox, oy)) = dragging {
+                        if m.window == draw_win && session.live_draw.drawing {
+                            let sx = if ui_region.w > 0 {
+                                ((m.x as i64) * (region.w as i64) / (ui_region.w as i64)) as i32
+                            } else {
+                                m.x
+                            };
+                            let sy = if ui_region.h > 0 {
+                                ((m.y as i64) * (region.h as i64) / (ui_region.h as i64)) as i32
+                            } else {
+                                m.y
+                            };
+                            session.live_draw.update_stroke(sx, sy);
+                        } else if let Some((ox, oy)) = dragging {
                             let _ = x_move_win(dpy, bar_win, m.x_root - ox, m.y_root - oy);
                             let _ = x_flush(dpy);
                         } else if session.handle_mouse_move(m.x, m.y) {
@@ -1076,58 +1564,87 @@ pub fn run_recording_session(
                     }
                     EV_BUTTON_PRESS => {
                         let b = ev.button;
-                        if b.button == 1 {
-                            match RecordSessionState::hit_test(b.x, b.y) {
-                                RecBarHit::Drag => dragging = Some((b.x, b.y)),
-                                RecBarHit::ToggleFormat => {
-                                    session.toggle_format();
-                                    if session.phase != RecordPhase::Idle {
-                                        pw_reader = None;
-                                        enc = None;
-                                        start_enc(
-                                            &mut session,
-                                            &mut enc,
-                                            &mut pw_reader,
-                                            &mut last_frame_elapsed_us,
-                                            canvas,
-                                        );
+                        if b.window == draw_win && b.button == 1 && session.live_draw.enabled {
+                            let sx = if ui_region.w > 0 {
+                                ((b.x as i64) * (region.w as i64) / (ui_region.w as i64)) as i32
+                            } else {
+                                b.x
+                            };
+                            let sy = if ui_region.h > 0 {
+                                ((b.y as i64) * (region.h as i64) / (ui_region.h as i64)) as i32
+                            } else {
+                                b.y
+                            };
+                            session.live_draw.begin_stroke(sx, sy);
+                        } else if b.button == 1 {
+                            let hit = session.hit_test_for(b.x, b.y);
+                            if session.apply_fx_click(hit) {
+                                needs_redraw = true;
+                            } else {
+                                match hit {
+                                    RecBarHit::Drag => dragging = Some((b.x, b.y)),
+                                    RecBarHit::ToggleFormat => {
+                                        session.toggle_format();
+                                        if session.phase != RecordPhase::Idle {
+                                            pw_reader = None;
+                                            enc = None;
+                                            start_enc(
+                                                &mut session,
+                                                &mut enc,
+                                                &mut pw_reader,
+                                                &mut last_frame_elapsed_us,
+                                                canvas,
+                                            );
+                                        }
+                                        needs_redraw = true;
                                     }
-                                    needs_redraw = true;
-                                }
-                                RecBarHit::ToggleSystemAudio => {
-                                    if session.phase == RecordPhase::Idle {
+                                    RecBarHit::ToggleSystemAudio => {
                                         session.toggle_system_audio();
+                                        if let Some(ref mut e) = enc {
+                                            e.sync_audio(
+                                                session.capture_system_audio,
+                                                session.capture_mic,
+                                            );
+                                        }
                                         needs_redraw = true;
                                     }
-                                }
-                                RecBarHit::ToggleMic => {
-                                    if session.phase == RecordPhase::Idle {
+                                    RecBarHit::ToggleMic => {
                                         session.toggle_mic();
+                                        if let Some(ref mut e) = enc {
+                                            e.sync_audio(
+                                                session.capture_system_audio,
+                                                session.capture_mic,
+                                            );
+                                        }
                                         needs_redraw = true;
                                     }
-                                }
-                                RecBarHit::PauseResume => {
-                                    if session.phase == RecordPhase::Idle {
-                                        start_enc(
-                                            &mut session,
-                                            &mut enc,
-                                            &mut pw_reader,
-                                            &mut last_frame_elapsed_us,
-                                            canvas,
-                                        );
-                                    } else {
-                                        session.toggle_pause(monotonic_micros());
+                                    RecBarHit::PauseResume => {
+                                        if session.phase == RecordPhase::Idle {
+                                            start_enc(
+                                                &mut session,
+                                                &mut enc,
+                                                &mut pw_reader,
+                                                &mut last_frame_elapsed_us,
+                                                canvas,
+                                            );
+                                        } else {
+                                            session.toggle_pause(monotonic_micros());
+                                        }
+                                        needs_redraw = true;
                                     }
-                                    needs_redraw = true;
-                                }
-                                RecBarHit::Stop => {
-                                    session.request_stop();
-                                    break;
+                                    RecBarHit::Stop => {
+                                        session.request_stop();
+                                        break;
+                                    }
+                                    _ => {}
                                 }
                             }
                         }
                     }
-                    EV_BUTTON_RELEASE => dragging = None,
+                    EV_BUTTON_RELEASE => {
+                        dragging = None;
+                        session.live_draw.end_stroke();
+                    }
                     EV_KEY_PRESS => {
                         let mut k = ev.key;
                         let sym = x_lookup_ks(&mut k, 0);
@@ -1154,6 +1671,9 @@ pub fn run_recording_session(
 
         if !gc.is_null() {
             let _ = x_free_gc(dpy, gc);
+        }
+        if draw_win != 0 {
+            let _ = x_destroy_win(dpy, draw_win);
         }
         let _ = x_destroy_win(dpy, bar_win);
         for swin in strip_wins {

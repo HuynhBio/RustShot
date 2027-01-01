@@ -20,7 +20,7 @@ RustShot được thiết kế để thay thế các công cụ chụp màn hìn
 
 | Tiêu chí | Mục tiêu thiết kế | Thực đo hiện tại |
 | :--- | :--- | :--- |
-| **Kích thước file thực thi (`release-min`)** | `< 450 KB` (mục tiêu sâu `150–250 KB`) | **`166 KB`** (`169,984 bytes`) |
+| **Kích thước file thực thi (`release-min`)** | `< 450 KB` (mục tiêu sâu `150–250 KB`) | **`213.5 KB`** (`218,624 bytes`) |
 | **RAM khi không hoạt động (Idle)** | `0 MB` (chạy theo yêu cầu, thoát ngay sau khi xong) | **`0 MB`** |
 | **CPU khi chờ thao tác (Idle)** | `0.0%` (100% Event-Driven, không vòng lặp 60/144Hz) | **`0.0%`** |
 | **RAM khi chụp/chỉnh sửa 1080p** | `< 14 MB` (Single-Buffer + Dirty-Rect) | **`< 14 MB`** |
@@ -54,20 +54,24 @@ RustShot/
 - **Chọn vùng (Region):** Kéo thả vùng tùy ý, hỗ trợ tinh chỉnh chính xác từng pixel bằng phím mũi tên.
 - **Chụp 1 cửa sổ (Window):** Tự động nhận diện và bám khung cửa sổ khi rê chuột trong giao diện chụp, hoặc chụp tức thì cửa sổ đang focus bằng lệnh `RustShot window`.
 - **Toàn màn hình & Đa màn hình:** Hỗ trợ chụp toàn bộ màn hình ảo (`full` hoặc `Ctrl+A`), chụp riêng từng màn hình (`screen [số]`), xử lý chuẩn tọa độ âm (màn hình đặt bên trái/trên màn hình chính) và tỷ lệ **HiDPI**.
-- **Lưu nhanh & Lưu thành (Save As):** Hỗ trợ xuất PNG chuẩn xác qua WIC (Windows) và `libpng` (Linux), sao chép thẳng vào Clipboard (`Ctrl+C`), xuất luồng PNG thô ra `stdout` (`-r`) để ghép pipeline, hoặc ghim ảnh nổi lên trên mọi cửa sổ (**Pin**).
+- **Chụp cuộn trang dài (Scrolling Capture):** Nút **Chụp cuộn** ngay trên thanh công cụ — tự cuộn (Auto-Scroll) hoặc cuộn tay ghép trang web, tài liệu, đoạn chat dài thành 1 ảnh PNG duy nhất; tự động loại trùng thanh Header/Footer cố định và dừng khi chạm đáy trang.
+- **Lưu nhanh, Lưu thành & Ghim đối chiếu (Pin):** Hỗ trợ xuất PNG chuẩn xác qua WIC (Windows) và `libpng` (Linux), sao chép thẳng vào Clipboard (`Ctrl+C`), xuất luồng PNG thô ra `stdout` (`-r`), hoặc **Ghim ảnh nổi (Pin / `Ctrl+P`)** luôn nổi trên mọi ứng dụng kèm viền cam `1px`, phóng to/thu nhỏ (`25%–400%`), chỉnh **độ trong suốt (`Ctrl + Cuộn chuột`, `25%–100%`)** để đặt đè đối chiếu thông tin, và đặt lại nhanh `100%` (bấm đúp / `0` / `R`).
 
 ### Bộ công cụ chú thích sắc nét (SDF Anti-Aliased)
-- **Đầy đủ công cụ vẽ:** Bút chì (Pencil), Đường thẳng (Line), Mũi tên (Arrow), Hình chữ nhật rỗng & đặc, Hình tròn/Elip, Bút dạ quang trong suốt (Highlight/Marker — nhìn rõ chữ bên dưới), Che mờ **Pixelate** & **Box Blur**, Đánh số thứ tự tự động (**Counter**).
+- **Đầy đủ công cụ vẽ:** Bút chì (Pencil), Đường thẳng (Line), Mũi tên (Arrow), **Mũi tên đo kích thước `|<-- 1200 mm -->|`** (Dimension Arrow, giữ `Ctrl` khóa góc 45°/90°), Hình chữ nhật rỗng & đặc, Hình tròn/Elip, Bút dạ quang trong suốt (Highlight/Marker — nhìn rõ chữ bên dưới), **Che mờ / Redact** (Pixelate & Box Blur cho SĐT, email, địa chỉ), Đánh số thứ tự tự động (**Counter**).
+- **Gõ ghi chú liền tay sau khi vẽ:** Vẽ xong **Mũi tên**, **Khung chữ nhật** hoặc **Mũi tên đo kích thước** là có thể gõ ngay lời ghi chú / số đo tiếng Việt UTF-8 mà không cần đổi sang công cụ Chữ.
+- **Dời, Xoay, Sửa, Xoá & Hoàn tác hình đã vẽ:** Ở chế độ Chọn (`Select`), bấm chọn bất kỳ hình đã vẽ nào để **kéo dời**, **kéo 2 chấm đầu/cuối để chỉnh kích thước/hướng**, **xoay `±15°`** (`R` / `Shift+R`), **đổi màu trực tiếp**, **sửa lại chữ** (bấm lần 2 / `Enter`), **xóa** (`Delete` / `Backspace`), và **Undo/Redo** (`Ctrl+Z` / `Ctrl+Shift+Z`).
 - **Công cụ Văn bản (Text) đầy đủ:** Hỗ trợ gõ tiếng Việt (UTF-8), con trỏ nhập liệu rõ ràng, tùy chọn họ font (**Sans / Serif / Mono**), cỡ chữ, **Chữ đậm (Bold)** và *Chữ nghiêng (Italic)*.
 - **Bảng chọn màu HSV 16.7 triệu màu:** Chọn màu linh hoạt cho bút vẽ, dạ quang, hình khối và văn bản; có nút xác nhận thoát nhanh.
 - **Con trỏ thông minh:** Tự đổi biểu tượng con trỏ theo công cụ (bút vẽ, bút dạ quang, chữ thập...), hiển thị vòng tròn vùng cọ và nhãn kích thước nét vẽ (`px`) trực tiếp bên con trỏ.
-- **Hoàn tác / Làm lại không giới hạn:** `Ctrl+Z` / `Ctrl+Y` với bộ nhớ nhẹ (chỉ lưu vector chú thích, không nhân bản toàn bộ ảnh màn hình).
 - **Tải nhanh lên Imgur:** Tích hợp tải ảnh lên Imgur và tự copy liên kết vào Clipboard.
 
-### Quay màn hình (MP4 phần cứng & GIF tích hợp + Âm thanh)
+### Quay màn hình (MP4 phần cứng & GIF tích hợp + Âm thanh + Hiệu ứng chuột + Vẽ trực tiếp)
 - **Khung viền Click-Through:** Sau khi chọn vùng và bấm nút **Quay (Record)**, lớp phủ đóng băng biến mất và chuyển thành khung viền cam `#EA580C` vẽ **bên ngoài** vùng quay — mọi thao tác chuột bên trong đi xuyên qua bình thường và khung viền không bao giờ dính vào video.
 - **Thanh điều khiển nổi (Mini Control Bar):**
-  - Ở trạng thái chờ (`READY`): cho phép chọn định dạng **`MP4`** hoặc **`GIF`**, bật/tắt **Âm thanh hệ thống (Loa)** và **Micro** (mặc định tắt) trước khi bấm bắt đầu quay (`Play` / `Space` / `Enter`).
+  - Chọn định dạng **`MP4`** hoặc **`GIF`**, bật/tắt **Âm thanh máy tính (Loa)** và **Micro** **bất cứ lúc nào** (trước khi quay, giữa lúc đang quay, hoặc lúc tạm dừng — không cần khởi động lại phiên quay).
+  - **6 Hiệu ứng chuột** mở sẵn dưới nút Con trỏ khi bắt đầu quay (bấm nút Con trỏ để cất/mở lại, tất cả mặc định tắt): **Làm nổi con trỏ** (vòng sáng), **Con trỏ to dễ thấy** (Mũi tên / Bàn tay chỉ, 6 màu — Windows thay trực tiếp con trỏ máy tới khi quay xong; Linux chỉ hiện trong video), **Làm nổi cú nhấp** (vòng sóng lan tỏa), **Hình con chuột HUD** (sáng nút đang nhấp), **Tiếng nhấp chuột** (tổng hợp PCM 48 kHz), và **Kính lúp** (giữ `Ctrl` phóng to `2×` quanh con trỏ, ngắm xong nhả `Ctrl` rồi nhấp).
+  - **Vẽ & Làm mờ trực tiếp ngay khi đang quay:** Bấm nút **Bút vẽ** để vẽ tự do (`PEN`), mũi tên (`ARR`), khung (`BOX`) hoặc **làm mờ che SĐT/email/địa chỉ (`BLR`)** trực tiếp lên video đang quay (4 màu, `UNDO`, `CLR`).
   - Khi đang quay: hiển thị bộ đếm `MM:SS`, nút **Tạm dừng / Tiếp tục (Pause/Resume)** và **Dừng & Lưu (Stop / Esc)**.
 - **Mã hóa tối ưu theo nền tảng:**
   - **Windows:** Quay **MP4 (H.264)** tăng tốc phần cứng qua **Windows Media Foundation** (`IMFSinkWriter` + NV12); thu âm **WASAPI Loopback** (âm thanh hệ thống) + **WASAPI Capture** (Micro), trộn PCM stereo 48 kHz và mã hóa **AAC 128 kbps** với bộ đồng bộ PTS chống lệch tiếng khi Pause/Resume.

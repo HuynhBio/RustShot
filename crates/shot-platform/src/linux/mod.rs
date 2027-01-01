@@ -10,6 +10,7 @@ pub mod pin;
 pub mod png;
 pub mod portal;
 pub mod record;
+pub mod scroll;
 pub mod settings;
 pub mod ui_wayland;
 pub mod wayland;
@@ -361,6 +362,17 @@ impl PlatformBackend for LinuxBackend {
                 initial_format,
                 fps,
             );
+        }
+        Err(err::ERR_NO_DISPLAY)
+    }
+
+    fn run_scroll_capture(
+        &mut self,
+        region_virtual: Rect,
+        canvas_size: (u32, u32),
+    ) -> Result<Option<RawImage>, i32> {
+        if has_env(b"DISPLAY\0") {
+            return scroll::run_scroll_capture(region_virtual, canvas_size);
         }
         Err(err::ERR_NO_DISPLAY)
     }

@@ -12,6 +12,7 @@ use alloc::string::String;
 use core::ffi::{c_char, c_int, c_short, c_uint, c_ulong, c_void};
 use core::ptr;
 
+use shot_core::mouse_fx::{render_mouse_effects_on_frame, MouseFxRuntime, MOUSE_BTN_RIGHT};
 use shot_core::raster::apply_rounded_window_mask_premul;
 use shot_core::rec_ui::{
     align_even_rect, render_rec_bar, RecBarHit, RecordFormat, RecordPhase, RecordSessionState,
@@ -24,7 +25,9 @@ use shot_core::{err, AppConfig, RawImage, Rect};
 
 use super::dl::DynLib;
 use super::io::monotonic_micros;
-use super::record::{capture_record_frame, LinuxEncoder, PipeWireFrameReader};
+use super::record::{
+    capture_record_frame, LinuxClickSound, LinuxEncoder, LinuxPointerPoller, PipeWireFrameReader,
+};
 use super::settings::{composite_labels_freetype, pick_folder_linux};
 
 const POLLIN: c_short = 0x0001;
@@ -847,6 +850,9 @@ struct WlPinCtx {
     base_w: u32,
     base_h: u32,
     zoom_pct: u32,
+    opacity_pct: u32,
+    mods_dep: u32,
+    needs_redraw: bool,
     configured: bool,
     seat_caps: u32,
     running: bool,
@@ -881,6 +887,19 @@ unsafe extern "C" fn pin_ptr_button(d: *mut c_void, _p: *mut c_void, serial: u32
 unsafe extern "C" fn pin_ptr_axis(d: *mut c_void, _p: *mut c_void, _t: u32, axis: u32, val: i32) {
     if axis != 0 || val == 0 { return; }
     let ctx = &mut *(d.cast::<WlPinCtx>());
+    if (ctx.mods_dep & 4) != 0 {
+        // `Ctrl + Wheel` adjusts opacity (25%–100%) for transparent comparison.
+        let next_op = if val < 0 {
+            (ctx.opacity_pct + 10).min(100)
+        } else {
+            ctx.opacity_pct.saturating_sub(10).max(25)
+        };
+        if next_op != ctx.opacity_pct {
+            ctx.opacity_pct = next_op;
+            ctx.needs_redraw = true;
+        }
+        return;
+    }
     if ctx.viewport.is_null() { return; }
     ctx.zoom_pct = if val < 0 {
         (ctx.zoom_pct + 10).min(400)
@@ -892,10 +911,22 @@ unsafe extern "C" fn pin_ptr_axis(d: *mut c_void, _p: *mut c_void, _t: u32, axis
     let _ = (ctx.marshal)(ctx.viewport, 2, ptr::null(), 1, 0, dw, dh);
     let _ = (ctx.marshal)(ctx.surface, 6, ptr::null(), 1, 0);
 }
-unsafe extern "C" fn pin_kb_mods(_d: *mut c_void, _k: *mut c_void, _s: u32, _dp: u32, _l: u32, _lo: u32, _g: u32) {}
+unsafe extern "C" fn pin_kb_mods(d: *mut c_void, _k: *mut c_void, _s: u32, dp: u32, _l: u32, _lo: u32, _g: u32) {
+    (*(d.cast::<WlPinCtx>())).mods_dep = dp;
+}
 unsafe extern "C" fn pin_kb_key(d: *mut c_void, _k: *mut c_void, _s: u32, _t: u32, key: u32, st: u32) {
-    if st == 1 && key == 1 {
-        (*(d.cast::<WlPinCtx>())).running = false;
+    if st != 1 { return; }
+    let ctx = &mut *(d.cast::<WlPinCtx>());
+    if key == 1 {
+        ctx.running = false;
+    } else if key == 11 || key == 19 {
+        // `0` (evdev 11) or `R` (evdev 19) resets zoom & opacity to 100%.
+        ctx.zoom_pct = 100;
+        ctx.opacity_pct = 100;
+        ctx.needs_redraw = true;
+        if !ctx.viewport.is_null() {
+            let _ = (ctx.marshal)(ctx.viewport, 2, ptr::null(), 1, 0, ctx.base_w as i32, ctx.base_h as i32);
+        }
     }
 }
 
@@ -973,6 +1004,7 @@ pub fn open_pin_window_wayland(img: &RawImage) -> Result<(), i32> {
         let mut ctx = WlPinCtx {
             marshal, seat, xdg_tl: ptr::null_mut(), viewport, surface,
             base_w: img.width, base_h: img.height, zoom_pct: 100,
+            opacity_pct: 100, mods_dep: 0, needs_redraw: true,
             configured: false, seat_caps: 0, running: true,
         };
         let ctx_ptr = (&mut ctx as *mut WlPinCtx).cast::<c_void>();
@@ -1028,16 +1060,35 @@ pub fn open_pin_window_wayland(img: &RawImage) -> Result<(), i32> {
         let mut out_res = Err(err::ERR_UNSUPPORTED);
         if ctx.configured {
             if let Some(mut shm_buf) = ShmBuf::create(shm, img.width, img.height, pool_iface, buf_iface, marshal, destroy) {
-                shm_buf.pixels_mut().copy_from_slice(&img.pixels);
-                let _ = marshal(surface, 1, ptr::null(), 1, 0, shm_buf.buffer, 0i32, 0i32);
-                let _ = marshal(surface, 2, ptr::null(), 1, 0, 0i32, 0i32, img.width as i32, img.height as i32);
-                let _ = marshal(surface, 6, ptr::null(), 1, 0);
-                let _ = flush(display);
-
                 let fd = get_fd(display);
                 while ctx.running {
                     let _ = dispatch_pending(display);
                     if !ctx.running { break; }
+                    if ctx.needs_redraw {
+                        let dst = shm_buf.pixels_mut();
+                        let a = ((ctx.opacity_pct * 255) / 100).clamp(64, 255);
+                        let w = img.width as usize;
+                        let h = img.height as usize;
+                        for y in 0..h {
+                            let row = y * w;
+                            for x in 0..w {
+                                let is_border = y == 0 || y + 1 == h || x == 0 || x + 1 == w;
+                                let src = if is_border { COL_ORANGE_ARGB } else { img.pixels[row + x] };
+                                if a == 255 {
+                                    dst[row + x] = src | 0xFF00_0000;
+                                } else {
+                                    let pr = (((src >> 16) & 0xFF) * a + 127) / 255;
+                                    let pg = (((src >> 8) & 0xFF) * a + 127) / 255;
+                                    let pb = ((src & 0xFF) * a + 127) / 255;
+                                    dst[row + x] = (a << 24) | (pr << 16) | (pg << 8) | pb;
+                                }
+                            }
+                        }
+                        let _ = marshal(surface, 1, ptr::null(), 1, 0, shm_buf.buffer, 0i32, 0i32);
+                        let _ = marshal(surface, 2, ptr::null(), 1, 0, 0i32, 0i32, img.width as i32, img.height as i32);
+                        let _ = marshal(surface, 6, ptr::null(), 1, 0);
+                        ctx.needs_redraw = false;
+                    }
                     let _ = flush(display);
                     let mut pfd = PollFd { fd, events: POLLIN, revents: 0 };
                     if poll(&mut pfd, 1, -1) < 0 || dispatch(display) < 0 { break; }
@@ -1129,7 +1180,12 @@ unsafe extern "C" fn rec_ptr_motion(d: *mut c_void, _p: *mut c_void, _t: u32, sx
 unsafe extern "C" fn rec_ptr_button(d: *mut c_void, _p: *mut c_void, serial: u32, _t: u32, btn: u32, st: u32) {
     if btn != BTN_LEFT || st != 1 { return; }
     let ctx = &mut *(d.cast::<WlRecCtx>());
-    match RecordSessionState::hit_test(ctx.ptr_x, ctx.ptr_y) {
+    let hit = ctx.session.hit_test_for(ctx.ptr_x, ctx.ptr_y);
+    if ctx.session.apply_fx_click(hit) {
+        ctx.needs_redraw = true;
+        return;
+    }
+    match hit {
         RecBarHit::Drag => {
             if !ctx.bar_xdg_tl.is_null() {
                 let _ = (ctx.marshal)(ctx.bar_xdg_tl, 5, ptr::null(), 1, 0, ctx.seat, serial);
@@ -1143,16 +1199,12 @@ unsafe extern "C" fn rec_ptr_button(d: *mut c_void, _p: *mut c_void, serial: u32
             ctx.needs_redraw = true;
         }
         RecBarHit::ToggleSystemAudio => {
-            if ctx.session.phase == RecordPhase::Idle {
-                ctx.session.toggle_system_audio();
-                ctx.needs_redraw = true;
-            }
+            ctx.session.toggle_system_audio();
+            ctx.needs_redraw = true;
         }
         RecBarHit::ToggleMic => {
-            if ctx.session.phase == RecordPhase::Idle {
-                ctx.session.toggle_mic();
-                ctx.needs_redraw = true;
-            }
+            ctx.session.toggle_mic();
+            ctx.needs_redraw = true;
         }
         RecBarHit::PauseResume => {
             if ctx.session.phase == RecordPhase::Idle {
@@ -1165,6 +1217,7 @@ unsafe extern "C" fn rec_ptr_button(d: *mut c_void, _p: *mut c_void, serial: u32
         RecBarHit::Stop => {
             ctx.session.request_stop();
         }
+        _ => {}
     }
 }
 unsafe extern "C" fn rec_kb_mods(_d: *mut c_void, _k: *mut c_void, _s: u32, _dp: u32, _l: u32, _lo: u32, _g: u32) {}
@@ -1439,6 +1492,10 @@ pub fn run_recording_session_wayland(
         let mut out_res = Err(err::ERR_UNSUPPORTED);
         if ctx.bar_configured {
             if let Some(mut bar_shm) = ShmBuf::create(shm, REC_BAR_W, REC_BAR_H, pool_iface, buf_iface, marshal, destroy) {
+                let mut bar_h = REC_BAR_H;
+                let mut fx_rt = MouseFxRuntime::new();
+                let ptr_poller = LinuxPointerPoller::try_open();
+                let click_sound = LinuxClickSound::new();
                 let wl_fd = get_fd(display);
                 while ctx.session.phase != RecordPhase::Finalizing {
                     let _ = dispatch_pending(display);
@@ -1456,12 +1513,27 @@ pub fn run_recording_session_wayland(
                         ctx.needs_redraw = true;
                     }
 
+                    let want_h = ctx.session.bar_height();
+                    if want_h != bar_h {
+                        if let Some(new_shm) = ShmBuf::create(shm, REC_BAR_W, want_h, pool_iface, buf_iface, marshal, destroy) {
+                            bar_shm = new_shm;
+                            bar_h = want_h;
+                            if !bar_ls.is_null() {
+                                let _ = marshal(bar_ls, 0, ptr::null(), 1, 0, REC_BAR_W, bar_h);
+                            }
+                            ctx.needs_redraw = true;
+                        }
+                    }
+
+                    if let Some(ref mut e) = enc {
+                        e.sync_audio(ctx.session.capture_system_audio, ctx.session.capture_mic);
+                    }
                     if ctx.needs_redraw {
                         let px = bar_shm.pixels_mut();
                         render_rec_bar(px, &ctx.session);
-                        apply_rounded_window_mask_premul(px, REC_BAR_W, REC_BAR_H, 8.0);
+                        apply_rounded_window_mask_premul(px, REC_BAR_W, bar_h, 8.0);
                         let _ = marshal(bar_surface, 1, ptr::null(), 1, 0, bar_shm.buffer, 0i32, 0i32);
-                        let _ = marshal(bar_surface, 2, ptr::null(), 1, 0, 0i32, 0i32, REC_BAR_W as i32, REC_BAR_H as i32);
+                        let _ = marshal(bar_surface, 2, ptr::null(), 1, 0, 0i32, 0i32, REC_BAR_W as i32, bar_h as i32);
                         let _ = marshal(bar_surface, 6, ptr::null(), 1, 0);
                         let _ = flush(display);
                         ctx.needs_redraw = false;
@@ -1483,6 +1555,14 @@ pub fn run_recording_session_wayland(
                     }
 
                     let now = monotonic_micros();
+                    if ctx.session.phase == RecordPhase::Recording && ctx.session.mouse_fx.any_enabled() {
+                        if let Some(ref poller) = ptr_poller {
+                            let newly = poller.poll_into(&mut fx_rt, now, 1, 1, 1, 1);
+                            if newly != 0 && ctx.session.mouse_fx.click_sound {
+                                click_sound.play((newly & MOUSE_BTN_RIGHT) != 0);
+                            }
+                        }
+                    }
                     if let Some(ref mut pw) = pw_reader {
                         pw.drain_latest();
                         if pw.eof && !pw.has_frame {
@@ -1490,13 +1570,25 @@ pub fn run_recording_session_wayland(
                         }
                     }
                     if ctx.session.tick(now) {
-                        let captured: Option<alloc::vec::Vec<u32>> = if let Some(ref mut pw) = pw_reader {
+                        let mut captured: Option<alloc::vec::Vec<u32>> = if let Some(ref mut pw) = pw_reader {
                             pw.drain_latest();
                             if pw.has_frame { Some(pw.latest.clone()) } else { None }
                         } else {
                             capture_record_frame(region, true).ok().map(|f| f.pixels.into_vec())
                         };
-                        if let (Some(pixels), Some(ref mut e)) = (captured, &mut enc) {
+                        if let (Some(ref mut pixels), Some(ref mut e)) = (&mut captured, &mut enc) {
+                            ctx.session.live_draw.render_on_frame(pixels, region.w, region.h);
+                            render_mouse_effects_on_frame(
+                                pixels,
+                                region.w,
+                                region.h,
+                                region.x,
+                                region.y,
+                                &ctx.session.mouse_fx,
+                                &fx_rt,
+                                now,
+                                true,
+                            );
                             let dt_us = ctx.session.elapsed_us.saturating_sub(last_frame_elapsed_us);
                             last_frame_elapsed_us = ctx.session.elapsed_us;
                             match e.actual_format() {
@@ -1504,13 +1596,13 @@ pub fn run_recording_session_wayland(
                                     let interval = ctx.session.frame_interval_us().max(1);
                                     let repeats = ((dt_us + interval / 2) / interval).clamp(1, 30);
                                     for _ in 0..repeats {
-                                        e.push_frame(&pixels, ctx.session.gif_delay_cs(), output_base_no_ext, region);
+                                        e.push_frame(pixels, ctx.session.gif_delay_cs(), output_base_no_ext, region);
                                         if e.actual_format() != RecordFormat::Mp4 { break; }
                                     }
                                 }
                                 RecordFormat::Gif => {
                                     let delay_cs = ((dt_us + 5_000) / 10_000).clamp(2, 500) as u16;
-                                    e.push_frame(&pixels, delay_cs, output_base_no_ext, region);
+                                    e.push_frame(pixels, delay_cs, output_base_no_ext, region);
                                 }
                             }
                             ctx.session.format = e.actual_format();

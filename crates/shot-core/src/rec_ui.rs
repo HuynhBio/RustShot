@@ -2,15 +2,186 @@
 //!
 //! Pure `#![no_std]` + `alloc`, zero OS dependencies.
 
+use crate::annotation::{Annotation, AnnotationStore, ToolKind};
+use crate::mouse_fx::{CursorShape, MouseFxConfig, LARGE_CURSOR_COLORS};
 use crate::raster::{
-    draw_capsule_aa, draw_circle_fill_aa, draw_rounded_rect_fill_aa, draw_rounded_rect_stroke_aa,
+    draw_capsule_aa, draw_circle_fill_aa, draw_circle_ring_aa, draw_rounded_rect_fill_aa,
+    draw_rounded_rect_stroke_aa, render_annotations_band,
 };
 use crate::toolbar::draw_ascii_5x7;
 use crate::{theme, Rect};
 
 /// Mini control bar logical dimensions at `dpi_scale = 1.0`.
-pub const REC_BAR_W: u32 = 268;
+pub const REC_BAR_W: u32 = 328;
 pub const REC_BAR_H: u32 = 34;
+pub const REC_BAR_H_FX: u32 = 68;
+pub const REC_BAR_H_FX_COLOR: u32 = 94;
+pub const REC_BAR_MAX_H: u32 = 120;
+
+/// Four quick high-contrast colors for live on-screen drawing during recording.
+pub const LIVE_DRAW_COLORS: [u32; 4] = [
+    0xFFEA_580C, // Brand Orange
+    0xFFEF_4444, // Red
+    0xFFFA_CC15, // Yellow
+    0xFF22_C55E, // Green
+];
+
+/// Live on-screen annotation state active during screen recording (zero external crates).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LiveDrawState {
+    pub enabled: bool,
+    pub tool: ToolKind,
+    pub color_idx: u8,
+    pub drawing: bool,
+    active_pencil_id: Option<u16>,
+    pub store: AnnotationStore,
+}
+
+impl Default for LiveDrawState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl LiveDrawState {
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            enabled: false,
+            tool: ToolKind::Pencil,
+            color_idx: 0,
+            drawing: false,
+            active_pencil_id: None,
+            store: AnnotationStore::new(),
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn color(&self) -> u32 {
+        LIVE_DRAW_COLORS[(self.color_idx as usize) % LIVE_DRAW_COLORS.len()]
+    }
+
+    pub fn cycle_tool(&mut self) {
+        self.tool = match self.tool {
+            ToolKind::Pencil => ToolKind::Arrow,
+            ToolKind::Arrow => ToolKind::RectOutline,
+            ToolKind::RectOutline => ToolKind::Pixelate,
+            _ => ToolKind::Pencil,
+        };
+    }
+
+    pub fn set_color_idx(&mut self, idx: u8) {
+        self.color_idx = idx % (LIVE_DRAW_COLORS.len() as u8);
+    }
+
+    /// Starts a live stroke at coordinates `(lx, ly)` relative to the recording region top-left.
+    pub fn begin_stroke(&mut self, lx: i32, ly: i32) {
+        let p = (
+            lx.clamp(i16::MIN as i32, i16::MAX as i32) as i16,
+            ly.clamp(i16::MIN as i32, i16::MAX as i32) as i16,
+        );
+        self.drawing = true;
+        if self.tool == ToolKind::Pencil {
+            let pid = self.store.begin_pencil_stroke(p);
+            self.active_pencil_id = Some(pid);
+            self.store.push(Annotation {
+                kind: ToolKind::Pencil,
+                color: self.color(),
+                thickness: 4,
+                p1: p,
+                p2: p,
+                extra_id: pid,
+            });
+        } else {
+            self.active_pencil_id = None;
+            self.store.push(Annotation {
+                kind: self.tool,
+                color: self.color(),
+                thickness: 3,
+                p1: p,
+                p2: p,
+                extra_id: 0,
+            });
+        }
+    }
+
+    /// Updates the in-progress live stroke to `(lx, ly)` relative to the recording region.
+    pub fn update_stroke(&mut self, lx: i32, ly: i32) {
+        if !self.drawing {
+            return;
+        }
+        let p = (
+            lx.clamp(i16::MIN as i32, i16::MAX as i32) as i16,
+            ly.clamp(i16::MIN as i32, i16::MAX as i32) as i16,
+        );
+        if let Some(pid) = self.active_pencil_id {
+            self.store.append_pencil_point(pid, p);
+        } else if let Some(last) = self.store.last_active_mut() {
+            last.p2 = p;
+        }
+    }
+
+    /// Finishes the active stroke.
+    pub fn end_stroke(&mut self) {
+        self.drawing = false;
+        self.active_pencil_id = None;
+    }
+
+    /// Undoes the most recent live stroke.
+    pub fn undo(&mut self) {
+        self.end_stroke();
+        let _ = self.store.undo();
+    }
+
+    /// Clears all live strokes from the screen and video.
+    pub fn clear(&mut self) {
+        self.end_stroke();
+        self.store = AnnotationStore::new();
+    }
+
+    /// Composites all active live strokes & blur/pixelate redaction regions onto a `(w × h)`
+    /// captured video frame (region-local coords).
+    pub fn render_on_frame(&self, pixels: &mut [u32], w: u32, h: u32) {
+        if self.store.is_empty() || w == 0 || h == 0 || pixels.len() < (w as usize) * (h as usize) {
+            return;
+        }
+        render_annotations_band(pixels, Rect::new(0, 0, w, h), &self.store);
+    }
+
+    /// Renders live preview onto a color-keyed transparent overlay (`hwnd_draw` on Windows):
+    /// normal strokes render directly, while `ToolKind::Pixelate` redaction zones draw a crisp
+    /// dark mosaic indicator frame so the user sees which areas are censored on screen.
+    pub fn render_preview_on_overlay(&self, pixels: &mut [u32], w: u32, h: u32) {
+        if self.store.is_empty() || w == 0 || h == 0 || pixels.len() < (w as usize) * (h as usize) {
+            return;
+        }
+        let band = Rect::new(0, 0, w, h);
+        render_annotations_band(pixels, band, &self.store);
+        for ann in self.store.active() {
+            if ann.kind == ToolKind::Pixelate {
+                let x1 = (ann.p1.0 as i32).min(ann.p2.0 as i32);
+                let y1 = (ann.p1.1 as i32).min(ann.p2.1 as i32);
+                let x2 = (ann.p1.0 as i32).max(ann.p2.0 as i32);
+                let y2 = (ann.p1.1 as i32).max(ann.p2.1 as i32);
+                let rw = (x2 - x1).max(2) as f32;
+                let rh = (y2 - y1).max(2) as f32;
+                draw_rounded_rect_fill_aa(pixels, band, x1 as f32, y1 as f32, rw, rh, 2.0, 0xFF20_242C);
+                draw_rounded_rect_stroke_aa(
+                    pixels,
+                    band,
+                    x1 as f32,
+                    y1 as f32,
+                    rw,
+                    rh,
+                    2.0,
+                    1.0,
+                    theme::ACCENT_ORANGE,
+                );
+            }
+        }
+    }
+}
 
 const COL_REC_RED: u32 = 0xFFEF_4444;
 const COL_REC_RED_DIM: u32 = 0x66EF_4444;
@@ -153,8 +324,22 @@ pub enum RecBarHit {
     ToggleFormat,
     ToggleSystemAudio,
     ToggleMic,
+    ToggleFxDrawer,
+    ToggleLiveDraw,
     PauseResume,
     Stop,
+    ToggleFxSpotlight,
+    ToggleFxLargeCursor,
+    ToggleFxClickRipple,
+    ToggleFxMouseHud,
+    ToggleFxClickSound,
+    ToggleFxMagnifier,
+    ToggleFxCursorShape,
+    SelectFxColor(u8),
+    CycleDrawTool,
+    SelectDrawColor(u8),
+    DrawUndo,
+    DrawClear,
 }
 
 /// Recording session state machine with monotonic microsecond frame pacing & A/V sync clock.
@@ -164,6 +349,8 @@ pub struct RecordSessionState {
     pub format: RecordFormat,
     pub capture_system_audio: bool,
     pub capture_mic: bool,
+    pub mouse_fx: MouseFxConfig,
+    pub live_draw: LiveDrawState,
     pub target_fps: u32,
     pub elapsed_us: u64,
     pub last_tick_us: u64,
@@ -183,6 +370,8 @@ impl RecordSessionState {
             format,
             capture_system_audio: false,
             capture_mic: false,
+            mouse_fx: MouseFxConfig::new(),
+            live_draw: LiveDrawState::new(),
             target_fps: format.default_fps(),
             elapsed_us: 0,
             last_tick_us: 0,
@@ -195,6 +384,7 @@ impl RecordSessionState {
     }
 
     /// Transitions from `Idle` to `Recording` using the currently selected `format`'s default FPS.
+    /// Automatically expands the 6 mouse effects tray beneath the Cursor button on record start.
     pub fn start_recording(&mut self, now_us: u64, fps_override: u32) {
         let fps = if fps_override == 0 {
             self.format.default_fps()
@@ -203,6 +393,7 @@ impl RecordSessionState {
         };
         self.target_fps = if fps > 60 { 60 } else { fps };
         self.phase = RecordPhase::Recording;
+        self.mouse_fx.drawer_open = true;
         self.elapsed_us = 0;
         self.last_tick_us = now_us;
         self.next_frame_us = now_us;
@@ -227,6 +418,8 @@ impl RecordSessionState {
             format,
             capture_system_audio: false,
             capture_mic: false,
+            mouse_fx: MouseFxConfig::new(),
+            live_draw: LiveDrawState::new(),
             target_fps: safe_fps,
             elapsed_us: 0,
             last_tick_us: now_us,
@@ -235,6 +428,97 @@ impl RecordSessionState {
             audio_samples_written: 0,
             last_audio_end_100ns: 0,
             hovered: None,
+        }
+    }
+
+    /// Top Y coordinate of the Live Draw sub-row when `live_draw.enabled` is true.
+    #[inline]
+    #[must_use]
+    pub const fn draw_row_y(&self) -> u32 {
+        if !self.mouse_fx.drawer_open {
+            REC_BAR_H
+        } else if self.mouse_fx.large_cursor {
+            REC_BAR_H_FX_COLOR
+        } else {
+            REC_BAR_H_FX
+        }
+    }
+
+    /// Current dynamic logical height of the Mini Control Bar (`34`..=`120`).
+    #[inline]
+    #[must_use]
+    pub const fn bar_height(&self) -> u32 {
+        let base = self.draw_row_y();
+        if self.live_draw.enabled {
+            base + 26
+        } else {
+            base
+        }
+    }
+
+    /// Applies any mouse-effect or live-draw button click; returns `true` if `hit` was handled.
+    pub fn apply_fx_click(&mut self, hit: RecBarHit) -> bool {
+        match hit {
+            RecBarHit::ToggleFxDrawer => {
+                self.mouse_fx.drawer_open = !self.mouse_fx.drawer_open;
+                true
+            }
+            RecBarHit::ToggleLiveDraw => {
+                self.live_draw.enabled = !self.live_draw.enabled;
+                if !self.live_draw.enabled {
+                    self.live_draw.end_stroke();
+                }
+                true
+            }
+            RecBarHit::ToggleFxSpotlight => {
+                self.mouse_fx.spotlight = !self.mouse_fx.spotlight;
+                true
+            }
+            RecBarHit::ToggleFxLargeCursor => {
+                self.mouse_fx.large_cursor = !self.mouse_fx.large_cursor;
+                true
+            }
+            RecBarHit::ToggleFxClickRipple => {
+                self.mouse_fx.click_ripple = !self.mouse_fx.click_ripple;
+                true
+            }
+            RecBarHit::ToggleFxMouseHud => {
+                self.mouse_fx.mouse_hud = !self.mouse_fx.mouse_hud;
+                true
+            }
+            RecBarHit::ToggleFxClickSound => {
+                self.mouse_fx.click_sound = !self.mouse_fx.click_sound;
+                true
+            }
+            RecBarHit::ToggleFxMagnifier => {
+                self.mouse_fx.magnifier = !self.mouse_fx.magnifier;
+                true
+            }
+            RecBarHit::ToggleFxCursorShape => {
+                self.mouse_fx.cursor_shape = self.mouse_fx.cursor_shape.toggle();
+                true
+            }
+            RecBarHit::SelectFxColor(idx) => {
+                self.mouse_fx.set_color_idx(idx);
+                true
+            }
+            RecBarHit::CycleDrawTool => {
+                self.live_draw.cycle_tool();
+                true
+            }
+            RecBarHit::SelectDrawColor(idx) => {
+                self.live_draw.set_color_idx(idx);
+                true
+            }
+            RecBarHit::DrawUndo => {
+                self.live_draw.undo();
+                true
+            }
+            RecBarHit::DrawClear => {
+                self.live_draw.clear();
+                true
+            }
+            _ => false,
         }
     }
 
@@ -377,7 +661,83 @@ impl RecordSessionState {
         ]
     }
 
-    /// Hit-tests local coordinates `(x, y)` inside the `268×34` Mini Control Bar.
+    /// Hit-tests local coordinates `(x, y)` inside the Floating Mini Control Bar (including
+    /// the expandable 6-effect tray and Large Cursor shape/color sub-row).
+    #[must_use]
+    pub const fn hit_test_for(&self, x: i32, y: i32) -> RecBarHit {
+        if y >= 4 && y < 30 {
+            if x >= 88 && x < 128 {
+                return RecBarHit::ToggleFormat;
+            } else if x >= 134 && x < 160 {
+                return RecBarHit::ToggleSystemAudio;
+            } else if x >= 164 && x < 190 {
+                return RecBarHit::ToggleMic;
+            } else if x >= 194 && x < 220 {
+                return RecBarHit::ToggleFxDrawer;
+            } else if x >= 224 && x < 250 {
+                return RecBarHit::ToggleLiveDraw;
+            } else if x >= 256 && x < 286 {
+                return RecBarHit::PauseResume;
+            } else if x >= 292 && x < 322 {
+                return RecBarHit::Stop;
+            }
+            return RecBarHit::Drag;
+        }
+        if self.mouse_fx.drawer_open && y >= 37 && y < 63 {
+            // 6 effect pills across row 1: x = 13 + i * 51, width = 46.
+            let rel = x - 13;
+            if rel >= 0 {
+                let idx = rel / 51;
+                let off = rel % 51;
+                if off < 46 {
+                    return match idx {
+                        0 => RecBarHit::ToggleFxSpotlight,
+                        1 => RecBarHit::ToggleFxLargeCursor,
+                        2 => RecBarHit::ToggleFxClickRipple,
+                        3 => RecBarHit::ToggleFxMouseHud,
+                        4 => RecBarHit::ToggleFxClickSound,
+                        5 => RecBarHit::ToggleFxMagnifier,
+                        _ => RecBarHit::Drag,
+                    };
+                }
+            }
+        }
+        if self.mouse_fx.drawer_open && self.mouse_fx.large_cursor && y >= 66 && y < 89 {
+            if x >= 13 && x < 86 {
+                return RecBarHit::ToggleFxCursorShape;
+            }
+            let rel = x - 104;
+            if rel >= 0 {
+                let idx = rel / 36;
+                if idx < 6 {
+                    return RecBarHit::SelectFxColor(idx as u8);
+                }
+            }
+        }
+        if self.live_draw.enabled {
+            let dy = self.draw_row_y() as i32;
+            if y >= dy && y < dy + 24 {
+                if x >= 13 && x < 75 {
+                    return RecBarHit::CycleDrawTool;
+                }
+                if x >= 84 && x < 204 {
+                    let idx = (x - 84) / 30;
+                    if idx < 4 {
+                        return RecBarHit::SelectDrawColor(idx as u8);
+                    }
+                }
+                if x >= 214 && x < 262 {
+                    return RecBarHit::DrawUndo;
+                }
+                if x >= 268 && x < 316 {
+                    return RecBarHit::DrawClear;
+                }
+            }
+        }
+        RecBarHit::Drag
+    }
+
+    /// Static hit-test for the collapsed top row (backwards-compatible helper).
     #[must_use]
     pub const fn hit_test(x: i32, y: i32) -> RecBarHit {
         if y < 4 || y >= 30 {
@@ -389,9 +749,13 @@ impl RecordSessionState {
             RecBarHit::ToggleSystemAudio
         } else if x >= 164 && x < 190 {
             RecBarHit::ToggleMic
-        } else if x >= 196 && x < 226 {
+        } else if x >= 194 && x < 220 {
+            RecBarHit::ToggleFxDrawer
+        } else if x >= 224 && x < 250 {
+            RecBarHit::ToggleLiveDraw
+        } else if x >= 256 && x < 286 {
             RecBarHit::PauseResume
-        } else if x >= 232 && x < 262 {
+        } else if x >= 292 && x < 322 {
             RecBarHit::Stop
         } else {
             RecBarHit::Drag
@@ -400,7 +764,7 @@ impl RecordSessionState {
 
     /// Updates hover state; returns `true` if a repaint is needed.
     pub fn handle_mouse_move(&mut self, x: i32, y: i32) -> bool {
-        let hit = Self::hit_test(x, y);
+        let hit = self.hit_test_for(x, y);
         let next = if hit == RecBarHit::Drag {
             None
         } else {
@@ -438,16 +802,17 @@ pub fn rec_bar_position(region: Rect, desktop: Rect) -> (i32, i32) {
     (x, y)
 }
 
-/// Renders the `212×34` Floating Mini Control Bar into BGRA8888 `buf` using SDF primitives.
+/// Renders the Floating Mini Control Bar (`REC_BAR_W × state.bar_height()`) into BGRA8888 `buf`.
 pub fn render_rec_bar(buf: &mut [u32], state: &RecordSessionState) {
     let w = REC_BAR_W;
-    let h = REC_BAR_H;
+    let h = state.bar_height();
     let band = Rect::new(0, 0, w, h);
-    if buf.len() < (w as usize) * (h as usize) {
+    let need = (w as usize) * (h as usize);
+    if buf.len() < need {
         return;
     }
 
-    for px in buf.iter_mut() {
+    for px in buf[..need].iter_mut() {
         *px = 0xFF18_1A1F;
     }
 
@@ -566,16 +931,61 @@ pub fn render_rec_bar(buf: &mut [u32], state: &RecordSessionState) {
         draw_capsule_aa(buf, band, 170.5, 22.0, 183.5, 12.0, 0.75, COL_REC_RED_DIM);
     }
 
-    // 5. Start (when Idle) or Pause/Resume button (`x = 196..226, y = 5..29`).
+    // 4c. Cursor Effects drawer button (`x = 194..220, y = 5..29`).
+    let fx_active = state.mouse_fx.drawer_open || state.mouse_fx.any_enabled();
+    let fx_bg = if fx_active {
+        theme::ACTIVE_TINT
+    } else if state.hovered == Some(RecBarHit::ToggleFxDrawer) {
+        COL_PILL_HOVER
+    } else {
+        COL_PILL_BG
+    };
+    let fx_col = if fx_active {
+        theme::ACCENT_ORANGE
+    } else if state.hovered == Some(RecBarHit::ToggleFxDrawer) {
+        theme::WHITE
+    } else {
+        0xFF9C_A3AF
+    };
+    draw_rounded_rect_fill_aa(buf, band, 194.0, 5.0, 26.0, 24.0, 6.0, fx_bg);
+    // Compact pointer arrow icon at (207, 17).
+    draw_capsule_aa(buf, band, 203.0, 10.5, 203.0, 22.0, 0.85, fx_col);
+    draw_capsule_aa(buf, band, 203.0, 10.5, 212.5, 18.0, 0.85, fx_col);
+    draw_capsule_aa(buf, band, 203.0, 22.0, 206.5, 18.5, 0.85, fx_col);
+    draw_capsule_aa(buf, band, 206.5, 18.5, 212.5, 18.0, 0.85, fx_col);
+    draw_capsule_aa(buf, band, 207.5, 19.0, 210.5, 23.5, 0.85, fx_col);
+
+    // 4d. Live Draw toggle button (`x = 224..250, y = 5..29`, Pencil icon).
+    let draw_active = state.live_draw.enabled;
+    let draw_bg = if draw_active {
+        theme::ACTIVE_TINT
+    } else if state.hovered == Some(RecBarHit::ToggleLiveDraw) {
+        COL_PILL_HOVER
+    } else {
+        COL_PILL_BG
+    };
+    let draw_col = if draw_active {
+        theme::ACCENT_ORANGE
+    } else if state.hovered == Some(RecBarHit::ToggleLiveDraw) {
+        theme::WHITE
+    } else {
+        0xFF9C_A3AF
+    };
+    draw_rounded_rect_fill_aa(buf, band, 224.0, 5.0, 26.0, 24.0, 6.0, draw_bg);
+    // Crisp diagonal pencil icon at (237, 17).
+    draw_capsule_aa(buf, band, 232.0, 21.5, 241.5, 12.0, 1.1, draw_col);
+    draw_capsule_aa(buf, band, 231.0, 22.5, 233.5, 22.0, 0.75, draw_col);
+    draw_capsule_aa(buf, band, 239.5, 11.0, 242.5, 14.0, 0.85, draw_col);
+
+    // 5. Start (when Idle) or Pause/Resume button (`x = 256..286, y = 5..29`).
     let pause_bg = if state.hovered == Some(RecBarHit::PauseResume) {
         if is_idle { theme::CLOSE_HOVER_BG } else { COL_PILL_HOVER }
     } else {
         COL_PILL_BG
     };
-    draw_rounded_rect_fill_aa(buf, band, 196.0, 5.0, 30.0, 24.0, 6.0, pause_bg);
+    draw_rounded_rect_fill_aa(buf, band, 256.0, 5.0, 30.0, 24.0, 6.0, pause_bg);
     if is_idle {
-        // Prominent red Start Record dot.
-        draw_circle_fill_aa(buf, band, 211.0, 17.0, 5.2, COL_REC_RED);
+        draw_circle_fill_aa(buf, band, 271.0, 17.0, 5.2, COL_REC_RED);
     } else {
         let pcol = if state.hovered == Some(RecBarHit::PauseResume) {
             theme::WHITE
@@ -583,34 +993,178 @@ pub fn render_rec_bar(buf: &mut [u32], state: &RecordSessionState) {
             theme::ICON_DEFAULT
         };
         if state.phase == RecordPhase::Paused {
-            // Play triangle
-            draw_capsule_aa(buf, band, 207.0, 11.5, 207.0, 22.5, 0.9, pcol);
-            draw_capsule_aa(buf, band, 207.0, 11.5, 216.5, 17.0, 0.9, pcol);
-            draw_capsule_aa(buf, band, 207.0, 22.5, 216.5, 17.0, 0.9, pcol);
+            draw_capsule_aa(buf, band, 267.0, 11.5, 267.0, 22.5, 0.9, pcol);
+            draw_capsule_aa(buf, band, 267.0, 11.5, 276.5, 17.0, 0.9, pcol);
+            draw_capsule_aa(buf, band, 267.0, 22.5, 276.5, 17.0, 0.9, pcol);
         } else {
-            // Two vertical pause bars
-            draw_capsule_aa(buf, band, 207.5, 11.5, 207.5, 22.5, 1.1, pcol);
-            draw_capsule_aa(buf, band, 214.5, 11.5, 214.5, 22.5, 1.1, pcol);
+            draw_capsule_aa(buf, band, 267.5, 11.5, 267.5, 22.5, 1.1, pcol);
+            draw_capsule_aa(buf, band, 274.5, 11.5, 274.5, 22.5, 1.1, pcol);
         }
     }
 
-    // 6. Cancel (`×` when Idle) or Stop (`■` when Recording) button (`x = 232..262, y = 5..29`).
+    // 6. Cancel (`×` when Idle) or Stop (`■` when Recording) button (`x = 292..322, y = 5..29`).
     let stop_bg = if state.hovered == Some(RecBarHit::Stop) {
         theme::CLOSE_HOVER_BG
     } else {
         COL_PILL_BG
     };
-    draw_rounded_rect_fill_aa(buf, band, 232.0, 5.0, 30.0, 24.0, 6.0, stop_bg);
+    draw_rounded_rect_fill_aa(buf, band, 292.0, 5.0, 30.0, 24.0, 6.0, stop_bg);
     if is_idle {
         let xcol = if state.hovered == Some(RecBarHit::Stop) {
             theme::CLOSE_HOVER_ICON
         } else {
             theme::ICON_DEFAULT
         };
-        draw_capsule_aa(buf, band, 243.0, 13.0, 251.0, 21.0, 0.85, xcol);
-        draw_capsule_aa(buf, band, 251.0, 13.0, 243.0, 21.0, 0.85, xcol);
+        draw_capsule_aa(buf, band, 303.0, 13.0, 311.0, 21.0, 0.85, xcol);
+        draw_capsule_aa(buf, band, 311.0, 13.0, 303.0, 21.0, 0.85, xcol);
     } else {
-        draw_rounded_rect_fill_aa(buf, band, 241.5, 11.5, 11.0, 11.0, 2.0, COL_REC_RED);
+        draw_rounded_rect_fill_aa(buf, band, 301.5, 11.5, 11.0, 11.0, 2.0, COL_REC_RED);
+    }
+
+    // 7. Expandable 6-effect tray beneath the Cursor button (`y = 37..63`).
+    if state.mouse_fx.drawer_open {
+        draw_capsule_aa(buf, band, 10.0, 34.5, (w as f32) - 10.0, 34.5, 0.5, theme::SURFACE_BORDER);
+
+        let fx_items: [(RecBarHit, bool); 6] = [
+            (RecBarHit::ToggleFxSpotlight, state.mouse_fx.spotlight),
+            (RecBarHit::ToggleFxLargeCursor, state.mouse_fx.large_cursor),
+            (RecBarHit::ToggleFxClickRipple, state.mouse_fx.click_ripple),
+            (RecBarHit::ToggleFxMouseHud, state.mouse_fx.mouse_hud),
+            (RecBarHit::ToggleFxClickSound, state.mouse_fx.click_sound),
+            (RecBarHit::ToggleFxMagnifier, state.mouse_fx.magnifier),
+        ];
+
+        for (i, &(hit, on)) in fx_items.iter().enumerate() {
+            let bx = 13.0 + (i as f32) * 51.0;
+            let by = 38.0;
+            let cx = bx + 23.0;
+            let cy = by + 12.0;
+            let bg = if on {
+                theme::ACTIVE_TINT
+            } else if state.hovered == Some(hit) {
+                COL_PILL_HOVER
+            } else {
+                COL_PILL_BG
+            };
+            let fg = if on {
+                theme::ACCENT_ORANGE
+            } else if state.hovered == Some(hit) {
+                theme::WHITE
+            } else {
+                0xFF9C_A3AF
+            };
+            draw_rounded_rect_fill_aa(buf, band, bx, by, 46.0, 24.0, 6.0, bg);
+            if on {
+                draw_rounded_rect_stroke_aa(buf, band, bx, by, 46.0, 24.0, 6.0, 0.6, theme::ACCENT_ORANGE);
+            }
+
+            match i {
+                0 => {
+                    draw_circle_fill_aa(buf, band, cx, cy, 6.5, if on { 0x55FA_CC15 } else { 0x339C_A3AF });
+                    draw_circle_ring_aa(buf, band, cx, cy, 6.5, 0.9, fg);
+                    draw_circle_fill_aa(buf, band, cx, cy, 2.2, fg);
+                }
+                1 => {
+                    let ccol = if on { state.mouse_fx.cursor_color() } else { fg };
+                    draw_capsule_aa(buf, band, cx - 4.5, cy - 6.0, cx - 4.5, cy + 5.5, 1.15, ccol);
+                    draw_capsule_aa(buf, band, cx - 4.5, cy - 6.0, cx + 5.5, cy + 1.5, 1.15, ccol);
+                    draw_capsule_aa(buf, band, cx - 4.5, cy + 5.5, cx - 0.5, cy + 2.0, 1.15, ccol);
+                    draw_capsule_aa(buf, band, cx - 0.5, cy + 2.0, cx + 5.5, cy + 1.5, 1.15, ccol);
+                    draw_capsule_aa(buf, band, cx + 0.5, cy + 2.5, cx + 3.5, cy + 7.0, 1.15, ccol);
+                }
+                2 => {
+                    draw_circle_ring_aa(buf, band, cx, cy, 7.2, 0.8, fg);
+                    draw_circle_ring_aa(buf, band, cx, cy, 3.8, 0.9, fg);
+                    draw_circle_fill_aa(buf, band, cx, cy, 1.5, fg);
+                }
+                3 => {
+                    draw_rounded_rect_stroke_aa(buf, band, cx - 5.5, cy - 7.5, 11.0, 15.0, 5.0, 0.95, fg);
+                    draw_capsule_aa(buf, band, cx - 5.0, cy - 1.0, cx + 5.0, cy - 1.0, 0.65, fg);
+                    draw_capsule_aa(buf, band, cx, cy - 7.0, cx, cy - 1.0, 0.65, fg);
+                }
+                4 => {
+                    draw_capsule_aa(buf, band, cx - 6.0, cy - 2.0, cx - 3.0, cy - 2.0, 0.8, fg);
+                    draw_capsule_aa(buf, band, cx - 6.0, cy + 2.0, cx - 3.0, cy + 2.0, 0.8, fg);
+                    draw_capsule_aa(buf, band, cx - 6.0, cy - 2.0, cx - 6.0, cy + 2.0, 0.8, fg);
+                    draw_capsule_aa(buf, band, cx - 3.0, cy - 2.0, cx + 1.0, cy - 5.5, 0.8, fg);
+                    draw_capsule_aa(buf, band, cx - 3.0, cy + 2.0, cx + 1.0, cy + 5.5, 0.8, fg);
+                    draw_capsule_aa(buf, band, cx + 1.0, cy - 5.5, cx + 1.0, cy + 5.5, 0.8, fg);
+                    draw_capsule_aa(buf, band, cx + 4.5, cy - 2.8, cx + 4.5, cy + 2.8, 0.8, fg);
+                    draw_capsule_aa(buf, band, cx + 7.2, cy - 4.5, cx + 7.2, cy + 4.5, 0.8, fg);
+                }
+                _ => {
+                    draw_circle_ring_aa(buf, band, cx - 1.8, cy - 1.8, 5.2, 1.05, fg);
+                    draw_capsule_aa(buf, band, cx + 2.2, cy + 2.2, cx + 6.8, cy + 6.8, 1.15, fg);
+                }
+            }
+        }
+
+        // 8. Large Cursor sub-row (`y = 66..88`): Arrow/Hand toggle + 6 color dots.
+        if state.mouse_fx.large_cursor {
+            let sh_bg = if state.hovered == Some(RecBarHit::ToggleFxCursorShape) {
+                COL_PILL_HOVER
+            } else {
+                COL_PILL_BG
+            };
+            draw_rounded_rect_fill_aa(buf, band, 13.0, 66.0, 73.0, 22.0, 6.0, sh_bg);
+            draw_rounded_rect_stroke_aa(buf, band, 13.0, 66.0, 73.0, 22.0, 6.0, 0.55, theme::SURFACE_BORDER);
+            let shape_lbl: &[u8] = match state.mouse_fx.cursor_shape {
+                CursorShape::Arrow => b"ARROW",
+                CursorShape::Hand => b"HAND",
+            };
+            draw_ascii_5x7(buf, band, 28, 74, shape_lbl, theme::WHITE);
+
+            for (ci, &col) in LARGE_CURSOR_COLORS.iter().enumerate() {
+                let dcx = 122.0 + (ci as f32) * 36.0;
+                let dcy = 77.0;
+                let selected = state.mouse_fx.cursor_color_idx as usize == ci;
+                draw_circle_fill_aa(buf, band, dcx, dcy, 7.0, col);
+                if selected {
+                    draw_circle_ring_aa(buf, band, dcx, dcy, 9.2, 1.1, theme::WHITE);
+                } else if state.hovered == Some(RecBarHit::SelectFxColor(ci as u8)) {
+                    draw_circle_ring_aa(buf, band, dcx, dcy, 8.8, 0.8, 0xAAFF_FFFF);
+                }
+            }
+        }
+    }
+
+    // 9. Live Draw sub-row (`y = draw_row_y..+24`): Tool (`PEN`/`ARR`/`BOX`), 4 colors, `UNDO`, `CLR`.
+    if state.live_draw.enabled {
+        let dy = state.draw_row_y() as f32;
+        draw_capsule_aa(buf, band, 10.0, dy - 0.5, (w as f32) - 10.0, dy - 0.5, 0.5, theme::SURFACE_BORDER);
+
+        let t_bg = if state.hovered == Some(RecBarHit::CycleDrawTool) {
+            COL_PILL_HOVER
+        } else {
+            COL_PILL_BG
+        };
+        draw_rounded_rect_fill_aa(buf, band, 13.0, dy + 2.0, 62.0, 20.0, 5.0, t_bg);
+        draw_rounded_rect_stroke_aa(buf, band, 13.0, dy + 2.0, 62.0, 20.0, 5.0, 0.55, theme::ACCENT_ORANGE);
+        let t_lbl: &[u8] = match state.live_draw.tool {
+            ToolKind::Pencil => b"PEN",
+            ToolKind::Arrow => b"ARR",
+            ToolKind::Pixelate => b"BLR",
+            _ => b"BOX",
+        };
+        draw_ascii_5x7(buf, band, 32, (dy as i32) + 9, t_lbl, theme::WHITE);
+
+        for (ci, &col) in LIVE_DRAW_COLORS.iter().enumerate() {
+            let dcx = 99.0 + (ci as f32) * 30.0;
+            let dcy = dy + 12.0;
+            let selected = state.live_draw.color_idx as usize == ci;
+            draw_circle_fill_aa(buf, band, dcx, dcy, 6.5, col);
+            if selected {
+                draw_circle_ring_aa(buf, band, dcx, dcy, 8.6, 1.1, theme::WHITE);
+            }
+        }
+
+        let u_bg = if state.hovered == Some(RecBarHit::DrawUndo) { COL_PILL_HOVER } else { COL_PILL_BG };
+        draw_rounded_rect_fill_aa(buf, band, 214.0, dy + 2.0, 48.0, 20.0, 5.0, u_bg);
+        draw_ascii_5x7(buf, band, 224, (dy as i32) + 9, b"UNDO", theme::ICON_DEFAULT);
+
+        let c_bg = if state.hovered == Some(RecBarHit::DrawClear) { theme::CLOSE_HOVER_BG } else { COL_PILL_BG };
+        draw_rounded_rect_fill_aa(buf, band, 268.0, dy + 2.0, 48.0, 20.0, 5.0, c_bg);
+        draw_ascii_5x7(buf, band, 281, (dy as i32) + 9, b"CLR", theme::ICON_DEFAULT);
     }
 }
 
@@ -653,9 +1207,53 @@ mod tests {
         assert_eq!(RecordSessionState::hit_test(105, 17), RecBarHit::ToggleFormat);
         assert_eq!(RecordSessionState::hit_test(147, 17), RecBarHit::ToggleSystemAudio);
         assert_eq!(RecordSessionState::hit_test(177, 17), RecBarHit::ToggleMic);
-        assert_eq!(RecordSessionState::hit_test(210, 17), RecBarHit::PauseResume);
-        assert_eq!(RecordSessionState::hit_test(247, 17), RecBarHit::Stop);
+        assert_eq!(RecordSessionState::hit_test(207, 17), RecBarHit::ToggleFxDrawer);
+        assert_eq!(RecordSessionState::hit_test(237, 17), RecBarHit::ToggleLiveDraw);
+        assert_eq!(RecordSessionState::hit_test(271, 17), RecBarHit::PauseResume);
+        assert_eq!(RecordSessionState::hit_test(307, 17), RecBarHit::Stop);
         assert_eq!(RecordSessionState::hit_test(40, 17), RecBarHit::Drag);
+
+        // Verify expandable 6-effect tray, Large Cursor sub-row, and Live Draw sub-row.
+        let mut fx_st = RecordSessionState::idle(RecordFormat::Mp4);
+        assert_eq!(fx_st.bar_height(), REC_BAR_H);
+        fx_st.start_recording(1_000, 30);
+        assert!(fx_st.mouse_fx.drawer_open);
+        assert_eq!(fx_st.bar_height(), REC_BAR_H_FX);
+        assert_eq!(fx_st.hit_test_for(30, 50), RecBarHit::ToggleFxSpotlight);
+        assert_eq!(fx_st.hit_test_for(76, 50), RecBarHit::ToggleFxLargeCursor);
+        assert_eq!(fx_st.hit_test_for(280, 50), RecBarHit::ToggleFxMagnifier);
+        assert!(fx_st.apply_fx_click(RecBarHit::ToggleFxLargeCursor));
+        assert_eq!(fx_st.bar_height(), REC_BAR_H_FX_COLOR);
+        assert_eq!(fx_st.hit_test_for(40, 76), RecBarHit::ToggleFxCursorShape);
+        assert_eq!(fx_st.hit_test_for(122, 76), RecBarHit::SelectFxColor(0));
+        assert!(fx_st.apply_fx_click(RecBarHit::SelectFxColor(3)));
+        assert_eq!(fx_st.mouse_fx.cursor_color_idx, 3);
+        assert!(fx_st.apply_fx_click(RecBarHit::ToggleLiveDraw));
+        assert_eq!(fx_st.bar_height(), REC_BAR_MAX_H);
+        fx_st.live_draw.begin_stroke(10, 10);
+        fx_st.live_draw.update_stroke(80, 60);
+        fx_st.live_draw.end_stroke();
+        assert_eq!(fx_st.live_draw.store.len(), 1);
+        let mut frame = vec![0xFF20_242Cu32; 100 * 100];
+        fx_st.live_draw.render_on_frame(&mut frame, 100, 100);
+        assert!(frame.iter().any(|&p| p != 0xFF20_242C));
+        fx_st.live_draw.undo();
+        assert!(fx_st.live_draw.store.is_empty());
+        // Verify live privacy blur (`BLR` / `ToolKind::Pixelate`) censors video frame pixels.
+        fx_st.live_draw.tool = ToolKind::Pixelate;
+        fx_st.live_draw.begin_stroke(10, 10);
+        fx_st.live_draw.update_stroke(50, 50);
+        fx_st.live_draw.end_stroke();
+        let mut checkerboard = vec![0xFF10_1010u32; 100 * 100];
+        for i in (0..checkerboard.len()).step_by(2) {
+            checkerboard[i] = 0xFFF0_F0F0;
+        }
+        let before = checkerboard.clone();
+        fx_st.live_draw.render_on_frame(&mut checkerboard, 100, 100);
+        assert_ne!(checkerboard, before);
+        let mut fx_buf = vec![0u32; (REC_BAR_W as usize) * (REC_BAR_MAX_H as usize)];
+        render_rec_bar(&mut fx_buf, &fx_st);
+        assert!(fx_buf.iter().any(|&p| p == COL_REC_RED));
 
         // Verify saturating PCM mixer & A/V sync PTS drift resync.
         let mut a = [30_000i16, -30_000];

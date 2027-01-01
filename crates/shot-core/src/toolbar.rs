@@ -20,30 +20,33 @@ pub enum ToolbarButton {
     Pencil = 0,
     Line = 1,
     Arrow = 2,
-    Marker = 3,
-    RectOutline = 4,
-    Circle = 5,
-    Counter = 6,
-    Pixelate = 7,
-    Text = 8,
-    ColorSwatch = 9,
+    Dimension = 3,
+    Marker = 4,
+    RectOutline = 5,
+    Circle = 6,
+    Counter = 7,
+    Pixelate = 8,
+    Text = 9,
+    ColorSwatch = 10,
     // Group 2: History (28x28 px)
-    Undo = 10,
-    Redo = 11,
-    // Group 3: Export, Record & Close (28x28 px + 68x28 px Save CTA)
-    Record = 12,
-    Pin = 13,
-    Copy = 14,
-    SaveAs = 15,
-    Save = 16,
-    Cancel = 17,
+    Undo = 11,
+    Redo = 12,
+    // Group 3: Export, Record, Scroll & Close (28x28 px + 68x28 px Save CTA)
+    Record = 13,
+    Scroll = 14,
+    Pin = 15,
+    Copy = 16,
+    SaveAs = 17,
+    Save = 18,
+    Cancel = 19,
 }
 
 impl ToolbarButton {
-    pub const ALL: [Self; 18] = [
+    pub const ALL: [Self; 20] = [
         Self::Pencil,
         Self::Line,
         Self::Arrow,
+        Self::Dimension,
         Self::Marker,
         Self::RectOutline,
         Self::Circle,
@@ -54,6 +57,7 @@ impl ToolbarButton {
         Self::Undo,
         Self::Redo,
         Self::Record,
+        Self::Scroll,
         Self::Pin,
         Self::Copy,
         Self::SaveAs,
@@ -67,6 +71,7 @@ impl ToolbarButton {
             Self::Pencil => Some(ToolKind::Pencil),
             Self::Line => Some(ToolKind::Line),
             Self::Arrow => Some(ToolKind::Arrow),
+            Self::Dimension => Some(ToolKind::Dimension),
             Self::Marker => Some(ToolKind::Marker),
             Self::RectOutline => Some(ToolKind::RectOutline),
             Self::Circle => Some(ToolKind::Circle),
@@ -85,6 +90,7 @@ impl ToolbarButton {
             Self::Copy => Some(OverlayAction::Copy(selection)),
             Self::Pin => Some(OverlayAction::Pin(selection)),
             Self::Record => Some(OverlayAction::Record(selection)),
+            Self::Scroll => Some(OverlayAction::Scroll(selection)),
             Self::Cancel => Some(OverlayAction::Cancel),
             _ => None,
         }
@@ -96,17 +102,19 @@ impl ToolbarButton {
         match (lang, self) {
             (Language::En, Self::Pencil) => "Pencil (Freehand)",
             (Language::En, Self::Line) => "Line (Ctrl: 45 deg)",
-            (Language::En, Self::Arrow) => "Arrow (Ctrl: 45 deg)",
+            (Language::En, Self::Arrow) => "Arrow (Ctrl: 45 deg, type note)",
+            (Language::En, Self::Dimension) => "Dimension Arrow (Ctrl: 45 deg, type size)",
             (Language::En, Self::Marker) => "Highlighter Marker",
             (Language::En, Self::RectOutline) => "Rectangle Outline",
             (Language::En, Self::Circle) => "Circle / Ellipse",
             (Language::En, Self::Counter) => "Counter (Scroll: +/-)",
-            (Language::En, Self::Pixelate) => "Pixelate (Mosaic)",
+            (Language::En, Self::Pixelate) => "Blur / Redact (Phone, Email, Address)",
             (Language::En, Self::Text) => "Text (Scroll: Size / Tab: Font)",
             (Language::En, Self::ColorSwatch) => "Color Picker (Click / Right-click)",
             (Language::En, Self::Undo) => "Undo (Ctrl+Z)",
             (Language::En, Self::Redo) => "Redo (Ctrl+Shift+Z)",
             (Language::En, Self::Record) => "Record Region (MP4 / GIF)",
+            (Language::En, Self::Scroll) => "Scrolling Capture (Long Page)",
             (Language::En, Self::Pin) => "Pin Window (Ctrl+P)",
             (Language::En, Self::Copy) => "Copy (Ctrl+C)",
             (Language::En, Self::SaveAs) => "Save As (Ctrl+Shift+S)",
@@ -115,17 +123,19 @@ impl ToolbarButton {
 
             (Language::Vi, Self::Pencil) => "Bút chì (Vẽ tự do)",
             (Language::Vi, Self::Line) => "Đường thẳng (Ctrl: 45 độ)",
-            (Language::Vi, Self::Arrow) => "Mũi tên (Ctrl: 45 độ)",
+            (Language::Vi, Self::Arrow) => "Mũi tên (Ctrl: 45 độ, gõ ghi chú)",
+            (Language::Vi, Self::Dimension) => "Mũi tên đo kích thước (Ctrl: 45 độ, gõ số đo)",
             (Language::Vi, Self::Marker) => "Bút dạ quang",
             (Language::Vi, Self::RectOutline) => "Hình chữ nhật viền",
             (Language::Vi, Self::Circle) => "Hình tròn / Elip",
             (Language::Vi, Self::Counter) => "Đánh số (Cuộn: +/-)",
-            (Language::Vi, Self::Pixelate) => "Làm mờ ô vuông",
+            (Language::Vi, Self::Pixelate) => "Làm mờ / Che thông tin (SĐT, Email, Địa chỉ)",
             (Language::Vi, Self::Text) => "Chữ (Cuộn: Cỡ / Tab: Phông)",
             (Language::Vi, Self::ColorSwatch) => "Chọn màu (Bấm / Chuột phải)",
             (Language::Vi, Self::Undo) => "Hoàn tác (Ctrl+Z)",
             (Language::Vi, Self::Redo) => "Làm lại (Ctrl+Shift+Z)",
             (Language::Vi, Self::Record) => "Quay màn hình (MP4 / GIF)",
+            (Language::Vi, Self::Scroll) => "Chụp cuộn (Trang dài)",
             (Language::Vi, Self::Pin) => "Ghim ảnh (Ctrl+P)",
             (Language::Vi, Self::Copy) => "Sao chép (Ctrl+C)",
             (Language::Vi, Self::SaveAs) => "Lưu thành (Ctrl+Shift+S)",
@@ -140,6 +150,7 @@ impl ToolbarButton {
             Self::Pencil
             | Self::Line
             | Self::Arrow
+            | Self::Dimension
             | Self::Marker
             | Self::RectOutline
             | Self::Circle
@@ -158,6 +169,7 @@ impl ToolbarButton {
             Self::Pencil
             | Self::Line
             | Self::Arrow
+            | Self::Dimension
             | Self::Marker
             | Self::RectOutline
             | Self::Circle
@@ -1345,6 +1357,21 @@ fn draw_icon_clipped(
             c.segs(&[[49, 111, 111, 49]], color);
         }
         ToolbarButton::Arrow => c.segs(&ARROW, color),
+        ToolbarButton::Dimension => {
+            // CAD dimension `<--->` with vertical end ticks.
+            c.segs(
+                &[
+                    [20, 48, 20, 112],   // left end tick
+                    [140, 48, 140, 112], // right end tick
+                    [24, 80, 136, 80],   // horizontal shaft
+                    [46, 62, 24, 80],    // left arrowhead upper
+                    [46, 98, 24, 80],    // left arrowhead lower
+                    [114, 62, 136, 80],  // right arrowhead upper
+                    [114, 98, 136, 80],  // right arrowhead lower
+                ],
+                color,
+            );
+        }
         ToolbarButton::Marker => c.segs(&MARKER, color),
         ToolbarButton::RectOutline => c.rrect(2.0, 3.5, 12.0, 9.0, 1.8, color),
         ToolbarButton::Circle => c.circle(8.0, 8.0, 5.5, color),
@@ -1380,6 +1407,11 @@ fn draw_icon_clipped(
             // 1.5px Linear outer ring + crisp red recording dot (#EF4444).
             c.circle(8.0, 8.0, 5.8, color);
             c.disc(8.0, 8.0, 3.1, 0xFFEF_4444);
+        }
+        ToolbarButton::Scroll => {
+            // Long page frame + downward scroll arrow in accent orange.
+            c.rrect(3.0, 2.0, 10.0, 12.0, 1.5, color);
+            c.segs(&[[80, 50, 80, 112], [56, 88, 80, 112], [104, 88, 80, 112]], theme::ACCENT_ORANGE);
         }
         ToolbarButton::Pin => c.segs(&PIN, color),
         ToolbarButton::Copy => {

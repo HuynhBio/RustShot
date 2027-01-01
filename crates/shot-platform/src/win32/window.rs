@@ -280,6 +280,7 @@ fn map_vk(vk: u16) -> Option<KeyCode> {
         x if x == VK_ESCAPE => Some(KeyCode::Escape),
         x if x == VK_RETURN => Some(KeyCode::Enter),
         x if x == VK_BACK => Some(KeyCode::Backspace),
+        0x2E => Some(KeyCode::Delete), // VK_DELETE
         x if x == VK_TAB => Some(KeyCode::Tab),
         x if x == VK_LEFT => Some(KeyCode::Left),
         x if x == VK_RIGHT => Some(KeyCode::Right),
@@ -292,6 +293,7 @@ fn map_vk(vk: u16) -> Option<KeyCode> {
         0x49 => Some(KeyCode::KeyI), // 'I'
         0x4F => Some(KeyCode::KeyO), // 'O'
         0x50 => Some(KeyCode::KeyP), // 'P'
+        0x52 => Some(KeyCode::KeyR), // 'R'
         0x53 => Some(KeyCode::KeyS), // 'S'
         0x55 => Some(KeyCode::KeyU), // 'U'
         0x5A => Some(KeyCode::KeyZ), // 'Z'
@@ -449,7 +451,7 @@ unsafe extern "system" fn overlay_wnd_proc(
             0
         }
         WM_IME_COMPOSITION => {
-            if ctx.state.is_editing_text() && ((lparam as u32) & GCS_RESULTSTR) != 0 {
+            if ctx.state.can_accept_text_input() && ((lparam as u32) & GCS_RESULTSTR) != 0 {
                 if let Some(ref imm) = ctx.imm32 {
                     if let Some(s) = imm.read_result_string(hwnd) {
                         ctx.state.handle_text_input(&s);
@@ -461,7 +463,7 @@ unsafe extern "system" fn overlay_wnd_proc(
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
         WM_CHAR => {
-            if ctx.state.is_editing_text() {
+            if ctx.state.can_accept_text_input() {
                 let code = wparam as u16;
                 if (0xD800..=0xDBFF).contains(&code) {
                     ctx.pending_high_surrogate = Some(code);
