@@ -581,6 +581,19 @@ impl BgRemoveMode {
 /// Default color-distance tolerance (`8..=120`) for algorithmic background removal.
 pub const BG_REMOVE_DEFAULT_TOLERANCE: u8 = 32;
 
+/// Selectable non-AI CPU background removal algorithm (`#![no_std]`, integer-only).
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum NonAiBgAlgo {
+    /// Fast Euclidean RGB distance with smoothstep dual-threshold feathering.
+    #[default]
+    RgbSoftThreshold = 0,
+    /// BT.601 YCbCr chromaticity keying (robust to shadows & uneven lighting on colored backdrops).
+    CbCrChromaKey = 1,
+    /// Edge-stopped geodesic BFS + checkerboard + 3-ring vector matting (Multi-Cue V3).
+    MultiCueV3 = 2,
+}
+
 /// Cached per-pixel alpha mask (`0 = bg`, `255 = fg`) + detected border background RGB.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct BgRemoveMask {
@@ -2424,6 +2437,225 @@ fn decontaminate_boundary_pixel_local(
     finish_decontaminated_rgb(ur as u32, ug as u32, ub as u32, alpha, mode)
 }
 
+/// Integer Hermite smoothstep (`3t^2 - 2t^3`) mapping `dist` in `[d_low, d_high]` to `0..=255`.
+#[inline]
+fn smoothstep_alpha(dist: u32, d_low: u32, d_high: u32) -> u8 {
+    if dist <= d_low {
+        return 0;
+    }
+    if dist >= d_high {
+        return 255;
+    }
+    let span = (d_high - d_low).max(1) as u64;
+    let t = (((dist - d_low) as u64) * 256 + span / 2) / span;
+    let s = (t * t * (768 - 2 * t)) >> 16; // 0..=256
+    let a = ((s * 255 + 128) >> 8).min(255) as u8;
+    if a <= 4 {
+        0
+    } else if a >= 251 {
+        255
+    } else {
+        a
+    }
+}
+
+/// BT.601 integer fixed-point RGB (`0..=255`) -> `(Y, Cb, Cr)` (`0..=255`).
+#[inline]
+const fn rgb_to_ycbcr(r: i32, g: i32, b: i32) -> (i32, i32, i32) {
+    let y = (77 * r + 150 * g + 29 * b + 128) >> 8;
+    let cb = ((-43 * r - 85 * g + 128 * b) >> 8) + 128;
+    let cr = ((128 * r - 107 * g - 21 * b) >> 8) + 128;
+    (y, cb, cr)
+}
+
+/// Removes isolated 1-pixel alpha speckles (0 surrounded by >= 6 opaque pixels, or 255 surrounded
+/// by >= 6 transparent pixels) without blurring smooth anti-aliased edges.
+fn despeckle_alpha_3x3(alpha: &mut [u8], w: usize, h: usize) {
+    if w < 3 || h < 3 || alpha.len() < w * h {
+        return;
+    }
+    let mut flips: Vec<(usize, u8)> = Vec::new();
+    for y in 1..(h - 1) {
+        let row = y * w;
+        for x in 1..(w - 1) {
+            let idx = row + x;
+            let a = alpha[idx];
+            if a != 0 && a != 255 {
+                continue;
+            }
+            let nbs = [
+                alpha[idx - w - 1],
+                alpha[idx - w],
+                alpha[idx - w + 1],
+                alpha[idx - 1],
+                alpha[idx + 1],
+                alpha[idx + w - 1],
+                alpha[idx + w],
+                alpha[idx + w + 1],
+            ];
+            let mut zero_cnt = 0u8;
+            let mut full_cnt = 0u8;
+            for &nv in &nbs {
+                if nv == 0 {
+                    zero_cnt += 1;
+                } else if nv == 255 {
+                    full_cnt += 1;
+                }
+            }
+            if a == 255 && zero_cnt >= 6 {
+                flips.push((idx, 0));
+            } else if a == 0 && full_cnt >= 6 {
+                flips.push((idx, 255));
+            }
+        }
+    }
+    for (idx, val) in flips {
+        alpha[idx] = val;
+    }
+}
+
+/// Computes a non-AI background removal mask using **BT.601 CbCr Chroma Keying**.
+///
+/// Automatically estimates the dominant border key color, separates chrominance `(Cb, Cr)` from
+/// luminance `Y` (handling shadows and uneven lighting on green/blue/colored backdrops), and
+/// applies smoothstep dual-threshold feathering around `[t_low, t_high]`.
+#[must_use]
+pub fn compute_bg_remove_cbcr_chroma_key(
+    img: &RawImage,
+    crop: Rect,
+    tolerance: u8,
+) -> BgRemoveMask {
+    let Some(vis) = img.clamp_crop(crop) else {
+        return BgRemoveMask::default();
+    };
+    let w = vis.w as usize;
+    let h = vis.h as usize;
+    let total = match w.checked_mul(h) {
+        Some(t) if t > 0 => t,
+        _ => return BgRemoveMask::default(),
+    };
+
+    let tol = tolerance.clamp(4, 150) as u32;
+    let bg_rgb = analyze_border_bg(img, vis, tol).primary_rgb;
+    let (ky, kcb, kcr) = rgb_to_ycbcr(bg_rgb.0 as i32, bg_rgb.1 as i32, bg_rgb.2 as i32);
+    let kvc = kcb - 128;
+    let kvr = kcr - 128;
+    let key_mag = isqrt_u32((kvc * kvc + kvr * kvr) as u32) as i32;
+    let chromatic_bg = key_mag >= 14;
+
+    let t_low = (tol * 3 / 5).max(4);
+    let t_high = (t_low + (tol * 3 / 4).max(10)).min(220);
+
+    let stride = img.width as usize;
+    let x0 = vis.x as usize;
+    let y0 = vis.y as usize;
+    let mut alpha = vec![255u8; total];
+
+    for ly in 0..h {
+        let src_row = (y0 + ly) * stride + x0;
+        let dst_row = ly * w;
+        for lx in 0..w {
+            let px = img.pixels[src_row + lx];
+            let r = ((px >> 16) & 0xFF) as i32;
+            let g = ((px >> 8) & 0xFF) as i32;
+            let b = (px & 0xFF) as i32;
+            let (y, cb, cr) = rgb_to_ycbcr(r, g, b);
+            let dcb = cb - kcb;
+            let dcr = cr - kcr;
+            let d_chroma = isqrt_u32((dcb * dcb + dcr * dcr) as u32);
+            let dy = (y - ky).unsigned_abs();
+            // Chromatic backdrop (green/blue/colored): decompose pixel chroma along vs perpendicular
+            // to the key chroma vector so shadows/uneven lighting on the backdrop key out cleanly
+            // while neutral (white/gray/black) and different-hue subjects stay opaque.
+            let dist = if chromatic_bg {
+                let pvc = cb - 128;
+                let pvr = cr - 128;
+                let dot = pvc * kvc + pvr * kvr;
+                let proj = dot / key_mag;
+                if proj >= key_mag / 3 && proj <= key_mag + (tol as i32) {
+                    let cross = (pvc * kvr - pvr * kvc).unsigned_abs();
+                    let d_perp = cross / (key_mag as u32);
+                    let d_radial = (proj - key_mag).unsigned_abs();
+                    d_perp + d_radial / 4 + dy / 10
+                } else {
+                    d_chroma + dy / 8
+                }
+            } else {
+                d_chroma + (dy * 3) / 4
+            };
+            alpha[dst_row + lx] = smoothstep_alpha(dist, t_low, t_high);
+        }
+    }
+
+    despeckle_alpha_3x3(&mut alpha, w, h);
+    BgRemoveMask { bg_rgb, alpha }
+}
+
+/// Computes a non-AI background removal mask using **RGB Soft Thresholding**.
+///
+/// Automatically estimates the dominant border background color, computes per-pixel Euclidean RGB
+/// distance `sqrt(dR^2 + dG^2 + dB^2)`, and maps `[d_low, d_high]` through a Hermite smoothstep
+/// ramp for crisp, anti-aliased edges and clean inner-hole removal.
+#[must_use]
+pub fn compute_bg_remove_rgb_soft_threshold(
+    img: &RawImage,
+    crop: Rect,
+    tolerance: u8,
+) -> BgRemoveMask {
+    let Some(vis) = img.clamp_crop(crop) else {
+        return BgRemoveMask::default();
+    };
+    let w = vis.w as usize;
+    let h = vis.h as usize;
+    let total = match w.checked_mul(h) {
+        Some(t) if t > 0 => t,
+        _ => return BgRemoveMask::default(),
+    };
+
+    let tol = tolerance.clamp(4, 150) as u32;
+    let bg_rgb = analyze_border_bg(img, vis, tol).primary_rgb;
+    let (kr, kg, kb) = (bg_rgb.0 as i32, bg_rgb.1 as i32, bg_rgb.2 as i32);
+
+    let d_low = (tol * 9 / 10).max(4);
+    let d_high = (d_low + (tol * 7 / 10).max(12)).min(360);
+
+    let stride = img.width as usize;
+    let x0 = vis.x as usize;
+    let y0 = vis.y as usize;
+    let mut alpha = vec![255u8; total];
+
+    for ly in 0..h {
+        let src_row = (y0 + ly) * stride + x0;
+        let dst_row = ly * w;
+        for lx in 0..w {
+            let px = img.pixels[src_row + lx];
+            let dr = ((px >> 16) & 0xFF) as i32 - kr;
+            let dg = ((px >> 8) & 0xFF) as i32 - kg;
+            let db = (px & 0xFF) as i32 - kb;
+            let dist = isqrt_u32((dr * dr + dg * dg + db * db) as u32);
+            alpha[dst_row + lx] = smoothstep_alpha(dist, d_low, d_high);
+        }
+    }
+
+    despeckle_alpha_3x3(&mut alpha, w, h);
+    BgRemoveMask { bg_rgb, alpha }
+}
+
+/// Dispatches non-AI background removal to the user-selected algorithm.
+#[must_use]
+pub fn compute_bg_remove_mask_with_algo(
+    img: &RawImage,
+    crop: Rect,
+    tolerance: u8,
+    algo: NonAiBgAlgo,
+) -> BgRemoveMask {
+    match algo {
+        NonAiBgAlgo::CbCrChromaKey => compute_bg_remove_cbcr_chroma_key(img, crop, tolerance),
+        NonAiBgAlgo::RgbSoftThreshold => compute_bg_remove_rgb_soft_threshold(img, crop, tolerance),
+        NonAiBgAlgo::MultiCueV3 => compute_bg_remove_mask(img, crop, tolerance),
+    }
+}
+
 /// Spatially-aware background removal pixel resolver: fast-paths `alpha == 0` and `alpha == 255`
 /// in 1 branch, and unmixes `1..=254` boundary pixels against their local 7×7 background &
 /// foreground neighborhood (eliminating gradient, checkerboard, and ClearType fringe halos).
@@ -2962,6 +3194,65 @@ mod tests {
         refine_ai_matte_edges(&sharp_img, sharp_img.full_rect(), &mut blurry_alpha);
         assert!(blurry_alpha[8 * 16 + 7] <= 40, "white side of edge should tighten toward 0");
         assert!(blurry_alpha[8 * 16 + 8] >= 215, "black side of edge should tighten toward 255");
+    }
+
+    #[test]
+    fn cbcr_chroma_key_removes_unevenly_lit_green_screen_and_preserves_subject() {
+        let w = 24usize;
+        let h = 24usize;
+        let mut px = vec![0xFF20_C820u32; w * h]; // bright green screen
+        // Right half of backdrop is shaded darker green (different Y, similar CbCr).
+        for y in 0..h {
+            for x in 12..w {
+                px[y * w + x] = 0xFF14_8214;
+            }
+        }
+        // Red subject in center [7..17, 7..17].
+        for y in 7..17 {
+            for x in 7..17 {
+                px[y * w + x] = 0xFFDC_3228;
+            }
+        }
+        let img = RawImage::new(w as u32, h as u32, px.into_boxed_slice());
+        let mask = compute_bg_remove_mask_with_algo(
+            &img,
+            img.full_rect(),
+            40,
+            NonAiBgAlgo::CbCrChromaKey,
+        );
+        assert_eq!(mask.alpha[2 * w + 2], 0, "bright green corner must be transparent");
+        assert_eq!(mask.alpha[2 * w + 21], 0, "shaded green corner must also key out");
+        assert_eq!(mask.alpha[12 * w + 12], 255, "red subject center must remain opaque");
+    }
+
+    #[test]
+    fn rgb_soft_threshold_feathers_edges_and_removes_inner_holes() {
+        let w = 24usize;
+        let h = 24usize;
+        let mut px = vec![0xFFFF_FFFFu32; w * h]; // pure white background
+        // Dark blue ring [5..19, 5..19] with white inner hole [9..15, 9..15].
+        for y in 5..19 {
+            for x in 5..19 {
+                let in_hole = (9..15).contains(&x) && (9..15).contains(&y);
+                if !in_hole {
+                    px[y * w + x] = 0xFF18_3080;
+                }
+            }
+        }
+        // Anti-aliased soft transition pixel along outer border (Euclidean dist ~43 from white).
+        px[12 * w + 4] = 0xFFE6_E6E6;
+        let img = RawImage::new(w as u32, h as u32, px.into_boxed_slice());
+        let mask = compute_bg_remove_mask_with_algo(
+            &img,
+            img.full_rect(),
+            32,
+            NonAiBgAlgo::RgbSoftThreshold,
+        );
+        assert_eq!(mask.alpha[1 * w + 1], 0, "outer white bg must be transparent");
+        assert_eq!(mask.alpha[12 * w + 12], 0, "inner white hole must be transparent");
+        assert_eq!(mask.alpha[7 * w + 7], 255, "solid ring pixel must be opaque");
+        let aa = mask.alpha[12 * w + 4];
+        assert!(aa > 0 && aa < 255, "AA boundary pixel should have soft alpha, got {aa}");
     }
 }
 

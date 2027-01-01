@@ -271,7 +271,11 @@ impl SettingsBarState {
             }
             SettingsHit::AiBgEngine => {
                 self.listening = None;
-                cfg.ai.bg_engine = cfg.ai.bg_engine.cycle();
+                cfg.ai.bg_engine = if cfg.ai.enabled {
+                    cfg.ai.bg_engine.cycle()
+                } else {
+                    cfg.ai.bg_engine.cycle_non_ai()
+                };
                 None
             }
             SettingsHit::AiOcrEngine => {
@@ -446,15 +450,40 @@ impl SettingsBarState {
             (Language::En, AiProfile::Standard) => "AI Pack: Standard",
             (Language::En, AiProfile::Multilingual) => "AI Pack: Multilingual",
         };
-        let ai_bg_lbl = match (cfg.language, cfg.ai.bg_engine) {
+        let effective_bg = if cfg.ai.enabled || cfg.ai.bg_engine.is_non_ai() {
+            cfg.ai.bg_engine
+        } else {
+            BgEnginePref::RgbSoftThreshold
+        };
+        let ai_bg_lbl = match (cfg.language, effective_bg) {
             (Language::Vi, BgEnginePref::Auto) => "Tách nền: Tự động (AI)",
-            (Language::Vi, BgEnginePref::LiteU2NetP) => "Tách nền: U2-Netp Lite",
+            (Language::Vi, BgEnginePref::LiteU2NetP) => "Tách nền: U2-Netp (Lite)",
+            (Language::Vi, BgEnginePref::U2Net) => "Tách nền: U2-Net",
+            (Language::Vi, BgEnginePref::ModNet) => "Tách nền: MODNet",
             (Language::Vi, BgEnginePref::QualityRmbg14) => "Tách nền: RMBG-1.4",
-            (Language::Vi, BgEnginePref::FastAlgoV2) => "Tách nền: Nhanh V2",
-            (Language::En, BgEnginePref::Auto) => "BG: Auto (AI -> V2)",
-            (Language::En, BgEnginePref::LiteU2NetP) => "BG: U2-Netp Lite",
-            (Language::En, BgEnginePref::QualityRmbg14) => "BG: RMBG-1.4 Quality",
-            (Language::En, BgEnginePref::FastAlgoV2) => "BG: Fast Algo V2",
+            (Language::Vi, BgEnginePref::Ormbg) => "Tách nền: ORMBG",
+            (Language::Vi, BgEnginePref::IsNetGeneral) => "Tách nền: IS-Net General",
+            (Language::Vi, BgEnginePref::IsNetAnime) => "Tách nền: IS-Net Anime",
+            (Language::Vi, BgEnginePref::BiRefNetLite) => "Tách nền: BiRefNet Lite",
+            (Language::Vi, BgEnginePref::Ben2) => "Tách nền: BEN2",
+            (Language::Vi, BgEnginePref::Rmbg20) => "Tách nền: RMBG-2.0",
+            (Language::Vi, BgEnginePref::CbCrChromaKey) => "Tách nền: CbCr Chroma",
+            (Language::Vi, BgEnginePref::RgbSoftThreshold) => "Tách nền: RGB Ngưỡng mềm",
+            (Language::Vi, BgEnginePref::FastAlgoV2) => "Tách nền: Đa tiêu chí V3",
+            (Language::En, BgEnginePref::Auto) => "BG: Auto (AI -> RGB)",
+            (Language::En, BgEnginePref::LiteU2NetP) => "BG: U2-Netp (Lite)",
+            (Language::En, BgEnginePref::U2Net) => "BG: U2-Net",
+            (Language::En, BgEnginePref::ModNet) => "BG: MODNet",
+            (Language::En, BgEnginePref::QualityRmbg14) => "BG: RMBG-1.4",
+            (Language::En, BgEnginePref::Ormbg) => "BG: ORMBG",
+            (Language::En, BgEnginePref::IsNetGeneral) => "BG: IS-Net General",
+            (Language::En, BgEnginePref::IsNetAnime) => "BG: IS-Net Anime",
+            (Language::En, BgEnginePref::BiRefNetLite) => "BG: BiRefNet Lite",
+            (Language::En, BgEnginePref::Ben2) => "BG: BEN2",
+            (Language::En, BgEnginePref::Rmbg20) => "BG: RMBG-2.0",
+            (Language::En, BgEnginePref::CbCrChromaKey) => "BG: CbCr Chroma Key",
+            (Language::En, BgEnginePref::RgbSoftThreshold) => "BG: RGB Soft Threshold",
+            (Language::En, BgEnginePref::FastAlgoV2) => "BG: Multi-Cue V3",
         };
         let ai_ocr_lbl = match (cfg.language, cfg.ai.ocr_engine) {
             (Language::Vi, OcrEnginePref::Auto) => "OCR: Tự động (VI/EN)",

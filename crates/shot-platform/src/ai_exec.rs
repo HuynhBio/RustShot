@@ -7,10 +7,10 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use shot_core::ai::{
-    ctc_greedy_decode_utf8, extract_dbnet_text_boxes, join_ocr_lines, preprocess_rgb_nchw,
-    upsample_matte_bilinear, AiConfig, AiProfile, BgEnginePref, OcrEnginePref, DICT_OCR_MULTI,
-    DICT_OCR_VI_EN, MODEL_OCR_DET, MODEL_OCR_REC_MULTI, MODEL_OCR_REC_VI_EN, MODEL_RMBG14,
-    MODEL_U2NETP,
+    apply_sigmoid_if_logits, ctc_greedy_decode_utf8, extract_dbnet_text_boxes, join_ocr_lines,
+    preprocess_rgb_nchw, upsample_matte_bilinear, AiConfig, AiProfile, BgEnginePref, BgModelSpec,
+    OcrEnginePref, ALL_BG_AI_ENGINES, DICT_OCR_MULTI, DICT_OCR_VI_EN, MODEL_OCR_DET,
+    MODEL_OCR_REC_MULTI, MODEL_OCR_REC_VI_EN,
 };
 use shot_core::filter::{refine_ai_matte_edges, BgRemoveMask};
 use shot_core::{err, RawImage, Rect};
@@ -89,31 +89,45 @@ pub fn find_model_file(cfg: &AiConfig, filename: &str) -> Option<String> {
     None
 }
 
-/// Picks `(model_path, input_size, mean, std)` for AI background removal according to `cfg`.
+/// Lists candidate `(model_path, BgModelSpec)` pairs in priority order for `cfg`.
+fn resolve_bg_model_candidates(cfg: &AiConfig) -> Vec<(String, BgModelSpec)> {
+    let mut out = Vec::new();
+    if cfg.bg_engine.is_non_ai() {
+        return out;
+    }
+    if let Some(spec) = cfg.bg_engine.spec() {
+        if let Some(p) = find_model_file(cfg, spec.filename) {
+            out.push((p, spec));
+        }
+        return out;
+    }
+    // `BgEnginePref::Auto`: in `Lite` profile try fast models first; otherwise highest-quality first.
+    if cfg.profile == AiProfile::Lite {
+        for eng in [BgEnginePref::LiteU2NetP, BgEnginePref::ModNet, BgEnginePref::U2Net] {
+            if let Some(spec) = eng.spec() {
+                if let Some(p) = find_model_file(cfg, spec.filename) {
+                    out.push((p, spec));
+                }
+            }
+        }
+    }
+    for eng in ALL_BG_AI_ENGINES {
+        if let Some(spec) = eng.spec() {
+            if out.iter().any(|(_, s)| s.engine == spec.engine) {
+                continue;
+            }
+            if let Some(p) = find_model_file(cfg, spec.filename) {
+                out.push((p, spec));
+            }
+        }
+    }
+    out
+}
+
+/// Picks `(model_path, BgModelSpec)` for AI background removal across all 10 supported models.
 #[must_use]
-pub fn resolve_bg_model(cfg: &AiConfig) -> Option<(String, u32, [f32; 3], [f32; 3])> {
-    if cfg.bg_engine == BgEnginePref::FastAlgoV2 {
-        return None;
-    }
-    let rmbg = find_model_file(cfg, MODEL_RMBG14);
-    let u2 = find_model_file(cfg, MODEL_U2NETP);
-    match cfg.bg_engine {
-        BgEnginePref::LiteU2NetP => {
-            u2.map(|p| (p, 320, [0.485, 0.456, 0.406], [0.229, 0.224, 0.225]))
-        }
-        BgEnginePref::QualityRmbg14 => {
-            rmbg.map(|p| (p, 1024, [0.5, 0.5, 0.5], [1.0, 1.0, 1.0]))
-        }
-        BgEnginePref::Auto => match cfg.profile {
-            AiProfile::Lite => u2
-                .map(|p| (p, 320, [0.485, 0.456, 0.406], [0.229, 0.224, 0.225]))
-                .or_else(|| rmbg.map(|p| (p, 1024, [0.5, 0.5, 0.5], [1.0, 1.0, 1.0]))),
-            AiProfile::Standard | AiProfile::Multilingual => rmbg
-                .map(|p| (p, 1024, [0.5, 0.5, 0.5], [1.0, 1.0, 1.0]))
-                .or_else(|| u2.map(|p| (p, 320, [0.485, 0.456, 0.406], [0.229, 0.224, 0.225]))),
-        },
-        BgEnginePref::FastAlgoV2 => None,
-    }
+pub fn resolve_bg_model(cfg: &AiConfig) -> Option<(String, BgModelSpec)> {
+    resolve_bg_model_candidates(cfg).into_iter().next()
 }
 
 /// Returns `true` when AI is enabled and both `onnxruntime` and a matching AI BG model exist.
@@ -122,47 +136,69 @@ pub fn has_ai_bg_model(cfg: &AiConfig) -> bool {
     cfg.enabled && find_ort_library(cfg).is_some() && resolve_bg_model(cfg).is_some()
 }
 
-/// Runs CPU ONNX background removal (`RMBG-1.4` or `U2-Netp`) on `crop` inside `img`.
-/// Returns `Ok(None)` if AI is disabled or model/runtime is not installed (caller falls back to V2).
-pub fn run_ai_remove_bg(
-    img: &RawImage,
-    crop: Rect,
-    cfg: &AiConfig,
-) -> Result<Option<BgRemoveMask>, i32> {
-    if !cfg.enabled {
-        return Ok(None);
-    }
-    let Some(vis) = img.clamp_crop(crop) else {
-        return Ok(None);
-    };
-    if vis.w < 8 || vis.h < 8 {
-        return Ok(None);
-    }
-    let Some(ort_path) = find_ort_library(cfg) else {
-        return Ok(None);
-    };
-    let Some((model_path, size, mean, std)) = resolve_bg_model(cfg) else {
-        return Ok(None);
-    };
-
-    let mut input = preprocess_rgb_nchw(img, vis, size, size, mean, std);
-    if input.is_empty() {
-        return Ok(None);
-    }
-
-    let mut runner = OrtSessionRunner::load(&ort_path, &model_path, 4)?;
-    let shape = [1i64, 3, size as i64, size as i64];
-    let (out_dims, out_data) = runner.run_f32_1in_1out(&shape, &mut input)?;
-
-    // Determine output spatial dimensions (supports [1, 1, H, W] and [1, H, W]).
-    let (oh, ow) = if out_dims.len() >= 4 {
-        (out_dims[2] as u32, out_dims[3] as u32)
+/// Extracts `(width, height, plane_offset)` for the alpha matte plane from any common ONNX layout:
+/// `[1, 1, H, W]`, `[1, 4, H, W]` (RGBA alpha = channel 3), `[1, H, W, 1]` (NHWC), `[1, H, W]`, `[H, W]`.
+fn decode_matte_layout(out_dims: &[i64], fallback_w: u32, fallback_h: u32) -> (u32, u32, usize) {
+    if out_dims.len() >= 4 {
+        let d1 = out_dims[1].max(1) as u32;
+        let d2 = out_dims[2].max(1) as u32;
+        let d3 = out_dims[3].max(1) as u32;
+        if d3 == 1 && d1 > 4 && d2 > 4 {
+            // NHWC: [1, H, W, 1]
+            (d2, d1, 0)
+        } else if d1 == 4 && d2 > 4 && d3 > 4 {
+            // NCHW RGBA: [1, 4, H, W] -> alpha is channel 3
+            let plane = (d2 as usize).saturating_mul(d3 as usize);
+            (d3, d2, plane.saturating_mul(3))
+        } else {
+            // Standard NCHW: [1, C, H, W]
+            (d3, d2, 0)
+        }
     } else if out_dims.len() == 3 {
-        (out_dims[1] as u32, out_dims[2] as u32)
+        let d0 = out_dims[0].max(1) as u32;
+        let d1 = out_dims[1].max(1) as u32;
+        let d2 = out_dims[2].max(1) as u32;
+        if d2 == 1 && d0 > 4 && d1 > 4 {
+            (d1, d0, 0)
+        } else {
+            (d2, d1, 0)
+        }
+    } else if out_dims.len() == 2 {
+        (out_dims[1].max(1) as u32, out_dims[0].max(1) as u32, 0)
     } else {
-        (size, size)
-    };
-    let mut alpha = upsample_matte_bilinear(&out_data, ow, oh, vis.w, vis.h);
+        (fallback_w, fallback_h, 0)
+    }
+}
+
+fn run_single_bg_model(
+    img: &RawImage,
+    vis: Rect,
+    ort_path: &str,
+    model_path: &str,
+    spec: BgModelSpec,
+) -> Result<BgRemoveMask, i32> {
+    let mut runner = OrtSessionRunner::load(ort_path, model_path, 4)?;
+    let (in_w, in_h) = runner
+        .input_fixed_wh()
+        .unwrap_or((spec.input_size, spec.input_size));
+    let mut input = preprocess_rgb_nchw(img, vis, in_w, in_h, spec.mean, spec.std);
+    if input.is_empty() {
+        return Err(err::ERR_INVALID_ARG);
+    }
+
+    let shape = [1i64, 3, in_h as i64, in_w as i64];
+    let (out_dims, mut out_data) = runner.run_f32_1in_1out(&shape, &mut input)?;
+    drop(runner);
+
+    let (ow, oh, plane_off) = decode_matte_layout(&out_dims, in_w, in_h);
+    let plane_len = (ow as usize).saturating_mul(oh as usize);
+    let plane_end = plane_off.saturating_add(plane_len);
+    if plane_len == 0 || out_data.len() < plane_end {
+        return Err(err::ERR_ENCODE_FAILED);
+    }
+    let matte = &mut out_data[plane_off..plane_end];
+    apply_sigmoid_if_logits(matte, spec.apply_sigmoid);
+    let mut alpha = upsample_matte_bilinear(matte, ow, oh, vis.w, vis.h);
     if alpha.len() != (vis.w as usize) * (vis.h as usize) {
         return Err(err::ERR_ENCODE_FAILED);
     }
@@ -193,7 +229,41 @@ pub fn run_ai_remove_bg(
         (255, 255, 255)
     };
 
-    Ok(Some(BgRemoveMask { bg_rgb, alpha }))
+    Ok(BgRemoveMask { bg_rgb, alpha })
+}
+
+/// Runs CPU ONNX background removal (any of the 10 supported models) on `crop` inside `img`.
+/// Returns `Ok(None)` if AI is disabled or model/runtime is not installed (caller falls back to V3).
+pub fn run_ai_remove_bg(
+    img: &RawImage,
+    crop: Rect,
+    cfg: &AiConfig,
+) -> Result<Option<BgRemoveMask>, i32> {
+    if !cfg.enabled {
+        return Ok(None);
+    }
+    let Some(vis) = img.clamp_crop(crop) else {
+        return Ok(None);
+    };
+    if vis.w < 8 || vis.h < 8 {
+        return Ok(None);
+    }
+    let Some(ort_path) = find_ort_library(cfg) else {
+        return Ok(None);
+    };
+    let candidates = resolve_bg_model_candidates(cfg);
+    if candidates.is_empty() {
+        return Ok(None);
+    }
+
+    let mut last_err = err::ERR_ENCODE_FAILED;
+    for (model_path, spec) in candidates {
+        match run_single_bg_model(img, vis, &ort_path, &model_path, spec) {
+            Ok(mask) => return Ok(Some(mask)),
+            Err(e) => last_err = e,
+        }
+    }
+    Err(last_err)
 }
 
 /// Picks `(det_path, rec_path, dict_path)` for ONNX OCR according to `cfg`.
@@ -321,6 +391,60 @@ mod tests {
         let img = RawImage::new(32, 32, alloc::vec![0xFFFF_FFFFu32; 32 * 32].into_boxed_slice());
         assert_eq!(run_ai_remove_bg(&img, img.full_rect(), &cfg), Ok(None));
         assert_eq!(run_ai_ocr_onnx(&img, img.full_rect(), &cfg), Ok(None));
+    }
+
+    #[test]
+    fn decode_matte_layout_supports_nchw_nhwc_rgba_and_2d() {
+        assert_eq!(decode_matte_layout(&[1, 1, 512, 1024], 320, 320), (1024, 512, 0));
+        assert_eq!(decode_matte_layout(&[1, 512, 1024, 1], 320, 320), (1024, 512, 0));
+        assert_eq!(
+            decode_matte_layout(&[1, 4, 256, 256], 320, 320),
+            (256, 256, 3 * 256 * 256)
+        );
+        assert_eq!(decode_matte_layout(&[1, 320, 640], 320, 320), (640, 320, 0));
+        assert_eq!(decode_matte_layout(&[480, 640], 320, 320), (640, 480, 0));
+    }
+
+    #[test]
+    #[ignore]
+    fn real_installed_bg_models_produce_valid_masks() {
+        let models_dir = r"F:\Git\RustShot\target-min\x86_64-pc-windows-msvc\release-min\models";
+        // 128x128 white background with a bright red square in the center [32..96, 32..96].
+        let w = 128u32;
+        let h = 128u32;
+        let mut px = alloc::vec![0xFFFF_FFFFu32; (w * h) as usize];
+        for y in 32..96 {
+            for x in 32..96 {
+                px[(y * w + x) as usize] = 0xFFE6_1A1Au32;
+            }
+        }
+        let img = RawImage::new(w, h, px.into_boxed_slice());
+
+        for eng in [
+            BgEnginePref::QualityRmbg14,
+            BgEnginePref::Ben2,
+            BgEnginePref::Rmbg20,
+        ] {
+            let mut cfg = AiConfig::default();
+            cfg.enabled = true;
+            cfg.bg_engine = eng;
+            cfg.models_dir = String::from(models_dir);
+            if !has_ai_bg_model(&cfg) {
+                continue;
+            }
+            let mask = run_ai_remove_bg(&img, img.full_rect(), &cfg)
+                .expect("AI model inference must succeed")
+                .expect("AI model must return Some(BgRemoveMask)");
+            let center = mask.alpha[(64 * w + 64) as usize];
+            let corner = mask.alpha[(4 * w + 4) as usize];
+            assert!(
+                center >= 200 && corner <= 20,
+                "model {} produced invalid matte: center={} corner={}",
+                eng.as_str(),
+                center,
+                corner
+            );
+        }
     }
 }
 

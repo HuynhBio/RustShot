@@ -2,7 +2,7 @@
 
 use alloc::vec::Vec;
 
-use crate::ai::{AiConfig, BgEnginePref};
+use crate::ai::AiConfig;
 use crate::annotation::{Annotation, AnnotationStore, FontFamily};
 use crate::compositor::{
     dimension_badge_rect, text_bold_btn_rect, text_color_btn_rect, text_font_pill_rect,
@@ -10,7 +10,7 @@ use crate::compositor::{
 };
 use crate::dirty::DirtyRegion;
 use crate::filter::{
-    compute_bg_remove_mask, BgRemoveMask, BgRemoveMode, BG_REMOVE_DEFAULT_TOLERANCE,
+    compute_bg_remove_mask_with_algo, BgRemoveMask, BgRemoveMode, BG_REMOVE_DEFAULT_TOLERANCE,
 };
 use crate::ini::Language;
 use crate::raster::snap_angle_45;
@@ -892,13 +892,18 @@ impl AppState {
         {
             return;
         }
-        self.bg_remove_mask = compute_bg_remove_mask(bg, sel, self.bg_remove_tolerance);
+        self.bg_remove_mask = compute_bg_remove_mask_with_algo(
+            bg,
+            sel,
+            self.bg_remove_tolerance,
+            self.ai_config.bg_engine.non_ai_algo(),
+        );
         self.bg_remove_cache_rect = Some(sel);
         self.bg_remove_cache_tol = self.bg_remove_tolerance;
         self.bg_remove_cache_ai = false;
     }
 
-    /// Applies an AI-computed `BgRemoveMask` from the platform layer, or falls back cleanly to Algo V2.
+    /// Applies an AI-computed `BgRemoveMask` from the platform layer, or falls back cleanly to the selected non-AI algorithm.
     pub fn apply_ai_bg_remove_mask(&mut self, rect: Rect, mask: Option<BgRemoveMask>, bg: &RawImage) {
         self.bg_remove_needs_ai = false;
         if let Some(m) = mask {
@@ -910,24 +915,29 @@ impl AppState {
                 return;
             }
         }
-        // Fallback to fast Algo V2 cleanly without breaking the user flow.
+        // Fallback to configured non-AI algorithm cleanly without breaking the user flow.
         self.bg_remove_uses_ai = false;
         self.bg_remove_cache_ai = false;
-        self.bg_remove_mask = compute_bg_remove_mask(bg, rect, self.bg_remove_tolerance);
+        self.bg_remove_mask = compute_bg_remove_mask_with_algo(
+            bg,
+            rect,
+            self.bg_remove_tolerance,
+            self.ai_config.bg_engine.non_ai_algo(),
+        );
         self.bg_remove_cache_rect = Some(rect);
         self.bg_remove_cache_tol = self.bg_remove_tolerance;
         self.dirty.mark(rect);
     }
 
     /// Triggers the unified Remove-Background toggle (prefers AI when installed; `force_algo_v2`
-    /// forces instant algorithmic V2).
+    /// forces the instant non-AI algorithm).
     pub fn toggle_bg_remove(&mut self, force_algo_v2: bool, screen_w: u32, screen_h: u32) {
         let Some(sel) = self.selection else {
             return;
         };
         let want_ai = !force_algo_v2
             && self.ai_bg_available
-            && self.ai_config.bg_engine != BgEnginePref::FastAlgoV2;
+            && !self.ai_config.bg_engine.is_non_ai();
         if self.bg_remove_mode.is_active() && self.bg_remove_uses_ai != want_ai {
             // Switching engine (e.g. Shift-click to drop from AI -> V2) keeps current mode active.
             self.bg_remove_uses_ai = want_ai;

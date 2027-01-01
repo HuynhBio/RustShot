@@ -17,10 +17,15 @@ pub const ORT_API_VERSION: u32 = 17;
 pub const ORT_API_VERSION_FALLBACK: u32 = 10;
 
 const ORT_LOGGING_LEVEL_ERROR: c_int = 3;
+const ORT_DISABLE_ALL: c_int = 0;
+const ORT_ENABLE_BASIC: c_int = 1;
 const ORT_ENABLE_ALL: c_int = 99;
 const ORT_ARENA_ALLOCATOR: c_int = 1;
 const ORT_MEM_TYPE_DEFAULT: c_int = 0;
 const ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT: c_int = 1;
+const ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8: c_int = 2;
+const ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16: c_int = 10;
+const ONNX_TENSOR_ELEMENT_DATA_TYPE_DOUBLE: c_int = 11;
 
 // Exact `struct OrtApi` vtable slot indices (guaranteed immutable across ORT versions).
 const SLOT_CREATE_ENV: usize = 3;
@@ -30,10 +35,13 @@ const SLOT_CREATE_SESSION_OPTIONS: usize = 10;
 const SLOT_DISABLE_CPU_MEM_ARENA: usize = 19;
 const SLOT_SET_GRAPH_OPT_LEVEL: usize = 23;
 const SLOT_SET_INTRA_OP_THREADS: usize = 24;
+const SLOT_SESSION_GET_INPUT_TYPE_INFO: usize = 33;
 const SLOT_SESSION_GET_INPUT_NAME: usize = 36;
 const SLOT_SESSION_GET_OUTPUT_NAME: usize = 37;
 const SLOT_CREATE_TENSOR_WITH_DATA: usize = 49;
 const SLOT_GET_TENSOR_MUTABLE_DATA: usize = 51;
+const SLOT_CAST_TYPE_INFO_TO_TENSOR_INFO: usize = 55;
+const SLOT_GET_TENSOR_ELEMENT_TYPE: usize = 60;
 const SLOT_GET_DIMENSIONS_COUNT: usize = 61;
 const SLOT_GET_DIMENSIONS: usize = 62;
 const SLOT_GET_TENSOR_TYPE_AND_SHAPE: usize = 65;
@@ -45,6 +53,7 @@ const SLOT_RELEASE_STATUS: usize = 93;
 const SLOT_RELEASE_MEMORY_INFO: usize = 94;
 const SLOT_RELEASE_SESSION: usize = 95;
 const SLOT_RELEASE_VALUE: usize = 96;
+const SLOT_RELEASE_TYPE_INFO: usize = 98;
 const SLOT_RELEASE_TENSOR_TYPE_AND_SHAPE_INFO: usize = 99;
 const SLOT_RELEASE_SESSION_OPTIONS: usize = 100;
 
@@ -83,6 +92,12 @@ type FnCreateSessionOptions = unsafe extern "system" fn(*mut *mut c_void) -> *mu
 type FnDisableCpuMemArena = unsafe extern "system" fn(*mut c_void) -> *mut c_void;
 type FnSetGraphOptLevel = unsafe extern "system" fn(*mut c_void, c_int) -> *mut c_void;
 type FnSetIntraOpThreads = unsafe extern "system" fn(*mut c_void, c_int) -> *mut c_void;
+type FnSessionGetInputTypeInfo =
+    unsafe extern "system" fn(*const c_void, usize, *mut *mut c_void) -> *mut c_void;
+type FnCastTypeInfoToTensorInfo =
+    unsafe extern "system" fn(*const c_void, *mut *const c_void) -> *mut c_void;
+type FnGetTensorElementType =
+    unsafe extern "system" fn(*const c_void, *mut c_int) -> *mut c_void;
 type FnSessionGetIoName = unsafe extern "system" fn(
     *const c_void,
     usize,
@@ -211,6 +226,8 @@ pub struct OrtSessionRunner {
     mem_info: *mut c_void,
     input_name_c: Vec<u8>,
     output_name_c: Vec<u8>,
+    input_elem_type: c_int,
+    input_dims: Vec<i64>,
 }
 
 impl Drop for OrtSessionRunner {
@@ -276,34 +293,61 @@ impl OrtSessionRunner {
             let disable_arena: FnDisableCpuMemArena = slot(api, SLOT_DISABLE_CPU_MEM_ARENA);
             let _ = check_status(api, disable_arena(opts));
             let set_opt: FnSetGraphOptLevel = slot(api, SLOT_SET_GRAPH_OPT_LEVEL);
-            let _ = check_status(api, set_opt(opts, ORT_ENABLE_ALL));
             let set_threads: FnSetIntraOpThreads = slot(api, SLOT_SET_INTRA_OP_THREADS);
             let _ = check_status(api, set_threads(opts, threads.clamp(1, 4) as c_int));
 
             // Platform-correct `ORTCHAR_T` path encoding (UTF-16 on Windows, UTF-8 on Linux).
+            // Retry with lower graph optimization levels if a quantized model fails full fusion.
             let mut session: *mut c_void = ptr::null_mut();
             let create_sess: FnCreateSession = slot(api, SLOT_CREATE_SESSION);
-            let sess_status = {
-                #[cfg(windows)]
-                {
-                    let mut wide: Vec<u16> = model_path.encode_utf16().collect();
-                    wide.push(0);
-                    create_sess(env, wide.as_ptr(), opts, &mut session)
-                }
-                #[cfg(not(windows))]
-                {
-                    let mut cpath = Vec::with_capacity(model_path.len() + 1);
-                    cpath.extend_from_slice(model_path.as_bytes());
-                    cpath.push(0);
-                    create_sess(env, cpath.as_ptr().cast::<c_char>(), opts, &mut session)
-                }
+            #[cfg(windows)]
+            let model_path_os: Vec<u16> = {
+                let mut wide: Vec<u16> = model_path.encode_utf16().collect();
+                wide.push(0);
+                wide
             };
-            if let Err(e) = check_status(api, sess_status) {
+            #[cfg(not(windows))]
+            let model_path_os: Vec<u8> = {
+                let mut cpath = Vec::with_capacity(model_path.len() + 1);
+                cpath.extend_from_slice(model_path.as_bytes());
+                cpath.push(0);
+                cpath
+            };
+            let mut last_err = err::ERR_ENCODE_FAILED;
+            for &opt_level in &[ORT_ENABLE_ALL, ORT_ENABLE_BASIC, ORT_DISABLE_ALL] {
+                let _ = check_status(api, set_opt(opts, opt_level));
+                let sess_status = {
+                    #[cfg(windows)]
+                    {
+                        create_sess(env, model_path_os.as_ptr(), opts, &mut session)
+                    }
+                    #[cfg(not(windows))]
+                    {
+                        create_sess(
+                            env,
+                            model_path_os.as_ptr().cast::<c_char>(),
+                            opts,
+                            &mut session,
+                        )
+                    }
+                };
+                match check_status(api, sess_status) {
+                    Ok(()) => {
+                        last_err = 0;
+                        break;
+                    }
+                    Err(e) => {
+                        last_err = e;
+                        session = ptr::null_mut();
+                    }
+                }
+            }
+            if last_err != 0 || session.is_null() {
                 let rel_o: FnRelease = slot(api, SLOT_RELEASE_SESSION_OPTIONS);
                 let rel_e: FnRelease = slot(api, SLOT_RELEASE_ENV);
                 rel_o(opts);
                 rel_e(env);
-                return Err(e);
+                return Err(last_err);
             }
 
             let mut mem_info: *mut c_void = ptr::null_mut();
@@ -330,11 +374,60 @@ impl OrtSessionRunner {
                 mem_info,
                 input_name_c: Vec::new(),
                 output_name_c: Vec::new(),
+                input_elem_type: ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT,
+                input_dims: Vec::new(),
             };
             runner.input_name_c = runner.query_io_name(true)?;
             runner.output_name_c = runner.query_io_name(false)?;
+            runner.query_input_type_and_shape();
             Ok(runner)
         }
+    }
+
+    /// Returns fixed `(width, height)` required by the model's primary NCHW input tensor,
+    /// or `None` when spatial dimensions are dynamic (`<= 0`).
+    #[must_use]
+    pub fn input_fixed_wh(&self) -> Option<(u32, u32)> {
+        if self.input_dims.len() == 4 && self.input_dims[2] > 0 && self.input_dims[3] > 0 {
+            Some((self.input_dims[3] as u32, self.input_dims[2] as u32))
+        } else {
+            None
+        }
+    }
+
+    unsafe fn query_input_type_and_shape(&mut self) {
+        let mut type_info: *mut c_void = ptr::null_mut();
+        let get_ti: FnSessionGetInputTypeInfo = slot(self.api, SLOT_SESSION_GET_INPUT_TYPE_INFO);
+        if check_status(self.api, get_ti(self.session, 0, &mut type_info)).is_err()
+            || type_info.is_null()
+        {
+            return;
+        }
+        let mut tensor_info: *const c_void = ptr::null();
+        let cast_ti: FnCastTypeInfoToTensorInfo =
+            slot(self.api, SLOT_CAST_TYPE_INFO_TO_TENSOR_INFO);
+        if check_status(self.api, cast_ti(type_info, &mut tensor_info)).is_ok()
+            && !tensor_info.is_null()
+        {
+            let mut elem_type: c_int = ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT;
+            let get_et: FnGetTensorElementType = slot(self.api, SLOT_GET_TENSOR_ELEMENT_TYPE);
+            if check_status(self.api, get_et(tensor_info, &mut elem_type)).is_ok() {
+                self.input_elem_type = elem_type;
+            }
+            let mut ndims: usize = 0;
+            let get_ndims: FnGetDimensionsCount = slot(self.api, SLOT_GET_DIMENSIONS_COUNT);
+            if check_status(self.api, get_ndims(tensor_info, &mut ndims)).is_ok() && ndims > 0 {
+                let mut dims = vec![0i64; ndims.min(8)];
+                let get_dims: FnGetDimensions = slot(self.api, SLOT_GET_DIMENSIONS);
+                if check_status(self.api, get_dims(tensor_info, dims.as_mut_ptr(), dims.len()))
+                    .is_ok()
+                {
+                    self.input_dims = dims;
+                }
+            }
+        }
+        let rel_ti: FnRelease = slot(self.api, SLOT_RELEASE_TYPE_INFO);
+        rel_ti(type_info);
     }
 
     unsafe fn query_io_name(&self, is_input: bool) -> Result<Vec<u8>, i32> {
@@ -369,25 +462,47 @@ impl OrtSessionRunner {
         Ok(out)
     }
 
-    /// Runs a single `f32` input tensor and returns `(output_shape, output_f32_data)`.
+    /// Runs a single input tensor (auto-converting to `f16` if required by the model) and returns
+    /// `(output_shape, output_f32_data)` (auto-converting `f16` / `u8` / `f64` outputs to `f32`).
     pub fn run_f32_1in_1out(
         &mut self,
         shape: &[i64],
         data: &mut [f32],
     ) -> Result<(Vec<i64>, Vec<f32>), i32> {
-        // SAFETY: Input tensor wraps `data` for the duration of `Run`; output tensor is released before return.
+        // SAFETY: Input tensor wraps `data` (or `in_f16`) for the duration of `Run`;
+        // output tensor element type is inspected before reading and released before return.
         unsafe {
+            let mut in_f16: Vec<u16> = Vec::new();
+            let (in_ptr, in_bytes, in_dtype) =
+                if self.input_elem_type == ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16 {
+                    in_f16.reserve_exact(data.len());
+                    for &v in data.iter() {
+                        in_f16.push(shot_core::ai::f32_to_f16(v));
+                    }
+                    (
+                        in_f16.as_mut_ptr().cast::<c_void>(),
+                        in_f16.len() * core::mem::size_of::<u16>(),
+                        ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16,
+                    )
+                } else {
+                    (
+                        data.as_mut_ptr().cast::<c_void>(),
+                        core::mem::size_of_val(data),
+                        ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT,
+                    )
+                };
+
             let mut in_val: *mut c_void = ptr::null_mut();
             let create_tensor: FnCreateTensorWithData = slot(self.api, SLOT_CREATE_TENSOR_WITH_DATA);
             check_status(
                 self.api,
                 create_tensor(
                     self.mem_info,
-                    data.as_mut_ptr().cast::<c_void>(),
-                    core::mem::size_of_val(data),
+                    in_ptr,
+                    in_bytes,
                     shape.as_ptr(),
                     shape.len(),
-                    ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT,
+                    in_dtype,
                     &mut in_val,
                 ),
             )?;
@@ -413,6 +528,7 @@ impl OrtSessionRunner {
             );
             let rel_val: FnRelease = slot(self.api, SLOT_RELEASE_VALUE);
             rel_val(in_val);
+            drop(in_f16);
             if let Err(e) = run_res {
                 if !out_vals[0].is_null() {
                     rel_val(out_vals[0]);
@@ -433,9 +549,17 @@ impl OrtSessionRunner {
                 return Err(e);
             }
 
+            let mut out_elem_type: c_int = ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT;
+            let get_et: FnGetTensorElementType = slot(self.api, SLOT_GET_TENSOR_ELEMENT_TYPE);
+            let et_res = check_status(self.api, get_et(info, &mut out_elem_type));
+
             let mut ndims: usize = 0;
             let get_ndims: FnGetDimensionsCount = slot(self.api, SLOT_GET_DIMENSIONS_COUNT);
-            let ndims_res = check_status(self.api, get_ndims(info, &mut ndims));
+            let ndims_res = if et_res.is_ok() {
+                check_status(self.api, get_ndims(info, &mut ndims))
+            } else {
+                et_res
+            };
             let mut dims = vec![0i64; ndims.min(8)];
             let dims_res = if ndims_res.is_ok() && !dims.is_empty() {
                 let get_dims: FnGetDimensions = slot(self.api, SLOT_GET_DIMENSIONS);
@@ -472,8 +596,39 @@ impl OrtSessionRunner {
                 return Err(err::ERR_ENCODE_FAILED);
             }
 
-            let slice = core::slice::from_raw_parts(raw_ptr.cast::<f32>(), elem_count);
-            let out_vec = slice.to_vec();
+            let out_vec = match out_elem_type {
+                ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT => {
+                    core::slice::from_raw_parts(raw_ptr.cast::<f32>(), elem_count).to_vec()
+                }
+                ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16 => {
+                    let src = core::slice::from_raw_parts(raw_ptr.cast::<u16>(), elem_count);
+                    let mut v = Vec::with_capacity(elem_count);
+                    for &h in src {
+                        v.push(shot_core::ai::f16_to_f32(h));
+                    }
+                    v
+                }
+                ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8 => {
+                    let src = core::slice::from_raw_parts(raw_ptr.cast::<u8>(), elem_count);
+                    let mut v = Vec::with_capacity(elem_count);
+                    for &b in src {
+                        v.push((b as f32) * (1.0 / 255.0));
+                    }
+                    v
+                }
+                ONNX_TENSOR_ELEMENT_DATA_TYPE_DOUBLE => {
+                    let src = core::slice::from_raw_parts(raw_ptr.cast::<f64>(), elem_count);
+                    let mut v = Vec::with_capacity(elem_count);
+                    for &d in src {
+                        v.push(d as f32);
+                    }
+                    v
+                }
+                _ => {
+                    rel_val(out_val);
+                    return Err(err::ERR_UNSUPPORTED);
+                }
+            };
             rel_val(out_val);
             Ok((dims, out_vec))
         }
