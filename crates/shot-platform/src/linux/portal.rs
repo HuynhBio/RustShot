@@ -16,6 +16,7 @@ use super::png::decode_png;
 const DBUS_BUS_SESSION: c_int = 0;
 const DBUS_TYPE_BOOLEAN: c_int = b'b' as c_int;
 const DBUS_TYPE_UINT32: c_int = b'u' as c_int;
+const DBUS_TYPE_UINT64: c_int = b't' as c_int;
 const DBUS_TYPE_STRING: c_int = b's' as c_int;
 const DBUS_TYPE_OBJECT_PATH: c_int = b'o' as c_int;
 const DBUS_TYPE_ARRAY: c_int = b'a' as c_int;
@@ -330,10 +331,179 @@ pub fn capture_portal(_screen_index: Option<usize>) -> Result<RawImage, i32> {
     capture_portal_ex(false)
 }
 
-/// Captures the currently focused Wayland window silently via compositor D-Bus (`ScreenshotWindow`),
-/// without ever opening an OS screenshot dialog.
+/// Lets the user click any window on Cinnamon (`SelectWindow` -> `ScreenshotWindowById`,
+/// zero OS screenshot dialog) and returns the cropped window image.
+fn capture_cinnamon_select_window() -> Result<RawImage, i32> {
+    let dbus = DynLib::open_any(&[b"libdbus-1.so.3\0", b"libdbus-1.so\0"])?;
+
+    // SAFETY: Standard `libdbus-1.so.3` C ABI; cleans up messages, replies, errors, and temp file.
+    unsafe {
+        let err_init: DBusErrorInitFn = dbus.symbol(b"dbus_error_init\0")?;
+        let err_free: DBusErrorFreeFn = dbus.symbol(b"dbus_error_free\0")?;
+        let err_is_set: DBusErrorIsSetFn = dbus.symbol(b"dbus_error_is_set\0")?;
+        let bus_get: DBusBusGetFn = dbus.symbol(b"dbus_bus_get\0")?;
+        let conn_send_block: DBusConnectionSendReplyBlockFn =
+            dbus.symbol(b"dbus_connection_send_with_reply_and_block\0")?;
+        let conn_unref: DBusConnectionUnrefFn = dbus.symbol(b"dbus_connection_unref\0")?;
+        let msg_new_call: DBusMessageNewMethodCallFn =
+            dbus.symbol(b"dbus_message_new_method_call\0")?;
+        let msg_unref: DBusMessageUnrefFn = dbus.symbol(b"dbus_message_unref\0")?;
+        let iter_init_append: DBusMessageIterInitAppendFn =
+            dbus.symbol(b"dbus_message_iter_init_append\0")?;
+        let iter_append_basic: DBusMessageIterAppendBasicFn =
+            dbus.symbol(b"dbus_message_iter_append_basic\0")?;
+        let iter_init: DBusMessageIterInitFn = dbus.symbol(b"dbus_message_iter_init\0")?;
+        let iter_get_type: DBusMessageIterGetArgTypeFn =
+            dbus.symbol(b"dbus_message_iter_get_arg_type\0")?;
+        let iter_get_basic: DBusMessageIterGetBasicFn =
+            dbus.symbol(b"dbus_message_iter_get_basic\0")?;
+        let iter_next: DBusMessageIterNextFn = dbus.symbol(b"dbus_message_iter_next\0")?;
+
+        let mut derr = DBusErrorBuf([0; 8]);
+        err_init(&mut derr);
+        let conn = bus_get(DBUS_BUS_SESSION, &mut derr);
+        if conn.is_null() || err_is_set(&derr) != 0 {
+            err_free(&mut derr);
+            if !conn.is_null() {
+                conn_unref(conn);
+            }
+            return Err(err::ERR_UNSUPPORTED);
+        }
+
+        let dest = b"org.cinnamon.Screenshot\0".as_ptr().cast::<c_char>();
+        let obj = b"/org/cinnamon/Screenshot\0".as_ptr().cast::<c_char>();
+        let iface = b"org.cinnamon.Screenshot\0".as_ptr().cast::<c_char>();
+
+        // Step 1: `SelectWindow() -> t (u64 window_id)` — crosshair cursor, zero OS dialog.
+        let sel_msg = msg_new_call(dest, obj, iface, b"SelectWindow\0".as_ptr().cast::<c_char>());
+        if sel_msg.is_null() {
+            conn_unref(conn);
+            return Err(err::ERR_UNSUPPORTED);
+        }
+        err_init(&mut derr);
+        let sel_reply = conn_send_block(conn, sel_msg, 30_000, &mut derr);
+        msg_unref(sel_msg);
+        if sel_reply.is_null() || err_is_set(&derr) != 0 {
+            let was_cancelled = err_is_set(&derr) != 0 && {
+                // `org.cinnamon.Screenshot.Cancelled` or timeout when user presses Esc.
+                let name_ptr = *( (&derr as *const DBusErrorBuf).cast::<*const c_char>() );
+                let name = cstr_bytes(name_ptr);
+                name.windows(6).any(|w| w.eq_ignore_ascii_case(b"cancel"))
+            };
+            err_free(&mut derr);
+            if !sel_reply.is_null() {
+                msg_unref(sel_reply);
+            }
+            conn_unref(conn);
+            return Err(if was_cancelled {
+                err::ERR_CANCELLED
+            } else {
+                err::ERR_UNSUPPORTED
+            });
+        }
+
+        let mut win_id: u64 = 0;
+        let mut rit = DBusIterBuf([0; 16]);
+        if iter_init(sel_reply, &mut rit) != 0 && iter_get_type(&mut rit) == DBUS_TYPE_UINT64 {
+            iter_get_basic(&mut rit, (&mut win_id as *mut u64).cast::<c_void>());
+        }
+        msg_unref(sel_reply);
+
+        if win_id == 0 {
+            conn_unref(conn);
+            return Err(err::ERR_CANCELLED);
+        }
+
+        // Step 2: `ScreenshotWindowById(t id, b include_frame, b flash, s filename, b include_cursor) -> bs`
+        let tmp_path = b"/tmp/rustshot_wl_win.png\0";
+        let cap_msg = msg_new_call(
+            dest,
+            obj,
+            iface,
+            b"ScreenshotWindowById\0".as_ptr().cast::<c_char>(),
+        );
+        if cap_msg.is_null() {
+            conn_unref(conn);
+            return Err(err::ERR_CAPTURE_FAILED);
+        }
+        let mut it = DBusIterBuf([0; 16]);
+        iter_init_append(cap_msg, &mut it);
+        let true_v: u32 = 1;
+        let false_v: u32 = 0;
+        let fname_ptr: *const c_char = tmp_path.as_ptr().cast::<c_char>();
+        let _ = iter_append_basic(
+            &mut it,
+            DBUS_TYPE_UINT64,
+            (&win_id as *const u64).cast::<c_void>(),
+        );
+        let _ = iter_append_basic(
+            &mut it,
+            DBUS_TYPE_BOOLEAN,
+            (&true_v as *const u32).cast::<c_void>(),
+        );
+        let _ = iter_append_basic(
+            &mut it,
+            DBUS_TYPE_BOOLEAN,
+            (&false_v as *const u32).cast::<c_void>(),
+        );
+        let _ = iter_append_basic(
+            &mut it,
+            DBUS_TYPE_STRING,
+            (&fname_ptr as *const *const c_char).cast::<c_void>(),
+        );
+        let _ = iter_append_basic(
+            &mut it,
+            DBUS_TYPE_BOOLEAN,
+            (&false_v as *const u32).cast::<c_void>(),
+        );
+
+        err_init(&mut derr);
+        let cap_reply = conn_send_block(conn, cap_msg, 3000, &mut derr);
+        msg_unref(cap_msg);
+        if cap_reply.is_null() || err_is_set(&derr) != 0 {
+            err_free(&mut derr);
+            if !cap_reply.is_null() {
+                msg_unref(cap_reply);
+            }
+            conn_unref(conn);
+            return Err(err::ERR_CAPTURE_FAILED);
+        }
+
+        let mut saved_path: Option<Vec<u8>> = None;
+        let mut crit = DBusIterBuf([0; 16]);
+        if iter_init(cap_reply, &mut crit) != 0 && iter_get_type(&mut crit) == DBUS_TYPE_BOOLEAN {
+            let mut ok_flag: u32 = 0;
+            iter_get_basic(&mut crit, (&mut ok_flag as *mut u32).cast::<c_void>());
+            if ok_flag != 0 {
+                if iter_next(&mut crit) != 0 && iter_get_type(&mut crit) == DBUS_TYPE_STRING {
+                    let mut p: *const c_char = ptr::null();
+                    iter_get_basic(&mut crit, (&mut p as *mut *const c_char).cast::<c_void>());
+                    let mut v = cstr_bytes(p).to_vec();
+                    v.push(0);
+                    saved_path = Some(v);
+                } else {
+                    saved_path = Some(tmp_path.to_vec());
+                }
+            }
+        }
+        msg_unref(cap_reply);
+        conn_unref(conn);
+
+        let path_nul = saved_path.ok_or(err::ERR_CAPTURE_FAILED)?;
+        let data = read_all_file_cstr(&path_nul);
+        let _ = unlink(path_nul.as_ptr().cast::<c_char>());
+        decode_png(&data?)
+    }
+}
+
+/// Captures a single Wayland window silently: prefers Cinnamon's click-to-pick `SelectWindow` +
+/// `ScreenshotWindowById` (zero OS dialog), falling back to `ScreenshotWindow` on GNOME.
 pub fn capture_active_window_silent() -> Result<RawImage, i32> {
-    capture_shell_dbus(true)
+    match capture_cinnamon_select_window() {
+        Ok(img) => Ok(img),
+        Err(code) if code == err::ERR_CANCELLED => Err(err::ERR_CANCELLED),
+        Err(_) => capture_shell_dbus(true),
+    }
 }
 
 fn capture_portal_ex(interactive: bool) -> Result<RawImage, i32> {
