@@ -280,11 +280,12 @@ struct XColor {
 }
 
 /// Fixed 512 KB MIT-SHM strip attached once to X11 for zero-socket-copy `XShmPutImage` blits.
+/// `shminfo` MUST be heap-boxed because `XShmCreateImage` stores `&mut shminfo` inside `ximg->obdata`.
 struct XShmStrip {
     _xext: DynLib,
     dpy: *mut c_void,
     ximg: *mut XImage,
-    shminfo: XShmSegmentInfo,
+    shminfo: Box<XShmSegmentInfo>,
     shm_detach: XShmDetachFn,
     shm_put: XShmPutImageFn,
 }
@@ -309,7 +310,8 @@ impl XShmStrip {
             return None;
         }
 
-        let mut shminfo: XShmSegmentInfo = core::mem::zeroed();
+        // Heap-box `shminfo` so its address stays pinned after `XShmStrip` is returned by value.
+        let mut shminfo: Box<XShmSegmentInfo> = Box::new(core::mem::zeroed());
         // Use 1024×128 (= SCRATCH_BUF_PIXELS) to stay within X11's 16-bit CARD16 width limit.
         let ximg = create_img(
             dpy,
@@ -317,7 +319,7 @@ impl XShmStrip {
             depth as c_uint,
             ZPIXMAP,
             ptr::null_mut(),
-            &mut shminfo,
+            &mut *shminfo,
             1024,
             (SCRATCH_BUF_PIXELS / 1024) as c_uint,
         );
@@ -351,7 +353,7 @@ impl XShmStrip {
         // error so XWayland/container environments fall back cleanly to `XPutImage`.
         XSHM_ATTACH_ERR.store(false, Ordering::SeqCst);
         let prev_handler = x_set_err(Some(xshm_error_handler));
-        let attached = shm_attach(dpy, &mut shminfo) != 0;
+        let attached = shm_attach(dpy, &mut *shminfo) != 0;
         let _ = x_sync(dpy, 0);
         let _ = x_set_err(prev_handler);
         let _ = shmctl(shminfo.shmid, IPC_RMID, ptr::null_mut());
@@ -404,7 +406,7 @@ impl Drop for XShmStrip {
     fn drop(&mut self) {
         // SAFETY: Detaches MIT-SHM segment, unmaps shared memory, and destroys XImage.
         unsafe {
-            let _ = (self.shm_detach)(self.dpy, &mut self.shminfo);
+            let _ = (self.shm_detach)(self.dpy, &mut *self.shminfo);
             let _ = shmdt(self.shminfo.shmaddr.cast::<c_void>());
             (*self.ximg).data = ptr::null_mut();
             if let Some(d) = (*self.ximg).f_destroy_image {
