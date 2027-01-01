@@ -144,6 +144,77 @@ fn verify_file_sha256(path: &str, expected_hex: &str) -> bool {
     hex.as_slice() == expected_hex.as_bytes()
 }
 
+/// Downloads and extracts `onnxruntime.dll` (Windows) or `libonnxruntime.so` (Linux) using
+/// the OS built-in `tar` utility (Windows 10/11 & Linux both ship `tar` out of the box).
+fn ensure_ort_runtime(backend: &impl PlatformBackend, install_dir: &str) -> bool {
+    let dst = join_native_path(install_dir, ort_library_filename());
+    if file_exists_nonempty(&dst) {
+        return true;
+    }
+    #[cfg(windows)]
+    let (url, archive_name, inner_rel) = (
+        "https://github.com/microsoft/onnxruntime/releases/download/v1.20.1/onnxruntime-win-x64-1.20.1.zip",
+        "ort_tmp.zip",
+        "onnxruntime-win-x64-1.20.1/lib/onnxruntime.dll",
+    );
+    #[cfg(not(windows))]
+    let (url, archive_name, inner_rel) = (
+        "https://github.com/microsoft/onnxruntime/releases/download/v1.20.1/onnxruntime-linux-x64-1.20.1.tgz",
+        "ort_tmp.tgz",
+        "onnxruntime-linux-x64-1.20.1/lib/libonnxruntime.so.1.20.1",
+    );
+
+    let archive_path = join_native_path(install_dir, archive_name);
+    let _ = write_stdout(b"  [GET]  ");
+    let _ = write_stdout(ort_library_filename().as_bytes());
+    let _ = write_stdout(b" ... ");
+    let mut last_mb = 0u64;
+    let dl = backend.download_url_to_file(url, &archive_path, &mut |done, _| {
+        let mb = done / (1024 * 1024);
+        if mb > last_mb {
+            last_mb = mb;
+            let mut nb = [0u8; 20];
+            let _ = write_stdout(format_u64(mb, &mut nb));
+            let _ = write_stdout(b"MB ");
+        }
+    });
+    if dl.is_err() {
+        let _ = std::fs::remove_file(&archive_path);
+        let _ = write_stdout(b"FAILED\n");
+        return false;
+    }
+
+    let mut extracted = false;
+    let mut cmd = std::process::Command::new("tar");
+    cmd.args(["-xf", &archive_path, "-C", install_dir, inner_rel]);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    if cmd.status().is_ok_and(|s| s.success()) {
+        let src = join_native_path(install_dir, inner_rel);
+        if std::fs::rename(&src, &dst).is_ok() || std::fs::copy(&src, &dst).is_ok() {
+            extracted = file_exists_nonempty(&dst);
+        }
+        // Clean up temporary extracted subdirectory.
+        #[cfg(windows)]
+        let top_dir = join_native_path(install_dir, "onnxruntime-win-x64-1.20.1");
+        #[cfg(not(windows))]
+        let top_dir = join_native_path(install_dir, "onnxruntime-linux-x64-1.20.1");
+        let _ = std::fs::remove_dir_all(&top_dir);
+    }
+    let _ = std::fs::remove_file(&archive_path);
+    let _ = write_stdout(if extracted { b"OK\n" } else { b"FAILED\n" });
+    extracted
+}
+
+/// Ensures `onnxruntime` + all models for `cfg.ai.profile` are installed (auto-downloads missing files).
+/// Called automatically when the user turns AI ON in `RustShot --setting` and saves.
+pub fn ensure_ai_models_installed(backend: &impl PlatformBackend, cfg: &AppConfig) -> i32 {
+    run_ai_command(backend, AiCliAction::Install(Some(cfg.ai.profile)), cfg)
+}
+
 /// Executes `RustShot ai status | install [profile] | remove` and returns process exit code.
 pub fn run_ai_command(
     backend: &impl PlatformBackend,
@@ -154,7 +225,9 @@ pub fn run_ai_command(
     match action {
         AiCliAction::Status => {
             let _ = write_stdout(b"RustShot CPU AI Status\n");
-            let _ = write_stdout(b"  models_dir : ");
+            let _ = write_stdout(b"  ai_enabled : ");
+            let _ = write_stdout(if cfg.ai.enabled { b"true" } else { b"false" });
+            let _ = write_stdout(b"\n  models_dir : ");
             let _ = write_stdout(install_dir.as_bytes());
             let _ = write_stdout(b"\n  ai_profile : ");
             let _ = write_stdout(cfg.ai.profile.as_str().as_bytes());
@@ -195,6 +268,9 @@ pub fn run_ai_command(
             let _ = write_stdout(b"\n");
 
             let mut failed = false;
+            if find_ort_library(&cfg.ai).is_none() && !ensure_ort_runtime(backend, &install_dir) {
+                failed = true;
+            }
             for asset in assets_for_profile(profile) {
                 let dest = join_native_path(&install_dir, asset.filename);
                 if file_exists_nonempty(&dest) {

@@ -30,6 +30,7 @@ pub enum OverlayAction {
     Pin(Rect),
     Record(Rect),
     Scroll(Rect),
+    Ocr { rect: Rect, preview: bool },
     Upload(Rect),
     OpenExternal(Rect),
 }
@@ -1150,6 +1151,12 @@ impl AppState {
                             self.toggle_bg_remove(mods.shift, screen_w, screen_h);
                             return None;
                         }
+                        ToolbarButton::Ocr => {
+                            return Some(OverlayAction::Ocr {
+                                rect: sel,
+                                preview: mods.shift,
+                            });
+                        }
                         _ => return btn.to_action(sel),
                     }
                 }
@@ -1842,6 +1849,28 @@ impl AppState {
         }
         if self.shortcuts.matches(ShortcutAction::ScrollCapture, key, mods) {
             return self.selection.filter(|s| !s.is_empty()).map(OverlayAction::Scroll);
+        }
+        if self.shortcuts.matches(ShortcutAction::RemoveBg, key, mods) {
+            self.toggle_bg_remove(false, screen_w, screen_h);
+            return None;
+        }
+        if self.shortcuts.matches(ShortcutAction::Ocr, key, mods) {
+            return self
+                .selection
+                .filter(|s| !s.is_empty())
+                .map(|rect| OverlayAction::Ocr {
+                    rect,
+                    preview: false,
+                });
+        }
+        if key == KeyCode::KeyE && mods.ctrl && mods.shift {
+            return self
+                .selection
+                .filter(|s| !s.is_empty())
+                .map(|rect| OverlayAction::Ocr {
+                    rect,
+                    preview: true,
+                });
         }
         if self.shortcuts.matches(ShortcutAction::SelectAll, key, mods) {
             let old_hw = self.hovered_window.take();
@@ -2697,5 +2726,53 @@ mod tests {
         assert_eq!(st.bg_remove_mode, BgRemoveMode::White);
         assert!(!st.bg_remove_uses_ai);
         assert!(!st.bg_remove_needs_ai);
+
+        // 4. OCR toolbar button click & Shift+click + Ctrl+E / Ctrl+Shift+E shortcuts.
+        let bar = toolbar::toolbar_rect(sel, 1920, 1080);
+        let ocr_r = toolbar::button_rect(bar, ToolbarButton::Ocr);
+        assert_eq!(
+            st.handle_mouse_down_with_mods(
+                ocr_r.x + 5,
+                ocr_r.y + 5,
+                Modifiers::default(),
+                1920,
+                1080
+            ),
+            Some(OverlayAction::Ocr {
+                rect: sel,
+                preview: false
+            })
+        );
+        assert_eq!(
+            st.handle_mouse_down_with_mods(
+                ocr_r.x + 5,
+                ocr_r.y + 5,
+                Modifiers {
+                    shift: true,
+                    ctrl: false
+                },
+                1920,
+                1080
+            ),
+            Some(OverlayAction::Ocr {
+                rect: sel,
+                preview: true
+            })
+        );
+        assert_eq!(
+            st.handle_key_down(
+                KeyCode::KeyE,
+                Modifiers {
+                    shift: false,
+                    ctrl: true
+                },
+                1920,
+                1080
+            ),
+            Some(OverlayAction::Ocr {
+                rect: sel,
+                preview: false
+            })
+        );
     }
 }

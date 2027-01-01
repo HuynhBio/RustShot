@@ -24,7 +24,7 @@ RustShot được thiết kế để thay thế các công cụ chụp màn hìn
 
 | Tiêu chí | Mục tiêu thiết kế | Thực đo hiện tại |
 | :--- | :--- | :--- |
-| **Kích thước file thực thi (`release-min`)** | `< 450 KB` (mục tiêu sâu `150–250 KB`) | **`292 KB`** (`299,008 bytes`) |
+| **Kích thước file thực thi (`release-min`)** | `< 450 KB` (mục tiêu sâu `150–250 KB`) | **`379.5 KB`** (`388,608 bytes`) |
 | **RAM khi không hoạt động (Idle)** | `0 MB` (chạy theo yêu cầu, thoát ngay sau khi xong) | **`0 MB`** |
 | **CPU khi chờ thao tác (Idle)** | `0.0%` (100% Event-Driven, không vòng lặp 60/144Hz) | **`0.0%`** |
 | **RAM khi chụp/chỉnh sửa 1080p** | `< 14 MB` (Single-Buffer + Dirty-Rect) | **`< 14 MB`** |
@@ -59,9 +59,9 @@ RustShot/
 - **Chụp 1 cửa sổ (Window):** Tự động nhận diện và bám khung cửa sổ khi rê chuột trong giao diện chụp, hoặc chụp tức thì cửa sổ đang focus bằng lệnh `RustShot window`.
 - **Toàn màn hình & Đa màn hình:** Hỗ trợ chụp toàn bộ màn hình ảo (`full` hoặc `Ctrl+A`), chụp riêng từng màn hình (`screen [số]`), xử lý chuẩn tọa độ âm (màn hình đặt bên trái/trên màn hình chính) và tỷ lệ **HiDPI**.
 - **Chụp cuộn trang dài (Scrolling Capture — Thủ công & Tự động):** Nút **Chụp cuộn** ngay trên thanh công cụ với 2 chế độ tách biệt **`MANUAL`** (mặc định: bạn tự cuộn tay bằng chuột/phím, tự bỏ qua nếu lỡ cuộn ngược lên) và **`AUTO`** (tự cuộn và tự dừng khi chạm đáy trang); tự động loại trùng thanh Header/Footer cố định.
-- **Tách nền thông minh (AI CPU + Thuật toán V2 — Nền trong suốt & Nền trắng):**
+- **Tách nền thông minh (AI CPU + Thuật toán Multi-Cue V3 — Nền trong suốt & Nền trắng):**
   - Bấm nút **Tách nền** (`Ctrl+B`) để xoay vòng **Nền trong suốt (PNG 32-bit RGBA)** → **Nền trắng tinh (`#FFFFFF`)** → **Tắt**.
-  - Tự ưu tiên chạy **AI CPU (`RMBG-1.4` / `U2-Netp` qua ONNX Runtime nạp động)** khi đã cài model, giữ **`Shift` + bấm** để ép chạy tức thì **Thuật toán V2 thuần `#![no_std]`** (cuộn chuột chỉnh độ nhạy `8–120`, tự đục lỗ chữ `O`/`A`/`8`, xử lý nền gradient & làm mềm viền 2 vòng), và tự fallback mượt sang V2 khi chưa cài model.
+  - Tự ưu tiên chạy **AI CPU (`RMBG-1.4` / `U2-Netp` qua ONNX Runtime nạp động, kèm tinh chỉnh cạnh độ phân giải cao `refine_ai_matte_edges`)** khi đã bật AI trong Cài đặt (`AI: BẬT`) và có model trong thư mục `models/` cạnh file thực thi; giữ **`Shift` + bấm** để ép chạy tức thì **Thuật toán V3 thuần `#![no_std]`** (phân cụm màu 32³ + nội suy trường nền 2D Harmonic 16×16, tự nhận diện & xóa nền caro giả trong suốt, chặn loang tại cạnh tương phản thấp / bóng đổ mềm / chủ thể pastel, đục lỗ chữ `O`/`A`/`8` bảo toàn ánh mắt, khôi phục alpha chống răng cưa 3 vòng & khử viền ClearType), cuộn chuột chỉnh độ nhạy `8–120`, và tự fallback mượt sang V3 khi chưa bật/cài AI.
 - **Quét chữ OCR đa ngôn ngữ (`Ctrl+E`):**
   - Bấm nút **OCR** (`Ctrl+E`) để quét chữ trên vùng chọn và **copy thẳng UTF-8 vào Clipboard rồi thoát ngay (`0 MB` RAM)**; giữ **`Shift` + bấm** (hoặc `Ctrl+Shift+E`) để mở cửa sổ **Xem & Chỉnh sửa văn bản (`Copy` / `Lưu .txt`)**.
   - Hỗ trợ 3 gói model CPU tùy chỉnh trong `RustShot --setting` / `[AI]` (`lite`, `standard`, `multilingual` Việt/Anh/CJK), kèm dự phòng **Windows Native OCR (`Windows.Media.Ocr`, 0 MB model)** ngay trên Windows 10/11.
@@ -108,7 +108,7 @@ RustShot/
 
 ### Cài đặt gọn nhẹ, Tùy chỉnh 32 phím tắt & Đa ngôn ngữ
 - **Cửa sổ Cài đặt phím tắt (`RustShot shortcut`):** Mở giao diện riêng cho phép gán phím tắt tùy ý cho **toàn bộ 32 chức năng** của ứng dụng (chụp màn hình, lưu/copy/ghim/tải lên, tách nền, quét OCR, quay video, chụp cuộn, toàn bộ 12 công cụ vẽ, xoay/xóa hình, bảng màu, hút màu...), hỗ trợ **Khôi phục mặc định (Reset)** và tự đồng bộ vào `rustshot.ini`.
-- Cửa sổ cài đặt nổi (`RustShot --setting`) gồm 2 hàng gọn nhẹ: **Chế độ chụp mặc định**, **Ngôn ngữ (`EN`/`VI`)**, **Phím tắt**, **Thư mục lưu mặc định**, và hàng cấu hình **AI CPU** (Gói `Lite / Standard / Multilingual`, `BG Engine`, `OCR Engine`).
+- Cửa sổ cài đặt nổi (`RustShot --setting`) gồm 2 hàng gọn nhẹ: **Chế độ chụp mặc định**, **Ngôn ngữ (`EN`/`VI`)**, **Phím tắt**, **Thư mục lưu mặc định**, và hàng cấu hình **AI CPU** (**`AI: BẬT/TẮT`** — tự động tải `onnxruntime` + bộ model vào thư mục `models/` cạnh file thực thi khi bật & lưu, Gói `Lite / Standard / Multilingual`, `BG Engine`, `OCR Engine`).
 - Thanh chọn chế độ nhanh (`RustShot gui` / `RustShot --gui`).
 
 ---
@@ -251,6 +251,7 @@ key_rotate=R
 key_delete=Delete
 
 [AI]
+ai_enabled = false
 ai_profile = standard
 bg_engine = auto
 ocr_engine = auto

@@ -307,6 +307,11 @@ fn run() -> i32 {
                         write_err_code(b"error: save config failed: ", code);
                         return 1;
                     }
+                    // When AI is enabled in Settings, automatically download any missing runtime/models
+                    // for the chosen AI profile (`lite` / `standard` / `multilingual`).
+                    if edit_cfg.ai.enabled {
+                        let _ = ai_cmd::ensure_ai_models_installed(&backend, &edit_cfg);
+                    }
                     0
                 }
                 Ok(false) => 0,
@@ -543,6 +548,30 @@ fn run() -> i32 {
                         Ok(None) => 0,
                         Err(code) => {
                             write_err_code(b"error: scroll capture failed: ", code);
+                            1
+                        }
+                    }
+                }
+                OverlayAction::Ocr { rect, preview } => {
+                    let ocr_res = backend.recognize_text(&bg, rect, &cfg.ai);
+                    drop(bg);
+                    match ocr_res {
+                        Ok(text) => {
+                            if preview {
+                                let dir = resolve_save_dir(&cfg);
+                                let _ = backend.run_ocr_preview_dialog(&text, &dir, active_lang);
+                            } else if !text.is_empty() {
+                                let _ = backend.copy_text_to_clipboard(&text);
+                                let _ = write_stdout(text.as_bytes());
+                                let _ = write_stdout(b"\n");
+                            }
+                            0
+                        }
+                        Err(code) => {
+                            write_err_code(
+                                b"error: ocr failed (run `RustShot ai install` for ONNX models): ",
+                                code,
+                            );
                             1
                         }
                     }

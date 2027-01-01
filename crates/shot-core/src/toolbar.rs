@@ -34,19 +34,20 @@ pub enum ToolbarButton {
     // Group 2: History (28x28 px)
     Undo = 13,
     Redo = 14,
-    // Group 3: Remove BG, Record, Scroll, Export & Close (28x28 px + 68x28 px Save CTA)
+    // Group 3: Remove BG, OCR, Record, Scroll, Export & Close (28x28 px + 68x28 px Save CTA)
     RemoveBg = 15,
-    Record = 16,
-    Scroll = 17,
-    Pin = 18,
-    Copy = 19,
-    SaveAs = 20,
-    Save = 21,
-    Cancel = 22,
+    Ocr = 16,
+    Record = 17,
+    Scroll = 18,
+    Pin = 19,
+    Copy = 20,
+    SaveAs = 21,
+    Save = 22,
+    Cancel = 23,
 }
 
 impl ToolbarButton {
-    pub const ALL: [Self; 23] = [
+    pub const ALL: [Self; 24] = [
         Self::Pencil,
         Self::Line,
         Self::Arrow,
@@ -63,6 +64,7 @@ impl ToolbarButton {
         Self::Undo,
         Self::Redo,
         Self::RemoveBg,
+        Self::Ocr,
         Self::Record,
         Self::Scroll,
         Self::Pin,
@@ -98,6 +100,7 @@ impl ToolbarButton {
             Self::SaveAs => Some(OverlayAction::SaveAs(selection)),
             Self::Copy => Some(OverlayAction::Copy(selection)),
             Self::Pin => Some(OverlayAction::Pin(selection)),
+            Self::Ocr => Some(OverlayAction::Ocr { rect: selection, preview: false }),
             Self::Record => Some(OverlayAction::Record(selection)),
             Self::Scroll => Some(OverlayAction::Scroll(selection)),
             Self::Cancel => Some(OverlayAction::Cancel),
@@ -125,6 +128,7 @@ impl ToolbarButton {
             (Language::En, Self::Undo) => "Undo (Ctrl+Z)",
             (Language::En, Self::Redo) => "Redo (Ctrl+Shift+Z)",
             (Language::En, Self::RemoveBg) => "Remove BG: Transparent / White (Shift: Fast V2)",
+            (Language::En, Self::Ocr) => "OCR Scan Text (Ctrl+E / Shift: Edit)",
             (Language::En, Self::Record) => "Record Region (MP4 / GIF)",
             (Language::En, Self::Scroll) => "Scrolling Capture (Long Page)",
             (Language::En, Self::Pin) => "Pin Window (Ctrl+P)",
@@ -149,6 +153,7 @@ impl ToolbarButton {
             (Language::Vi, Self::Undo) => "Hoàn tác (Ctrl+Z)",
             (Language::Vi, Self::Redo) => "Làm lại (Ctrl+Shift+Z)",
             (Language::Vi, Self::RemoveBg) => "Tách nền: Trong suốt / Trắng (Shift: Nhanh V2)",
+            (Language::Vi, Self::Ocr) => "Quét chữ OCR (Ctrl+E / Shift: Xem & Sửa)",
             (Language::Vi, Self::Record) => "Quay màn hình (MP4 / GIF)",
             (Language::Vi, Self::Scroll) => "Chụp cuộn (Trang dài)",
             (Language::Vi, Self::Pin) => "Ghim ảnh (Ctrl+P)",
@@ -1454,6 +1459,23 @@ fn draw_icon_clipped(
             c.fill_rrect(8.6, 8.6, 2.4, 2.4, 0.4, color);
             c.fill_rrect(11.0, 6.2, 2.0, 2.0, 0.4, color);
             c.fill_rrect(6.2, 11.0, 2.0, 2.0, 0.4, color);
+        }
+        ToolbarButton::Ocr => {
+            // Corner scan brackets + crisp orange `T` inside.
+            c.segs(
+                &[
+                    [20, 48, 20, 20],
+                    [20, 20, 48, 20],
+                    [112, 20, 140, 20],
+                    [140, 20, 140, 48],
+                    [20, 112, 20, 140],
+                    [20, 140, 48, 140],
+                    [112, 140, 140, 140],
+                    [140, 140, 140, 112],
+                ],
+                color,
+            );
+            c.segs(&[[48, 52, 112, 52], [80, 52, 80, 112]], theme::ACCENT_ORANGE);
         }
         ToolbarButton::Record => {
             // 1.5px Linear outer ring + crisp red recording dot (#EF4444).

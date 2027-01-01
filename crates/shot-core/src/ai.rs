@@ -172,6 +172,8 @@ impl OcrEnginePref {
 /// `[AI]` section settings persisted in `rustshot.ini`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct AiConfig {
+    /// Master toggle: when `true`, RustShot uses CPU AI models (auto-downloaded on Save in Settings).
+    pub enabled: bool,
     pub profile: AiProfile,
     pub bg_engine: BgEnginePref,
     pub ocr_engine: OcrEnginePref,

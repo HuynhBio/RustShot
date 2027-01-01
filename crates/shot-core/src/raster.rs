@@ -7,7 +7,7 @@ use alloc::vec;
 
 use crate::annotation::{Annotation, AnnotationStore, ToolKind};
 use crate::filter::{
-    apply_bg_remove_pixel, apply_box_blur_band, apply_pixelate_band, compute_bg_remove_mask,
+    apply_bg_remove_at, apply_box_blur_band, apply_pixelate_band, compute_bg_remove_mask,
     BgRemoveMode, BG_REMOVE_DEFAULT_TOLERANCE,
 };
 use crate::{RawImage, Rect};
@@ -143,12 +143,9 @@ pub fn bake_export_with_mask(
             }
         };
         for y in 0..h {
-            let src_off = ((vis.y as usize) + y) * stride + (vis.x as usize);
             let dst_off = y * w;
             for x in 0..w {
-                let a = mask.alpha.get(dst_off + x).copied().unwrap_or(255);
-                pixels[dst_off + x] =
-                    apply_bg_remove_pixel(bg.pixels[src_off + x], a, mask.bg_rgb, bg_mode);
+                pixels[dst_off + x] = apply_bg_remove_at(bg, vis, mask, x, y, bg_mode);
             }
         }
     } else {

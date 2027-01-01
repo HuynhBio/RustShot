@@ -12,7 +12,7 @@ use shot_core::ai::{
     DICT_OCR_VI_EN, MODEL_OCR_DET, MODEL_OCR_REC_MULTI, MODEL_OCR_REC_VI_EN, MODEL_RMBG14,
     MODEL_U2NETP,
 };
-use shot_core::filter::BgRemoveMask;
+use shot_core::filter::{refine_ai_matte_edges, BgRemoveMask};
 use shot_core::{err, RawImage, Rect};
 
 use crate::ort::{join_native_path, ort_library_filename, OrtSessionRunner};
@@ -26,9 +26,8 @@ pub fn file_exists_nonempty(path: &str) -> bool {
 }
 
 /// Resolves candidate `models/` directories in priority order:
-/// 1. Explicit `cfg.models_dir` from `rustshot.ini`
-/// 2. Portable `<exe_dir>/models`
-/// 3. User data dir (`%APPDATA%\RustShot\models` on Windows / `~/.local/share/rustshot/models` on Linux)
+/// 1. Explicit `cfg.models_dir` from `rustshot.ini` (if set)
+/// 2. `<exe_dir>/models` right next to the `RustShot` executable (always default)
 #[must_use]
 pub fn candidate_models_dirs(cfg: &AiConfig) -> Vec<String> {
     let mut dirs = Vec::new();
@@ -42,36 +41,27 @@ pub fn candidate_models_dirs(cfg: &AiConfig) -> Vec<String> {
             }
         }
     }
-    #[cfg(windows)]
-    if let Ok(appdata) = std::env::var("APPDATA") {
-        let base = join_native_path(&appdata, "RustShot");
-        dirs.push(join_native_path(&base, "models"));
-    }
-    #[cfg(not(windows))]
-    if let Ok(home) = std::env::var("HOME") {
-        let base = join_native_path(&home, ".local/share/rustshot");
-        dirs.push(join_native_path(&base, "models"));
+    if dirs.is_empty() {
+        dirs.push(String::from("models"));
     }
     dirs
 }
 
-/// Resolves the primary installation directory for `RustShot ai install`.
+/// Resolves the installation directory for AI models: always `<exe_dir>/models` right next to
+/// the executable (unless `cfg.models_dir` is explicitly overridden in `rustshot.ini`).
 #[must_use]
-pub fn default_install_models_dir(cfg: &AiConfig, portable: bool) -> String {
+pub fn default_install_models_dir(cfg: &AiConfig, _portable: bool) -> String {
     if !cfg.models_dir.is_empty() {
         return cfg.models_dir.clone();
     }
-    if portable {
-        if let Ok(exe) = std::env::current_exe() {
-            if let Some(parent) = exe.parent() {
-                if let Some(p) = parent.to_str() {
-                    return join_native_path(p, "models");
-                }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(parent) = exe.parent() {
+            if let Some(p) = parent.to_str() {
+                return join_native_path(p, "models");
             }
         }
     }
-    let cands = candidate_models_dirs(cfg);
-    cands.last().cloned().unwrap_or_else(|| String::from("models"))
+    String::from("models")
 }
 
 /// Finds `onnxruntime.dll` / `libonnxruntime.so` inside any candidate `models/` directory.
@@ -126,19 +116,22 @@ pub fn resolve_bg_model(cfg: &AiConfig) -> Option<(String, u32, [f32; 3], [f32; 
     }
 }
 
-/// Returns `true` when both `onnxruntime` and a matching AI background-removal model are installed.
+/// Returns `true` when AI is enabled and both `onnxruntime` and a matching AI BG model exist.
 #[must_use]
 pub fn has_ai_bg_model(cfg: &AiConfig) -> bool {
-    find_ort_library(cfg).is_some() && resolve_bg_model(cfg).is_some()
+    cfg.enabled && find_ort_library(cfg).is_some() && resolve_bg_model(cfg).is_some()
 }
 
 /// Runs CPU ONNX background removal (`RMBG-1.4` or `U2-Netp`) on `crop` inside `img`.
-/// Returns `Ok(None)` if AI model/runtime is not installed or disabled (caller falls back to V2).
+/// Returns `Ok(None)` if AI is disabled or model/runtime is not installed (caller falls back to V2).
 pub fn run_ai_remove_bg(
     img: &RawImage,
     crop: Rect,
     cfg: &AiConfig,
 ) -> Result<Option<BgRemoveMask>, i32> {
+    if !cfg.enabled {
+        return Ok(None);
+    }
     let Some(vis) = img.clamp_crop(crop) else {
         return Ok(None);
     };
@@ -169,10 +162,11 @@ pub fn run_ai_remove_bg(
     } else {
         (size, size)
     };
-    let alpha = upsample_matte_bilinear(&out_data, ow, oh, vis.w, vis.h);
+    let mut alpha = upsample_matte_bilinear(&out_data, ow, oh, vis.w, vis.h);
     if alpha.len() != (vis.w as usize) * (vis.h as usize) {
         return Err(err::ERR_ENCODE_FAILED);
     }
+    refine_ai_matte_edges(img, vis, &mut alpha);
 
     // Estimate average background RGB from pixels where alpha == 0 for clean edge decontamination.
     let stride = img.width as usize;
@@ -226,8 +220,11 @@ pub fn resolve_ocr_models(cfg: &AiConfig) -> Option<(String, String, String)> {
 }
 
 /// Runs 2-stage CPU ONNX OCR (`PP-OCRv5 det` -> `rec` + CTC UTF-8 decode) on `crop` inside `img`.
-/// Returns `Ok(None)` when ONNX runtime or OCR models are not installed.
+/// Returns `Ok(None)` when AI is disabled or ONNX runtime / OCR models are not installed.
 pub fn run_ai_ocr_onnx(img: &RawImage, crop: Rect, cfg: &AiConfig) -> Result<Option<String>, i32> {
+    if !cfg.enabled {
+        return Ok(None);
+    }
     let Some(vis) = img.clamp_crop(crop) else {
         return Ok(Some(String::new()));
     };

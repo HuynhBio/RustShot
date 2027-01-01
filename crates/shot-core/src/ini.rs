@@ -249,6 +249,11 @@ impl AppConfig {
                         cfg.enter_uploads = b;
                     }
                 }
+                "ai_enabled" => {
+                    if let Some(b) = parse_bool(val) {
+                        cfg.ai.enabled = b;
+                    }
+                }
                 "ai_profile" => {
                     if let Some(p) = AiProfile::parse(val) {
                         cfg.ai.profile = p;
@@ -359,6 +364,8 @@ impl AppConfig {
             out.push('\n');
         }
         out.push_str("\n[AI]\n");
+        out.push_str("ai_enabled = ");
+        out.push_str(if self.ai.enabled { "true\n" } else { "false\n" });
         out.push_str("ai_profile = ");
         out.push_str(self.ai.profile.as_str());
         out.push('\n');
@@ -575,6 +582,7 @@ hide_buttons = pin, blur, cancel
         custom.hotkey_window = String::from("Ctrl+Shift+W");
         custom.sync_shortcuts_from_hotkeys();
         custom.shortcuts.set(ShortcutAction::Save, "Ctrl+Shift+S");
+        custom.ai.enabled = true;
         custom.ai.profile = AiProfile::Multilingual;
         custom.ai.bg_engine = BgEnginePref::QualityRmbg14;
         custom.ai.ocr_engine = OcrEnginePref::MultilingualCjk;

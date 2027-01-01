@@ -4,7 +4,7 @@
 //! L-brackets + 4 white edge circles, Dimension Pill Badge, Unified Single-Row Toolbar,
 //! Hover Tooltip, and Color Wheel — all clipped strictly to `band` (<= 512 KB).
 
-use crate::filter::{apply_bg_remove_pixel, composite_over_checkerboard, BgRemoveMode};
+use crate::filter::{apply_bg_remove_at, composite_over_checkerboard, BgRemoveMode};
 use crate::fmt_ascii::format_u64;
 use crate::raster::render_annotations_band;
 use crate::state::ResizeHandle;
@@ -129,22 +129,19 @@ pub fn composite_band(bg: &RawImage, state: &AppState, band: Rect, scratch: &mut
                 && sel == Some(s)
                 && state.bg_remove_cache_rect == Some(s)
                 && state.bg_remove_mask.alpha.len() == (s.w as usize) * (s.h as usize);
-            let mask_row_off = if use_bg_remove {
-                ((sy - s.y) as usize) * (s.w as usize)
-            } else {
-                0
-            };
+            let ly_in_sel = if use_bg_remove { (sy - s.y) as usize } else { 0 };
             for col in 0..bw {
                 let sx = band.x + col as i32;
                 if sx >= 0 && (sx as u32) < bg.width {
                     let px = bg.pixels[src_row_off + sx as usize];
                     scratch[dst_row_off + col] = if sx >= sx1 && sx < sx2 {
                         if use_bg_remove {
-                            let a = state.bg_remove_mask.alpha[mask_row_off + (sx - sx1) as usize];
-                            let out = apply_bg_remove_pixel(
-                                px,
-                                a,
-                                state.bg_remove_mask.bg_rgb,
+                            let out = apply_bg_remove_at(
+                                bg,
+                                s,
+                                &state.bg_remove_mask,
+                                (sx - sx1) as usize,
+                                ly_in_sel,
                                 state.bg_remove_mode,
                             );
                             if state.bg_remove_mode == BgRemoveMode::Transparent {
