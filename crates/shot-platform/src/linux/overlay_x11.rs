@@ -246,6 +246,28 @@ type XSyncFn = unsafe extern "C" fn(*mut c_void, c_int) -> c_int;
 type XCreateFontCursorFn = unsafe extern "C" fn(*mut c_void, c_uint) -> c_ulong;
 type XDefineCursorFn = unsafe extern "C" fn(*mut c_void, c_ulong, c_ulong) -> c_int;
 type XFreeCursorFn = unsafe extern "C" fn(*mut c_void, c_ulong) -> c_int;
+type XCreatePixmapFn =
+    unsafe extern "C" fn(*mut c_void, c_ulong, c_uint, c_uint, c_uint) -> c_ulong;
+type XFreePixmapFn = unsafe extern "C" fn(*mut c_void, c_ulong) -> c_int;
+type XCreatePixmapCursorFn = unsafe extern "C" fn(
+    *mut c_void,
+    c_ulong,
+    c_ulong,
+    *mut XColor,
+    *mut XColor,
+    c_uint,
+    c_uint,
+) -> c_ulong;
+
+#[repr(C)]
+struct XColor {
+    pixel: c_ulong,
+    red: u16,
+    green: u16,
+    blue: u16,
+    flags: i8,
+    pad: i8,
+}
 
 /// Fixed 512 KB MIT-SHM strip attached once to X11 for zero-socket-copy `XShmPutImage` blits.
 struct XShmStrip {
@@ -628,6 +650,10 @@ pub fn run_overlay(bg: &RawImage, state: &mut AppState) -> Result<OverlayAction,
             x11.symbol(b"XCreateFontCursor\0").ok();
         let x_define_cursor: Option<XDefineCursorFn> = x11.symbol(b"XDefineCursor\0").ok();
         let x_free_cursor: Option<XFreeCursorFn> = x11.symbol(b"XFreeCursor\0").ok();
+        let x_create_pixmap: Option<XCreatePixmapFn> = x11.symbol(b"XCreatePixmap\0").ok();
+        let x_free_pixmap: Option<XFreePixmapFn> = x11.symbol(b"XFreePixmap\0").ok();
+        let x_create_pixmap_cursor: Option<XCreatePixmapCursorFn> =
+            x11.symbol(b"XCreatePixmapCursor\0").ok();
 
         let fd = x_conn_fd(dpy);
         let mut result = OverlayAction::Cancel;
@@ -642,19 +668,43 @@ pub fn run_overlay(bg: &RawImage, state: &mut AppState) -> Result<OverlayAction,
                 return;
             }
             *last = Some(desired);
-            if let (Some(create_fn), Some(define_fn)) = (x_create_font_cursor, x_define_cursor) {
-                let shape: c_uint = match desired {
-                    CursorKind::Arrow => 68,     // XC_left_ptr
-                    CursorKind::Crosshair => 34, // XC_crosshair
-                    CursorKind::IBeam => 152,    // XC_xterm
-                    CursorKind::Hand => 60,      // XC_hand2
-                    CursorKind::Move => 52,      // XC_fleur
-                    CursorKind::SizeNwSe => 134, // XC_top_left_corner
-                    CursorKind::SizeNeSw => 136, // XC_top_right_corner
-                    CursorKind::SizeNs => 116,   // XC_sb_v_double_arrow
-                    CursorKind::SizeEw => 108,   // XC_sb_h_double_arrow
+            if let Some(define_fn) = x_define_cursor {
+                let new_c = if matches!(desired, CursorKind::Pencil | CursorKind::Highlighter) {
+                    // Blank 1×1 cursor so the SDF Pencil/Highlighter drawn by `shot-core` is the sole pointer.
+                    if let (Some(mk_pm), Some(mk_cur)) = (x_create_pixmap, x_create_pixmap_cursor) {
+                        let pm = mk_pm(dpy, win, 1, 1, 1);
+                        if pm != 0 {
+                            let mut zero_col: XColor = core::mem::zeroed();
+                            let c = mk_cur(dpy, pm, pm, &mut zero_col, &mut zero_col, 0, 0);
+                            if let Some(free_pm) = x_free_pixmap {
+                                let _ = free_pm(dpy, pm);
+                            }
+                            c
+                        } else {
+                            0
+                        }
+                    } else if let Some(create_fn) = x_create_font_cursor {
+                        create_fn(dpy, 86) // XC_pencil fallback
+                    } else {
+                        0
+                    }
+                } else if let Some(create_fn) = x_create_font_cursor {
+                    let shape: c_uint = match desired {
+                        CursorKind::Arrow => 68,     // XC_left_ptr
+                        CursorKind::Crosshair => 34, // XC_crosshair
+                        CursorKind::IBeam => 152,    // XC_xterm
+                        CursorKind::Hand => 60,      // XC_hand2
+                        CursorKind::Move => 52,      // XC_fleur
+                        CursorKind::SizeNwSe => 134, // XC_top_left_corner
+                        CursorKind::SizeNeSw => 136, // XC_top_right_corner
+                        CursorKind::SizeNs => 116,   // XC_sb_v_double_arrow
+                        CursorKind::SizeEw => 108,   // XC_sb_h_double_arrow
+                        CursorKind::Pencil | CursorKind::Highlighter => 86,
+                    };
+                    create_fn(dpy, shape)
+                } else {
+                    0
                 };
-                let new_c = create_fn(dpy, shape);
                 if new_c != 0 {
                     let _ = define_fn(dpy, win, new_c);
                     if *cur_id != 0 {

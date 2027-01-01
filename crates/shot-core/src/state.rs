@@ -71,6 +71,8 @@ pub enum CursorKind {
     SizeNeSw,
     SizeNs,
     SizeEw,
+    Pencil,
+    Highlighter,
 }
 
 /// Platform-independent key codes handled by the overlay.
@@ -276,9 +278,12 @@ impl AppState {
             return None;
         }
         match self.active_tool {
-            ToolKind::Pencil | ToolKind::Line | ToolKind::Arrow => {
-                Some(((self.thickness as f32) * 0.5).max(3.5))
-            }
+            ToolKind::Pencil
+            | ToolKind::Line
+            | ToolKind::Arrow
+            | ToolKind::RectOutline
+            | ToolKind::RectFilled
+            | ToolKind::Circle => Some(((self.thickness as f32) * 0.5).max(3.5)),
             ToolKind::Marker => Some(((self.thickness.saturating_mul(3)).max(12) as f32) * 0.5),
             ToolKind::Counter => Some(((self.thickness as i32 * 2 + 12).max(16)) as f32),
             ToolKind::Pixelate => Some((((self.thickness as u32 * 2 + 6).clamp(6, 32)) as f32) * 0.5),
@@ -287,17 +292,33 @@ impl AppState {
         }
     }
 
-    /// Returns the dirty bounding rect of the brush preview indicator around `cursor_pos`.
+    /// Returns the dirty bounding rect of the brush preview indicator (plus custom pen cursor) around `cursor_pos`.
     #[must_use]
     pub fn brush_preview_rect(&self) -> Option<Rect> {
         let (x, y) = self.cursor_pos?;
         let r = self.brush_preview_radius()?;
         let pad = (r as i32) + 4;
+        let has_pen_cursor = !self.color_picker_active
+            && matches!(self.active_tool, ToolKind::Pencil | ToolKind::Marker);
+        let has_shape_badge = !self.color_picker_active
+            && matches!(
+                self.active_tool,
+                ToolKind::RectOutline | ToolKind::RectFilled | ToolKind::Circle
+            );
+        let top_pad = if has_pen_cursor { pad.max(24) } else { pad };
+        let right_pad = if has_shape_badge {
+            pad.max(66)
+        } else if has_pen_cursor {
+            pad.max(24)
+        } else {
+            pad
+        };
+        let bottom_pad = if has_shape_badge { pad.max(36) } else { pad };
         Some(Rect::new(
             x - pad,
-            y - pad,
-            (pad * 2 + 1) as u32,
-            (pad * 2 + 1) as u32,
+            y - top_pad,
+            (pad + right_pad + 1) as u32,
+            (top_pad + bottom_pad + 1) as u32,
         ))
     }
 
@@ -343,6 +364,8 @@ impl AppState {
 
         match self.active_tool {
             ToolKind::Text => CursorKind::IBeam,
+            ToolKind::Pencil => CursorKind::Pencil,
+            ToolKind::Marker => CursorKind::Highlighter,
             ToolKind::Select => {
                 if let Some((x, y)) = self.cursor_pos {
                     if let Some(handle) = self.hit_test_handle(x, y) {
@@ -1464,11 +1487,19 @@ mod tests {
 
         // Context-sensitive cursor and brush size preview ring.
         st.handle_mouse_move(250, 250, 1280, 720);
-        assert_eq!(st.desired_cursor(), CursorKind::Crosshair);
+        assert_eq!(st.desired_cursor(), CursorKind::Pencil);
         assert!(st.brush_preview_radius().is_some());
 
         st.active_tool = ToolKind::Marker;
+        assert_eq!(st.desired_cursor(), CursorKind::Highlighter);
         assert!(st.brush_preview_radius().unwrap() >= 6.0);
+
+        st.active_tool = ToolKind::RectOutline;
+        assert!(st.brush_preview_radius().is_some());
+        assert!(st.brush_preview_rect().unwrap().w >= 66);
+
+        st.active_tool = ToolKind::Circle;
+        assert!(st.brush_preview_radius().is_some());
 
         st.active_tool = ToolKind::Text;
         assert_eq!(st.desired_cursor(), CursorKind::IBeam);

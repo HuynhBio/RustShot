@@ -231,6 +231,12 @@ pub fn run_overlay(bg: &RawImage, state: &mut AppState) -> Result<OverlayAction,
 }
 
 unsafe fn apply_cursor(kind: CursorKind) {
+    if matches!(kind, CursorKind::Pencil | CursorKind::Highlighter) {
+        // Hide the OS cursor so the custom anti-aliased Pencil/Highlighter icon drawn by
+        // `shot-core` at `(x, y)` acts as the sole crisp pointer.
+        SetCursor(ptr::null_mut());
+        return;
+    }
     let idc = match kind {
         CursorKind::Arrow => IDC_ARROW,
         CursorKind::Crosshair => IDC_CROSS,
@@ -241,6 +247,7 @@ unsafe fn apply_cursor(kind: CursorKind) {
         CursorKind::SizeNeSw => IDC_SIZENESW,
         CursorKind::SizeNs => IDC_SIZENS,
         CursorKind::SizeEw => IDC_SIZEWE,
+        CursorKind::Pencil | CursorKind::Highlighter => IDC_CROSS,
     };
     let hcur = LoadCursorW(ptr::null_mut(), idc);
     if !hcur.is_null() {

@@ -201,7 +201,42 @@ pub fn composite_band(bg: &RawImage, state: &AppState, band: Rect, scratch: &mut
     draw_brush_preview(scratch, band, state);
 }
 
-/// Renders an anti-aliased size-preview ring/square around the cursor for area/brush tools.
+/// Draws compact SDF cursor segments relative to `(cx, cy)` with a dark halo for high contrast.
+fn draw_cursor_segs(
+    scratch: &mut [u32],
+    band: Rect,
+    cx: f32,
+    cy: f32,
+    segs: &[[i8; 4]],
+    color: u32,
+) {
+    for &[x0, y0, x1, y1] in segs {
+        crate::raster::draw_capsule_aa(
+            scratch,
+            band,
+            cx + x0 as f32,
+            cy + y0 as f32,
+            cx + x1 as f32,
+            cy + y1 as f32,
+            1.6,
+            0xDD11_1318,
+        );
+    }
+    for &[x0, y0, x1, y1] in segs {
+        crate::raster::draw_capsule_aa(
+            scratch,
+            band,
+            cx + x0 as f32,
+            cy + y0 as f32,
+            cx + x1 as f32,
+            cy + y1 as f32,
+            0.75,
+            color,
+        );
+    }
+}
+
+/// Renders an anti-aliased size-preview ring/square and custom pen cursor around the pointer.
 fn draw_brush_preview(scratch: &mut [u32], band: Rect, state: &AppState) {
     let Some(preview_rect) = state.brush_preview_rect() else {
         return;
@@ -226,11 +261,45 @@ fn draw_brush_preview(scratch: &mut [u32], band: Rect, state: &AppState) {
     }
 
     match state.active_tool {
+        crate::ToolKind::Pencil => {
+            // Brush size ring + 45° tilted Pencil cursor with tip pinned at (cx, cy).
+            crate::raster::draw_circle_ring_aa(scratch, band, cx, cy, r + 0.9, 0.6, 0x9900_0000);
+            crate::raster::draw_circle_ring_aa(scratch, band, cx, cy, r, 0.75, col);
+
+            const PENCIL_BODY: [[i8; 4]; 5] = [
+                [2, -6, 12, -16],  // top barrel edge
+                [6, -2, 16, -12],  // bottom barrel edge
+                [12, -16, 16, -12], // eraser top
+                [10, -14, 14, -10], // eraser band
+                [2, -6, 6, -2],     // nib collar
+            ];
+            const PENCIL_NIB: [[i8; 4]; 2] = [
+                [0, 0, 2, -6],
+                [0, 0, 6, -2],
+            ];
+            draw_cursor_segs(scratch, band, cx, cy, &PENCIL_BODY, theme::WHITE);
+            draw_cursor_segs(scratch, band, cx, cy, &PENCIL_NIB, col);
+        }
         crate::ToolKind::Marker => {
+            // Translucent highlight footprint ring + 45° wide Highlighter cursor with chisel tip at (cx, cy).
             let tint = (col & 0x00FF_FFFF) | 0x3300_0000;
             crate::raster::draw_circle_fill_aa(scratch, band, cx, cy, r, tint);
             crate::raster::draw_circle_ring_aa(scratch, band, cx, cy, r + 0.9, 0.6, 0x8800_0000);
             crate::raster::draw_circle_ring_aa(scratch, band, cx, cy, r, 0.75, col);
+
+            const MARKER_BODY: [[i8; 4]; 4] = [
+                [3, -8, 12, -17],  // top wide barrel
+                [8, -3, 17, -12],  // bottom wide barrel
+                [12, -17, 17, -12], // cap
+                [3, -8, 8, -3],     // shoulder
+            ];
+            const MARKER_TIP: [[i8; 4]; 3] = [
+                [3, -8, 0, -2], // chisel left
+                [0, -2, 4, 0],  // chisel edge at pointer
+                [4, 0, 8, -3],  // chisel right
+            ];
+            draw_cursor_segs(scratch, band, cx, cy, &MARKER_BODY, theme::WHITE);
+            draw_cursor_segs(scratch, band, cx, cy, &MARKER_TIP, col);
         }
         crate::ToolKind::Pixelate => {
             let side = r * 2.0;
@@ -256,6 +325,66 @@ fn draw_brush_preview(scratch: &mut [u32], band: Rect, state: &AppState) {
                 0.7,
                 theme::WHITE,
             );
+        }
+        crate::ToolKind::RectOutline
+        | crate::ToolKind::RectFilled
+        | crate::ToolKind::Circle => {
+            // Live stroke-thickness ring at pointer + compact shape/thickness badge ("[□ 3PX]" / "[○ 3PX]").
+            crate::raster::draw_circle_ring_aa(scratch, band, cx, cy, r + 0.9, 0.6, 0x9900_0000);
+            crate::raster::draw_circle_ring_aa(scratch, band, cx, cy, r, 0.75, col);
+
+            let badge = Rect::new(x + 12, y + 12, 50, 18);
+            if badge.intersect(band).is_some() {
+                fill_rounded_rect_clipped(scratch, band, badge, 5, theme::SURFACE_BG);
+                stroke_rounded_rect_clipped(scratch, band, badge, 5, theme::SURFACE_BORDER);
+
+                let stroke_hw = ((state.thickness as f32) * 0.25).clamp(0.65, 2.0);
+                if state.active_tool == crate::ToolKind::Circle {
+                    crate::raster::draw_circle_ring_aa(
+                        scratch,
+                        band,
+                        badge.x as f32 + 10.0,
+                        badge.y as f32 + 9.0,
+                        4.5,
+                        stroke_hw,
+                        col,
+                    );
+                } else {
+                    crate::raster::draw_rounded_rect_stroke_aa(
+                        scratch,
+                        band,
+                        badge.x as f32 + 5.5,
+                        badge.y as f32 + 5.0,
+                        9.0,
+                        8.0,
+                        1.2,
+                        stroke_hw,
+                        col,
+                    );
+                }
+
+                let mut nb = [0u8; 20];
+                let num = format_u64(state.thickness as u64, &mut nb);
+                let mut lbl = [b' '; 6];
+                let mut n = 0usize;
+                for &b in num {
+                    if n < 3 {
+                        lbl[n] = b;
+                        n += 1;
+                    }
+                }
+                lbl[n] = b'P';
+                lbl[n + 1] = b'X';
+                n += 2;
+                toolbar::draw_ascii_5x7(
+                    scratch,
+                    band,
+                    badge.x + 19,
+                    badge.y + 6,
+                    &lbl[..n],
+                    theme::WHITE,
+                );
+            }
         }
         crate::ToolKind::Blur => {
             crate::raster::draw_circle_ring_aa(scratch, band, cx, cy, r + 0.9, 0.6, 0x9900_0000);
