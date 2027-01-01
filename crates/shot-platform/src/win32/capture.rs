@@ -653,7 +653,9 @@ fn capture_bitblt(target: Rect) -> Result<RawImage, i32> {
             SRCCOPY | CAPTUREBLT,
         );
 
-        let mut pixels = vec![0u32; total_pixels].into_boxed_slice();
+        // Allocate uninitialized capacity so we avoid zero-filling 8–32 MB before `GetDIBits`
+        // overwrites every pixel.
+        let mut pixels_vec: Vec<u32> = Vec::with_capacity(total_pixels);
         let mut bmi: BITMAPINFO = core::mem::zeroed();
         bmi.bmiHeader = BITMAPINFOHEADER {
             biSize: core::mem::size_of::<BITMAPINFOHEADER>() as u32,
@@ -676,7 +678,7 @@ fn capture_bitblt(target: Rect) -> Result<RawImage, i32> {
                 bmp,
                 0,
                 target.h,
-                pixels.as_mut_ptr().cast::<c_void>(),
+                pixels_vec.as_mut_ptr().cast::<c_void>(),
                 &mut bmi,
                 DIB_RGB_COLORS,
             )
@@ -684,14 +686,20 @@ fn capture_bitblt(target: Rect) -> Result<RawImage, i32> {
             0
         };
 
+        // Release GDI bitmap & DCs immediately before touching the pixel buffer to minimize Peak RSS.
         SelectObject(mem_dc, old_obj);
         DeleteObject(bmp);
         DeleteDC(mem_dc);
         ReleaseDC(ptr::null_mut(), screen_dc);
 
-        if blt_ok == 0 || lines == 0 {
+        if blt_ok == 0 || lines != target.h as i32 {
             return Err(err::ERR_CAPTURE_FAILED);
         }
+
+        // SAFETY: `GetDIBits` returned `lines == target.h`, guaranteeing all `total_pixels`
+        // 32-bit BGRA pixels were initialized.
+        pixels_vec.set_len(total_pixels);
+        let mut pixels = pixels_vec.into_boxed_slice();
 
         // GDI leaves alpha byte as 0x00; normalize to opaque 0xFF.
         for p in pixels.iter_mut() {
