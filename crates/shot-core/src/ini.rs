@@ -4,8 +4,43 @@
 use alloc::string::String;
 
 use crate::annotation::FontFamily;
-use crate::fmt_ascii::parse_u32_ascii;
+use crate::fmt_ascii::{format_u64, parse_u32_ascii};
 use crate::toolbar::WHEEL_COLORS;
+
+/// Default capture mode when launching `RustShot` without an explicit subcommand.
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DefaultCaptureMode {
+    #[default]
+    Region,
+    Fullscreen,
+    Window,
+}
+
+impl DefaultCaptureMode {
+    #[must_use]
+    pub fn parse(s: &str) -> Option<Self> {
+        if s.eq_ignore_ascii_case("full") || s.eq_ignore_ascii_case("fullscreen") {
+            Some(Self::Fullscreen)
+        } else if s.eq_ignore_ascii_case("window") || s.eq_ignore_ascii_case("active") {
+            Some(Self::Window)
+        } else if s.eq_ignore_ascii_case("region") || s.eq_ignore_ascii_case("gui") {
+            Some(Self::Region)
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Region => "region",
+            Self::Fullscreen => "full",
+            Self::Window => "window",
+        }
+    }
+}
 
 /// UI language setting (`en` = English, `vi` = Vietnamese).
 #[repr(u8)]
@@ -44,6 +79,10 @@ impl Language {
 pub struct AppConfig {
     pub portable: bool,
     pub language: Language,
+    pub default_mode: DefaultCaptureMode,
+    pub hotkey_region: String,
+    pub hotkey_full: String,
+    pub hotkey_window: String,
     pub default_color: u32,
     pub default_thickness: u8,
     pub default_font_size: u16,
@@ -63,6 +102,10 @@ impl Default for AppConfig {
         Self {
             portable: false,
             language: Language::En,
+            default_mode: DefaultCaptureMode::Region,
+            hotkey_region: String::from("PrintScreen"),
+            hotkey_full: String::from("Ctrl+PrintScreen"),
+            hotkey_window: String::from("Alt+PrintScreen"),
             default_color: WHEEL_COLORS[0],
             default_thickness: 3,
             default_font_size: 24,
@@ -109,6 +152,23 @@ impl AppConfig {
                     if let Some(lang) = Language::parse(val) {
                         cfg.language = lang;
                     }
+                }
+                "default_mode" | "capture_mode" => {
+                    if let Some(m) = DefaultCaptureMode::parse(val) {
+                        cfg.default_mode = m;
+                    }
+                }
+                "hotkey_region" => {
+                    cfg.hotkey_region.clear();
+                    cfg.hotkey_region.push_str(val);
+                }
+                "hotkey_full" => {
+                    cfg.hotkey_full.clear();
+                    cfg.hotkey_full.push_str(val);
+                }
+                "hotkey_window" => {
+                    cfg.hotkey_window.clear();
+                    cfg.hotkey_window.push_str(val);
                 }
                 "default_color" | "color" => {
                     if let Some(c) = parse_hex_color(val) {
@@ -160,6 +220,84 @@ impl AppConfig {
             }
         }
         cfg
+    }
+
+    /// Serializes `AppConfig` back to `rustshot.ini` text without `core::fmt`.
+    #[must_use]
+    pub fn to_ini_string(&self) -> String {
+        let mut out = String::with_capacity(320);
+        out.push_str("[General]\n");
+        out.push_str("portable = ");
+        out.push_str(if self.portable { "true\n" } else { "false\n" });
+        out.push_str("language = ");
+        out.push_str(match self.language {
+            Language::En => "en\n",
+            Language::Vi => "vi\n",
+        });
+        out.push_str("default_mode = ");
+        out.push_str(self.default_mode.as_str());
+        out.push('\n');
+        out.push_str("default_color = #");
+        const HEX: &[u8; 16] = b"0123456789ABCDEF";
+        for shift in [20u32, 16, 12, 8, 4, 0] {
+            out.push(HEX[((self.default_color >> shift) & 0xF) as usize] as char);
+        }
+        out.push('\n');
+        let mut nb = [0u8; 20];
+        out.push_str("default_thickness = ");
+        if let Ok(s) = core::str::from_utf8(format_u64(self.default_thickness as u64, &mut nb)) {
+            out.push_str(s);
+        }
+        out.push('\n');
+        out.push_str("default_font_size = ");
+        if let Ok(s) = core::str::from_utf8(format_u64(self.default_font_size as u64, &mut nb)) {
+            out.push_str(s);
+        }
+        out.push('\n');
+        out.push_str("default_font = ");
+        out.push_str(match self.default_font {
+            FontFamily::Sans => "sans\n",
+            FontFamily::Serif => "serif\n",
+            FontFamily::Mono => "mono\n",
+        });
+        out.push_str("dim_alpha = ");
+        if let Ok(s) = core::str::from_utf8(format_u64(self.dim_alpha as u64, &mut nb)) {
+            out.push_str(s);
+        }
+        out.push('\n');
+        out.push_str("accept_on_select = ");
+        out.push_str(if self.accept_on_select {
+            "true\n"
+        } else {
+            "false\n"
+        });
+        out.push_str("enter_uploads = ");
+        out.push_str(if self.enter_uploads {
+            "true\n"
+        } else {
+            "false\n"
+        });
+        if !self.save_dir.is_empty() {
+            out.push_str("save_dir = ");
+            out.push_str(&self.save_dir);
+            out.push('\n');
+        }
+        if !self.imgur_client_id.is_empty() {
+            out.push_str("imgur_client_id = ");
+            out.push_str(&self.imgur_client_id);
+            out.push('\n');
+        }
+        out.push_str("\n[Hotkeys]\n");
+        out.push_str("hotkey_region = ");
+        out.push_str(&self.hotkey_region);
+        out.push('\n');
+        out.push_str("hotkey_full = ");
+        out.push_str(&self.hotkey_full);
+        out.push('\n');
+        out.push_str("hotkey_window = ");
+        out.push_str(&self.hotkey_window);
+        out.push('\n');
+        out
     }
 }
 
@@ -335,6 +473,16 @@ hide_buttons = pin, blur, cancel
         assert_eq!(cfg.save_dir, "C:\\Captures");
         assert_eq!(cfg.imgur_client_id, "abc123");
         assert_eq!(cfg.hidden_buttons_mask, (1 << 12) | (1 << 7) | (1 << 16));
+
+        // Roundtrip serialization preserves mode, language, and hotkeys.
+        let mut custom = AppConfig::default();
+        custom.language = Language::Vi;
+        custom.default_mode = DefaultCaptureMode::Window;
+        custom.hotkey_region = String::from("Ctrl+Shift+A");
+        custom.hotkey_full = String::from("Ctrl+Shift+F");
+        custom.hotkey_window = String::from("Ctrl+Shift+W");
+        let serialized = custom.to_ini_string();
+        assert_eq!(AppConfig::parse(&serialized), custom);
     }
 
     #[test]

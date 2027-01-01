@@ -5,10 +5,12 @@ use shot_core::Language;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Command {
+    Default,
     Gui,
     Full,
     Screen { index: usize },
     Window,
+    Settings,
     Help,
     Version,
 }
@@ -48,13 +50,14 @@ pub const VERSION_BYTES: &[u8] = b"RustShot 0.1.0\n";
 
 pub const USAGE_EN_BYTES: &[u8] = b"\
 RustShot 0.1.0
-Usage: RustShot [gui | full | screen [index] | window] [OPTIONS]
+Usage: RustShot [gui | full | screen [index] | window | setting] [OPTIONS]
 
 Commands:
   gui               Interactive capture overlay (hover & click to snap a window)
   full              Capture entire virtual desktop (all monitors)
   screen [index]    Capture a single monitor by 0-based index (default: 0)
   window            Capture the currently focused active window
+  setting           Open the compact Settings window (--setting / --settings)
 
 Options:
   -p, --path <file>     Save PNG to file path
@@ -64,19 +67,21 @@ Options:
   --accept-on-select    Accept selection immediately on mouse release
   --last-region         Restore the previous selection rectangle
   --lang <en|vi>        Set UI language (English or Vietnamese)
+  --setting, --settings Open the Settings window
   -v, --version         Show version information
   -h, --help            Show this help message
 ";
 
 pub const USAGE_VI_BYTES: &[u8] = "\
 RustShot 0.1.0
-Cách dùng: RustShot [gui | full | screen [số] | window] [TÙY CHỌN]
+Cách dùng: RustShot [gui | full | screen [số] | window | setting] [TÙY CHỌN]
 
 Lệnh:
   gui               Mở cửa sổ chụp & chỉnh sửa (rê chuột & bấm để chọn nhanh 1 cửa sổ)
   full              Chụp toàn bộ màn hình ảo (tất cả màn hình)
   screen [số]       Chụp 1 màn hình theo chỉ số từ 0 (mặc định: 0)
   window            Chụp riêng cửa sổ đang hoạt động (active window)
+  setting           Mở cửa sổ Cài đặt (--setting / --settings)
 
 Tùy chọn:
   -p, --path <file>     Lưu ảnh PNG vào đường dẫn
@@ -86,6 +91,7 @@ Tùy chọn:
   --accept-on-select    Tự động lưu/sao chép ngay khi thả chuột chọn vùng
   --last-region         Khôi phục vùng chọn lần gần nhất
   --lang <en|vi>        Chọn ngôn ngữ giao diện (en: Anh, vi: Việt)
+  --setting, --settings Mở cửa sổ Cài đặt
   -v, --version         Hiển thị phiên bản ứng dụng
   -h, --help            Hiển thị hướng dẫn này
 "
@@ -141,6 +147,9 @@ pub fn parse_args<S: AsRef<str>>(args: &[S]) -> Result<CliOptions, CliError> {
             "window" if command.is_none() => {
                 command = Some(Command::Window);
             }
+            "setting" | "settings" | "--setting" | "--settings" => {
+                command = Some(Command::Settings);
+            }
             "-p" | "--path" => {
                 let val = args.get(i + 1).ok_or(CliError::MissingValue)?;
                 path = Some(val.as_ref().to_owned());
@@ -186,7 +195,7 @@ pub fn parse_args<S: AsRef<str>>(args: &[S]) -> Result<CliOptions, CliError> {
         } else if show_version {
             Command::Version
         } else {
-            command.unwrap_or(Command::Gui)
+            command.unwrap_or(Command::Default)
         },
         path,
         delay_ms,
@@ -206,11 +215,15 @@ mod tests {
     fn defaults_to_gui() {
         let empty: [&str; 0] = [];
         let opts = parse_args(&empty).unwrap();
-        assert_eq!(opts.command, Command::Gui);
+        assert_eq!(opts.command, Command::Default);
         assert_eq!(opts.path, None);
         assert_eq!(opts.delay_ms, 0);
         assert!(!opts.clipboard);
         assert!(!opts.raw_stdout);
+
+        assert_eq!(parse_args(&["--setting"]).unwrap().command, Command::Settings);
+        assert_eq!(parse_args(&["--settings"]).unwrap().command, Command::Settings);
+        assert_eq!(parse_args(&["setting"]).unwrap().command, Command::Settings);
     }
 
     #[test]

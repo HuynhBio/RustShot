@@ -9,6 +9,7 @@ pub mod overlay_x11;
 pub mod pin;
 pub mod png;
 pub mod portal;
+pub mod settings;
 pub mod wayland;
 pub mod x11;
 
@@ -16,7 +17,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::ffi::{c_char, c_int, c_long};
 use core::ptr;
-use shot_core::{err, AppState, OverlayAction, RawImage, Rect};
+use shot_core::{err, AppConfig, AppState, OverlayAction, RawImage, Rect};
 
 use crate::PlatformBackend;
 
@@ -262,6 +263,10 @@ impl PlatformBackend for LinuxBackend {
             return x11::active_window_rect();
         }
         None
+    }
+
+    fn run_settings_dialog(&self, cfg: &mut AppConfig) -> Result<bool, i32> {
+        settings::run_settings_dialog(cfg)
     }
 }
 

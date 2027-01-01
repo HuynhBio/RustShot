@@ -7,7 +7,7 @@ extern crate alloc;
 
 use alloc::string::String;
 use alloc::vec::Vec;
-use shot_core::{AppState, OverlayAction, RawImage, Rect};
+use shot_core::{AppConfig, AppState, OverlayAction, RawImage, Rect};
 
 #[cfg(windows)]
 pub mod win32;
@@ -58,6 +58,11 @@ pub trait PlatformBackend {
     /// Returns the bounding rect of the currently focused foreground window (virtual desktop coords).
     fn active_window_rect(&self) -> Option<Rect> {
         None
+    }
+
+    /// Opens a compact native Settings dialog; returns `Ok(true)` if user saved changes.
+    fn run_settings_dialog(&self, _cfg: &mut AppConfig) -> Result<bool, i32> {
+        Err(shot_core::err::ERR_UNSUPPORTED)
     }
 }
 

@@ -9,7 +9,7 @@ use cli::{parse_args, usage_bytes, CliOptions, Command, VERSION_BYTES};
 use shot_core::fmt_ascii::format_i32;
 use shot_core::ini::{format_timestamp_filename, AppConfig};
 use shot_core::raster::bake_annotations_for_export;
-use shot_core::{AppState, OverlayAction, OverlayConfig, RawImage, Rect};
+use shot_core::{AppState, DefaultCaptureMode, OverlayAction, OverlayConfig, RawImage, Rect};
 use shot_platform::io::{sleep_ms, write_file_bytes, write_stderr, write_stdout};
 use shot_platform::{create_backend, init_dpi_awareness, PlatformBackend};
 
@@ -41,6 +41,17 @@ fn join_path(dir: &str, file: &str) -> String {
     }
     out.push_str(file);
     out
+}
+
+fn save_app_config(cfg: &AppConfig) -> Result<(), i32> {
+    let text = cfg.to_ini_string();
+    if let Some(dir) = exe_dir() {
+        let portable_ini = join_path(&dir, "rustshot.ini");
+        if write_file_bytes(&portable_ini, text.as_bytes()).is_ok() {
+            return Ok(());
+        }
+    }
+    write_file_bytes("rustshot.ini", text.as_bytes())
 }
 
 fn load_app_config() -> AppConfig {
@@ -219,8 +230,35 @@ fn run() -> i32 {
         }
     };
 
-    match opts.command {
-        Command::Help | Command::Version => 0,
+    let effective_cmd = match opts.command {
+        Command::Default => match cfg.default_mode {
+            DefaultCaptureMode::Region => Command::Gui,
+            DefaultCaptureMode::Fullscreen => Command::Full,
+            DefaultCaptureMode::Window => Command::Window,
+        },
+        other => other,
+    };
+
+    match effective_cmd {
+        Command::Help | Command::Version | Command::Default => 0,
+        Command::Settings => {
+            let mut edit_cfg = cfg.clone();
+            edit_cfg.language = active_lang;
+            match backend.run_settings_dialog(&mut edit_cfg) {
+                Ok(true) => {
+                    if let Err(code) = save_app_config(&edit_cfg) {
+                        write_err_code(b"error: save config failed: ", code);
+                        return 1;
+                    }
+                    0
+                }
+                Ok(false) => 0,
+                Err(code) => {
+                    write_err_code(b"error: settings dialog failed: ", code);
+                    1
+                }
+            }
+        }
         Command::Gui => {
             // Enumerate visible windows BEFORE opening the overlay so hover-to-select snaps cleanly.
             let raw_windows = backend.enumerate_windows();

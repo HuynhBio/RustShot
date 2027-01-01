@@ -6,6 +6,7 @@ mod com;
 pub mod dialog;
 pub mod http;
 pub mod pin;
+pub mod settings;
 pub mod text;
 pub mod wic;
 pub mod window;
@@ -13,7 +14,7 @@ pub mod window;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::ptr;
-use shot_core::{err, AppState, OverlayAction, RawImage, Rect};
+use shot_core::{err, AppConfig, AppState, OverlayAction, RawImage, Rect};
 use windows_sys::Win32::Foundation::{FreeLibrary, HWND};
 use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryA};
 
@@ -161,6 +162,10 @@ impl PlatformBackend for Win32Backend {
 
     fn active_window_rect(&self) -> Option<Rect> {
         capture::active_window_rect()
+    }
+
+    fn run_settings_dialog(&self, cfg: &mut AppConfig) -> Result<bool, i32> {
+        settings::run_settings_dialog(cfg)
     }
 }
 
