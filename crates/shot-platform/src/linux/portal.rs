@@ -28,6 +28,7 @@ extern "C" {
     fn open(path: *const c_char, oflag: c_int, ...) -> c_int;
     fn read(fd: c_int, buf: *mut c_void, count: usize) -> isize;
     fn close(fd: c_int) -> c_int;
+    fn unlink(path: *const c_char) -> c_int;
 }
 
 /// Generous 8-byte aligned storage for `DBusError` (40 bytes on x86_64).
@@ -142,15 +143,166 @@ fn read_all_file_cstr(path_nul: &[u8]) -> Result<Vec<u8>, i32> {
     }
 }
 
-/// Captures the full Wayland desktop via `org.freedesktop.portal.Screenshot` (non-interactive).
+/// Silent compositor D-Bus capture (`org.gnome.Shell.Screenshot`, supported by Cinnamon Muffin
+/// and GNOME Shell) — zero OS screenshot dialogs for both fullscreen and active window capture.
+fn capture_shell_dbus(window_only: bool) -> Result<RawImage, i32> {
+    let dbus = DynLib::open_any(&[b"libdbus-1.so.3\0", b"libdbus-1.so\0"])?;
+
+    // SAFETY: Standard `libdbus-1.so.3` C ABI; cleans up message, reply, error, and temp file.
+    unsafe {
+        let err_init: DBusErrorInitFn = dbus.symbol(b"dbus_error_init\0")?;
+        let err_free: DBusErrorFreeFn = dbus.symbol(b"dbus_error_free\0")?;
+        let err_is_set: DBusErrorIsSetFn = dbus.symbol(b"dbus_error_is_set\0")?;
+        let bus_get: DBusBusGetFn = dbus.symbol(b"dbus_bus_get\0")?;
+        let conn_send_block: DBusConnectionSendReplyBlockFn =
+            dbus.symbol(b"dbus_connection_send_with_reply_and_block\0")?;
+        let conn_unref: DBusConnectionUnrefFn = dbus.symbol(b"dbus_connection_unref\0")?;
+        let msg_new_call: DBusMessageNewMethodCallFn =
+            dbus.symbol(b"dbus_message_new_method_call\0")?;
+        let msg_unref: DBusMessageUnrefFn = dbus.symbol(b"dbus_message_unref\0")?;
+        let iter_init_append: DBusMessageIterInitAppendFn =
+            dbus.symbol(b"dbus_message_iter_init_append\0")?;
+        let iter_append_basic: DBusMessageIterAppendBasicFn =
+            dbus.symbol(b"dbus_message_iter_append_basic\0")?;
+        let iter_init: DBusMessageIterInitFn = dbus.symbol(b"dbus_message_iter_init\0")?;
+        let iter_get_type: DBusMessageIterGetArgTypeFn =
+            dbus.symbol(b"dbus_message_iter_get_arg_type\0")?;
+        let iter_get_basic: DBusMessageIterGetBasicFn =
+            dbus.symbol(b"dbus_message_iter_get_basic\0")?;
+        let iter_next: DBusMessageIterNextFn = dbus.symbol(b"dbus_message_iter_next\0")?;
+
+        let mut derr = DBusErrorBuf([0; 8]);
+        err_init(&mut derr);
+        let conn = bus_get(DBUS_BUS_SESSION, &mut derr);
+        if conn.is_null() || err_is_set(&derr) != 0 {
+            err_free(&mut derr);
+            if !conn.is_null() {
+                conn_unref(conn);
+            }
+            return Err(err::ERR_UNSUPPORTED);
+        }
+
+        let tmp_path: &[u8] = if window_only {
+            b"/tmp/rustshot_wl_win.png\0"
+        } else {
+            b"/tmp/rustshot_wl_cap.png\0"
+        };
+        let method: &[u8] = if window_only {
+            b"ScreenshotWindow\0"
+        } else {
+            b"Screenshot\0"
+        };
+
+        // Try `org.gnome.Shell.Screenshot` (Cinnamon Muffin + GNOME) then `org.Cinnamon`.
+        let targets: [(&[u8], &[u8], &[u8]); 2] = [
+            (
+                b"org.gnome.Shell.Screenshot\0",
+                b"/org/gnome/Shell/Screenshot\0",
+                b"org.gnome.Shell.Screenshot\0",
+            ),
+            (
+                b"org.Cinnamon\0",
+                b"/org/gnome/Shell/Screenshot\0",
+                b"org.gnome.Shell.Screenshot\0",
+            ),
+        ];
+
+        let mut saved_path: Option<Vec<u8>> = None;
+        for &(dest, obj_path, iface) in &targets {
+            let msg = msg_new_call(
+                dest.as_ptr().cast::<c_char>(),
+                obj_path.as_ptr().cast::<c_char>(),
+                iface.as_ptr().cast::<c_char>(),
+                method.as_ptr().cast::<c_char>(),
+            );
+            if msg.is_null() {
+                continue;
+            }
+            let mut it = DBusIterBuf([0; 16]);
+            iter_init_append(msg, &mut it);
+            let true_v: u32 = 1;
+            let false_v: u32 = 0;
+            let fname_ptr: *const c_char = tmp_path.as_ptr().cast::<c_char>();
+            if window_only {
+                // ScreenshotWindow(include_frame=true, include_cursor=false, flash=false, filename)
+                let _ = iter_append_basic(
+                    &mut it,
+                    DBUS_TYPE_BOOLEAN,
+                    (&true_v as *const u32).cast::<c_void>(),
+                );
+            }
+            // Screenshot(include_cursor=false, flash=false, filename)
+            let _ = iter_append_basic(
+                &mut it,
+                DBUS_TYPE_BOOLEAN,
+                (&false_v as *const u32).cast::<c_void>(),
+            );
+            let _ = iter_append_basic(
+                &mut it,
+                DBUS_TYPE_BOOLEAN,
+                (&false_v as *const u32).cast::<c_void>(),
+            );
+            let _ = iter_append_basic(
+                &mut it,
+                DBUS_TYPE_STRING,
+                (&fname_ptr as *const *const c_char).cast::<c_void>(),
+            );
+
+            err_init(&mut derr);
+            let reply = conn_send_block(conn, msg, 3000, &mut derr);
+            msg_unref(msg);
+            if reply.is_null() || err_is_set(&derr) != 0 {
+                err_free(&mut derr);
+                if !reply.is_null() {
+                    msg_unref(reply);
+                }
+                continue;
+            }
+
+            let mut rit = DBusIterBuf([0; 16]);
+            if iter_init(reply, &mut rit) != 0 && iter_get_type(&mut rit) == DBUS_TYPE_BOOLEAN {
+                let mut ok_flag: u32 = 0;
+                iter_get_basic(&mut rit, (&mut ok_flag as *mut u32).cast::<c_void>());
+                if ok_flag != 0 {
+                    if iter_next(&mut rit) != 0 && iter_get_type(&mut rit) == DBUS_TYPE_STRING {
+                        let mut p: *const c_char = ptr::null();
+                        iter_get_basic(&mut rit, (&mut p as *mut *const c_char).cast::<c_void>());
+                        let mut v = cstr_bytes(p).to_vec();
+                        v.push(0);
+                        saved_path = Some(v);
+                    } else {
+                        saved_path = Some(tmp_path.to_vec());
+                    }
+                }
+            }
+            msg_unref(reply);
+            if saved_path.is_some() {
+                break;
+            }
+        }
+
+        conn_unref(conn);
+
+        let path_nul = saved_path.ok_or(err::ERR_UNSUPPORTED)?;
+        let data = read_all_file_cstr(&path_nul);
+        let _ = unlink(path_nul.as_ptr().cast::<c_char>());
+        decode_png(&data?)
+    }
+}
+
+/// Captures the full Wayland desktop silently: tries compositor D-Bus (`org.gnome.Shell.Screenshot`)
+/// first (zero dialog on Cinnamon/GNOME), falling back to non-interactive `xdg-desktop-portal`.
 pub fn capture_portal(_screen_index: Option<usize>) -> Result<RawImage, i32> {
+    if let Ok(img) = capture_shell_dbus(false) {
+        return Ok(img);
+    }
     capture_portal_ex(false)
 }
 
-/// Opens the compositor's native `xdg-desktop-portal` interactive Screenshot picker so the user
-/// can select any native Wayland window (Cinnamon, GNOME, KDE, wlroots).
-pub fn capture_portal_interactive() -> Result<RawImage, i32> {
-    capture_portal_ex(true)
+/// Captures the currently focused Wayland window silently via compositor D-Bus (`ScreenshotWindow`),
+/// without ever opening an OS screenshot dialog.
+pub fn capture_active_window_silent() -> Result<RawImage, i32> {
+    capture_shell_dbus(true)
 }
 
 fn capture_portal_ex(interactive: bool) -> Result<RawImage, i32> {

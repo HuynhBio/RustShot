@@ -269,10 +269,8 @@ impl PlatformBackend for LinuxBackend {
 
     fn capture_window_direct(&mut self) -> Result<Option<RawImage>, i32> {
         if has_env(b"WAYLAND_DISPLAY\0") {
-            match portal::capture_portal_interactive() {
-                Ok(img) => return Ok(Some(img)),
-                Err(code) if code == err::ERR_CANCELLED => return Err(err::ERR_CANCELLED),
-                Err(_) => {}
+            if let Ok(img) = portal::capture_active_window_silent() {
+                return Ok(Some(img));
             }
         }
         Ok(None)
