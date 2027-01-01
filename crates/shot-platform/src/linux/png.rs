@@ -172,3 +172,81 @@ pub fn encode_png(img: &RawImage, crop: Rect) -> Result<Vec<u8>, i32> {
         Ok(ctx.out)
     }
 }
+
+const PNG_IMAGE_VERSION: u32 = 1;
+// PNG_FORMAT_FLAG_ALPHA (0x01) | PNG_FORMAT_FLAG_COLOR (0x02) | PNG_FORMAT_FLAG_BGR (0x08)
+const PNG_FORMAT_BGRA: u32 = 0x0B;
+
+#[repr(C)]
+struct PngImage {
+    opaque: *mut c_void,
+    version: u32,
+    width: u32,
+    height: u32,
+    format: u32,
+    flags: u32,
+    colormap_entries: u32,
+    warning_or_error: u32,
+    message: [u8; 64],
+}
+
+type PngImageBeginReadFromMemoryFn =
+    unsafe extern "C" fn(*mut PngImage, *const c_void, usize) -> c_int;
+type PngImageFinishReadFn =
+    unsafe extern "C" fn(*mut PngImage, *const c_void, *mut c_void, i32, *mut c_void) -> c_int;
+type PngImageFreeFn = unsafe extern "C" fn(*mut PngImage);
+
+/// Decodes PNG bytes directly into a `RawImage` (BGRA8888) via `libpng16.so` Simplified API.
+pub fn decode_png(bytes: &[u8]) -> Result<RawImage, i32> {
+    if bytes.len() < 8 {
+        return Err(err::ERR_INVALID_ARG);
+    }
+    let lib = DynLib::open_any(&[b"libpng16.so\0", b"libpng16.so.16\0"])?;
+
+    // SAFETY: Standard libpng 1.6 simplified read API; `png_image_free` called on any error.
+    unsafe {
+        let begin_read: PngImageBeginReadFromMemoryFn =
+            lib.symbol(b"png_image_begin_read_from_memory\0")?;
+        let finish_read: PngImageFinishReadFn = lib.symbol(b"png_image_finish_read\0")?;
+        let free_img: PngImageFreeFn = lib.symbol(b"png_image_free\0")?;
+
+        let mut img: PngImage = core::mem::zeroed();
+        img.version = PNG_IMAGE_VERSION;
+        if begin_read(&mut img, bytes.as_ptr().cast::<c_void>(), bytes.len()) == 0 {
+            free_img(&mut img);
+            return Err(err::ERR_CAPTURE_FAILED);
+        }
+
+        let w = img.width;
+        let h = img.height;
+        if w == 0 || h == 0 {
+            free_img(&mut img);
+            return Err(err::ERR_CAPTURE_FAILED);
+        }
+        let total = (w as usize)
+            .checked_mul(h as usize)
+            .ok_or_else(|| {
+                free_img(&mut img);
+                err::ERR_ALLOC_FAILED
+            })?;
+        let mut pixels = vec![0xFF00_0000u32; total].into_boxed_slice();
+        img.format = PNG_FORMAT_BGRA;
+
+        let ok = finish_read(
+            &mut img,
+            ptr::null(),
+            pixels.as_mut_ptr().cast::<c_void>(),
+            (w * 4) as i32,
+            ptr::null_mut(),
+        );
+        if ok == 0 {
+            free_img(&mut img);
+            return Err(err::ERR_CAPTURE_FAILED);
+        }
+        // Force opaque alpha channel (`0xFF`) so compositor blending never sees transparent pixels.
+        for px in pixels.iter_mut() {
+            *px |= 0xFF00_0000;
+        }
+        Ok(RawImage::new(w, h, pixels))
+    }
+}
