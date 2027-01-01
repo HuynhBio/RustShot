@@ -9,7 +9,7 @@ use alloc::vec::Vec;
 use core::ffi::{c_char, c_int, c_uint, c_void};
 use core::ptr;
 
-use shot_core::{err, RawImage};
+use shot_core::{err, RawImage, Rect};
 
 use super::dl::DynLib;
 use super::portal;
@@ -547,4 +547,152 @@ unsafe fn convert_shm_to_raw(base: *const u8, f: &FrameState) -> Result<RawImage
     }
 
     Ok(RawImage::new(f.width, f.height, pixels))
+}
+
+extern "C" {
+    fn getenv(name: *const c_char) -> *const c_char;
+    fn fork() -> c_int;
+    fn pipe(fds: *mut c_int) -> c_int;
+    fn dup2(oldfd: c_int, newfd: c_int) -> c_int;
+    fn read(fd: c_int, buf: *mut c_void, count: usize) -> isize;
+    fn waitpid(pid: c_int, status: *mut c_int, options: c_int) -> c_int;
+    fn execlp(file: *const c_char, arg0: *const c_char, ...) -> c_int;
+    fn _exit(status: c_int) -> !;
+}
+
+fn run_cmd_stdout(cmd: &[u8], arg1: &[u8], arg2: &[u8]) -> Option<Vec<u8>> {
+    // SAFETY: Standard POSIX pipe + fork + execlp + read + waitpid.
+    unsafe {
+        let mut fds = [0 as c_int; 2];
+        if pipe(fds.as_mut_ptr()) != 0 {
+            return None;
+        }
+        let pid = fork();
+        if pid < 0 {
+            let _ = close(fds[0]);
+            let _ = close(fds[1]);
+            return None;
+        }
+        if pid == 0 {
+            let _ = close(fds[0]);
+            let _ = dup2(fds[1], 1);
+            let _ = close(fds[1]);
+            let c = cmd.as_ptr().cast::<c_char>();
+            let a1 = arg1.as_ptr().cast::<c_char>();
+            let a2 = arg2.as_ptr().cast::<c_char>();
+            execlp(c, c, a1, a2, ptr::null::<c_char>());
+            _exit(127);
+        }
+        let _ = close(fds[1]);
+        let mut out = Vec::new();
+        let mut buf = [0u8; 4096];
+        loop {
+            let n = read(fds[0], buf.as_mut_ptr().cast::<c_void>(), buf.len());
+            if n <= 0 {
+                break;
+            }
+            out.extend_from_slice(&buf[..n as usize]);
+            if out.len() > 2 * 1024 * 1024 {
+                break;
+            }
+        }
+        let _ = close(fds[0]);
+        let mut status: c_int = 0;
+        let _ = waitpid(pid, &mut status, 0);
+        if ((status >> 8) & 0xFF) == 0 && !out.is_empty() {
+            Some(out)
+        } else {
+            None
+        }
+    }
+}
+
+fn parse_i32_at(bytes: &[u8], start: usize) -> Option<(i32, usize)> {
+    let mut i = start;
+    while i < bytes.len() && matches!(bytes[i], b' ' | b'\t' | b'\n' | b'\r' | b':' | b',' | b'[') {
+        i += 1;
+    }
+    let neg = if i < bytes.len() && bytes[i] == b'-' {
+        i += 1;
+        true
+    } else {
+        false
+    };
+    let mut val: i64 = 0;
+    let mut digits = 0usize;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        val = val * 10 + (bytes[i] - b'0') as i64;
+        digits += 1;
+        i += 1;
+    }
+    if digits == 0 {
+        return None;
+    }
+    Some((if neg { -val } else { val } as i32, i))
+}
+
+fn find_bytes(haystack: &[u8], needle: &[u8], from: usize) -> Option<usize> {
+    if needle.is_empty() || from + needle.len() > haystack.len() {
+        return None;
+    }
+    haystack[from..]
+        .windows(needle.len())
+        .position(|w| w == needle)
+        .map(|p| from + p)
+}
+
+/// Enumerates visible Wayland window rectangles on Hyprland (`hyprctl clients -j`)
+/// and Sway (`swaymsg -t get_tree`) with zero external JSON crates.
+pub fn enumerate_wl_windows() -> Vec<Rect> {
+    let mut out = Vec::new();
+    // SAFETY: NUL-terminated env var names.
+    let is_hypr = unsafe { !getenv(b"HYPRLAND_INSTANCE_SIGNATURE\0".as_ptr().cast::<c_char>()).is_null() };
+    let is_sway = unsafe { !getenv(b"SWAYSOCK\0".as_ptr().cast::<c_char>()).is_null() };
+
+    if is_hypr {
+        if let Some(json) = run_cmd_stdout(b"hyprctl\0", b"clients\0", b"-j\0") {
+            let mut pos = 0usize;
+            while let Some(at_pos) = find_bytes(&json, b"\"at\":", pos) {
+                let Some((x, p1)) = parse_i32_at(&json, at_pos + 5) else {
+                    pos = at_pos + 5;
+                    continue;
+                };
+                let Some((y, p2)) = parse_i32_at(&json, p1) else {
+                    pos = p1;
+                    continue;
+                };
+                if let Some(sz_pos) = find_bytes(&json, b"\"size\":", p2) {
+                    if let Some((w, p3)) = parse_i32_at(&json, sz_pos + 7) {
+                        if let Some((h, p4)) = parse_i32_at(&json, p3) {
+                            if w >= 24 && h >= 24 {
+                                out.push(Rect::new(x, y, w as u32, h as u32));
+                            }
+                            pos = p4;
+                            continue;
+                        }
+                    }
+                }
+                pos = p2;
+            }
+        }
+    } else if is_sway {
+        if let Some(json) = run_cmd_stdout(b"swaymsg\0", b"-t\0", b"get_tree\0") {
+            let mut pos = 0usize;
+            while let Some(r_pos) = find_bytes(&json, b"\"rect\":", pos) {
+                let Some(xp) = find_bytes(&json, b"\"x\":", r_pos) else { break; };
+                let Some((x, p1)) = parse_i32_at(&json, xp + 4) else { pos = xp + 4; continue; };
+                let Some(yp) = find_bytes(&json, b"\"y\":", p1) else { break; };
+                let Some((y, p2)) = parse_i32_at(&json, yp + 4) else { pos = yp + 4; continue; };
+                let Some(wp) = find_bytes(&json, b"\"width\":", p2) else { break; };
+                let Some((w, p3)) = parse_i32_at(&json, wp + 8) else { pos = wp + 8; continue; };
+                let Some(hp) = find_bytes(&json, b"\"height\":", p3) else { break; };
+                let Some((h, p4)) = parse_i32_at(&json, hp + 9) else { pos = hp + 9; continue; };
+                if w >= 24 && h >= 24 && w < 8000 && h < 8000 {
+                    out.push(Rect::new(x, y, w as u32, h as u32));
+                }
+                pos = p4;
+            }
+        }
+    }
+    out
 }

@@ -496,14 +496,12 @@ fn capture_cinnamon_select_window() -> Result<RawImage, i32> {
     }
 }
 
-/// Captures a single Wayland window silently: prefers Cinnamon's click-to-pick `SelectWindow` +
-/// `ScreenshotWindowById` (zero OS dialog), falling back to `ScreenshotWindow` on GNOME.
+/// Captures a user-selected Wayland window via Cinnamon's click-to-pick `SelectWindow` +
+/// `ScreenshotWindowById` (zero OS dialog). Returns `ERR_UNSUPPORTED` on other Wayland DEs/WMs
+/// so `shot-app` opens RustShot's own 1-click hover-to-snap overlay instead of auto-capturing
+/// the terminal.
 pub fn capture_active_window_silent() -> Result<RawImage, i32> {
-    match capture_cinnamon_select_window() {
-        Ok(img) => Ok(img),
-        Err(code) if code == err::ERR_CANCELLED => Err(err::ERR_CANCELLED),
-        Err(_) => capture_shell_dbus(true),
-    }
+    capture_cinnamon_select_window()
 }
 
 fn capture_portal_ex(interactive: bool) -> Result<RawImage, i32> {

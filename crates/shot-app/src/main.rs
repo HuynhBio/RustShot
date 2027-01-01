@@ -497,6 +497,52 @@ fn run() -> i32 {
                     return export_capture(&backend, img, full, &opts, &cfg, false);
                 }
                 Err(code) if code == shot_core::err::ERR_CANCELLED => return 0,
+                Err(code) if code == shot_core::err::ERR_UNSUPPORTED => {
+                    // On Wayland DEs/WMs without a native click-to-pick window D-Bus call
+                    // (Hyprland, Sway, KDE, GNOME), open RustShot's own 1-click hover-to-snap
+                    // overlay so the user picks the target window directly (zero OS dialog).
+                    let raw_windows = backend.enumerate_windows();
+                    let bg = match backend.capture_screen(None) {
+                        Ok(i) => i,
+                        Err(c) => {
+                            write_err_code(b"error: capture failed: ", c);
+                            return 1;
+                        }
+                    };
+                    let full_local = bg.full_rect();
+                    let local_windows: Vec<Rect> = raw_windows
+                        .into_iter()
+                        .filter_map(|r| {
+                            Rect::new(r.x - bg.origin_x, r.y - bg.origin_y, r.w, r.h)
+                                .intersect(full_local)
+                        })
+                        .collect();
+                    let ovl_cfg = OverlayConfig {
+                        accept_on_select: true,
+                        accept_as_copy: opts.clipboard,
+                        last_region: None,
+                        dim_alpha: cfg.dim_alpha,
+                        hidden_buttons_mask: cfg.hidden_buttons_mask,
+                        enter_uploads: cfg.enter_uploads,
+                        language: active_lang,
+                    };
+                    let mut state = AppState::with_config(ovl_cfg, bg.width, bg.height);
+                    state.set_window_rects(local_windows);
+                    return match backend.run_overlay(&bg, &mut state) {
+                        Ok(OverlayAction::Save(r)) => {
+                            export_capture(&backend, bg, r, &opts, &cfg, false)
+                        }
+                        Ok(OverlayAction::Copy(r)) => {
+                            export_capture(&backend, bg, r, &opts, &cfg, true)
+                        }
+                        Ok(OverlayAction::Cancel) => 0,
+                        Ok(_) => 0,
+                        Err(c) => {
+                            write_err_code(b"error: overlay failed: ", c);
+                            1
+                        }
+                    };
+                }
                 Ok(None) | Err(_) => {}
             }
             let active = backend.active_window_rect();

@@ -602,3 +602,105 @@ pub fn active_window_rect() -> Option<Rect> {
     }
 }
 
+type XGrabPointerFn = unsafe extern "C" fn(
+    *mut c_void,
+    c_ulong,
+    c_int,
+    c_uint,
+    c_int,
+    c_int,
+    c_ulong,
+    c_ulong,
+    c_ulong,
+) -> c_int;
+type XUngrabPointerFn = unsafe extern "C" fn(*mut c_void, c_ulong) -> c_int;
+type XCreateFontCursorFn = unsafe extern "C" fn(*mut c_void, c_uint) -> c_ulong;
+type XFreeCursorFn = unsafe extern "C" fn(*mut c_void, c_ulong) -> c_int;
+type XNextEventFn = unsafe extern "C" fn(*mut c_void, *mut X11PickEvent) -> c_int;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct X11PickButtonEvent {
+    ev_type: c_int,
+    serial: c_ulong,
+    send_event: c_int,
+    display: *mut c_void,
+    window: c_ulong,
+    root: c_ulong,
+    subwindow: c_ulong,
+    time: c_ulong,
+    x: c_int,
+    y: c_int,
+    x_root: c_int,
+    y_root: c_int,
+    state: c_uint,
+    button: c_uint,
+    same_screen: c_int,
+}
+
+#[repr(C)]
+union X11PickEvent {
+    ev_type: c_int,
+    button: X11PickButtonEvent,
+    pad: [c_long; 24],
+}
+
+/// Interactive click-to-pick window selector for all X11 DEs/WMs (XFCE, i3, bspwm, MATE, etc.).
+/// Grabs the pointer with a crosshair cursor; left-click returns the clicked window's rect,
+/// right-click cancels (`ERR_CANCELLED`). Zero OS dialogs.
+pub fn pick_window_rect() -> Result<Rect, i32> {
+    let x11 = DynLib::open_any(&[b"libX11.so.6\0", b"libX11.so\0"])?;
+    // SAFETY: Standard libX11 pointer grab + single event wait; ungrabs and frees cursor/display.
+    unsafe {
+        let x_open: XOpenDisplayFn = x11.symbol(b"XOpenDisplay\0")?;
+        let x_close: XCloseDisplayFn = x11.symbol(b"XCloseDisplay\0")?;
+        let x_root: XDefaultRootWindowFn = x11.symbol(b"XDefaultRootWindow\0")?;
+        let x_attrs: XGetWindowAttributesFn = x11.symbol(b"XGetWindowAttributes\0")?;
+        let x_translate: XTranslateCoordinatesFn = x11.symbol(b"XTranslateCoordinates\0")?;
+        let x_grab_ptr: XGrabPointerFn = x11.symbol(b"XGrabPointer\0")?;
+        let x_ungrab_ptr: XUngrabPointerFn = x11.symbol(b"XUngrabPointer\0")?;
+        let x_create_cur: XCreateFontCursorFn = x11.symbol(b"XCreateFontCursor\0")?;
+        let x_free_cur: XFreeCursorFn = x11.symbol(b"XFreeCursor\0")?;
+        let x_next_ev: XNextEventFn = x11.symbol(b"XNextEvent\0")?;
+
+        let dpy = x_open(ptr::null());
+        if dpy.is_null() {
+            return Err(err::ERR_NO_DISPLAY);
+        }
+        let root = x_root(dpy);
+        let cur = x_create_cur(dpy, 34); // XC_crosshair
+        // ButtonPressMask = 1 << 2, GrabModeSync/Async = 1 (Async)
+        let grabbed = x_grab_ptr(dpy, root, 0, 1 << 2, 1, 1, 0, cur, 0);
+        if grabbed != 0 {
+            if cur != 0 {
+                let _ = x_free_cur(dpy, cur);
+            }
+            x_close(dpy);
+            return Err(err::ERR_CAPTURE_FAILED);
+        }
+
+        let mut picked: Result<Rect, i32> = Err(err::ERR_CANCELLED);
+        loop {
+            let mut ev: X11PickEvent = core::mem::zeroed();
+            let _ = x_next_ev(dpy, &mut ev);
+            if ev.ev_type == 4 {
+                // ButtonPress
+                let b = ev.button;
+                if b.button == 1 && b.subwindow != 0 {
+                    if let Some(r) = query_x11_window_rect(dpy, root, b.subwindow, x_attrs, x_translate) {
+                        picked = Ok(r);
+                    }
+                }
+                break;
+            }
+        }
+
+        let _ = x_ungrab_ptr(dpy, 0);
+        if cur != 0 {
+            let _ = x_free_cur(dpy, cur);
+        }
+        x_close(dpy);
+        picked
+    }
+}
+

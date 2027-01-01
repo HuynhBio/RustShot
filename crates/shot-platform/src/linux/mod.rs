@@ -254,6 +254,12 @@ impl PlatformBackend for LinuxBackend {
     }
 
     fn enumerate_windows(&self) -> Vec<Rect> {
+        if has_env(b"WAYLAND_DISPLAY\0") {
+            let wl = wayland::enumerate_wl_windows();
+            if !wl.is_empty() {
+                return wl;
+            }
+        }
         if has_env(b"DISPLAY\0") {
             return x11::enumerate_windows();
         }
@@ -272,8 +278,17 @@ impl PlatformBackend for LinuxBackend {
             match portal::capture_active_window_silent() {
                 Ok(img) => return Ok(Some(img)),
                 Err(code) if code == err::ERR_CANCELLED => return Err(err::ERR_CANCELLED),
-                Err(_) => {}
+                // On non-Cinnamon Wayland (Hyprland, Sway, KDE, GNOME), return ERR_UNSUPPORTED
+                // so `shot-app` opens RustShot's own 1-click hover-to-snap overlay instead of
+                // blindly capturing the focused terminal or popping up an OS dialog.
+                Err(_) => return Err(err::ERR_UNSUPPORTED),
             }
+        }
+        if has_env(b"DISPLAY\0") {
+            // Pure X11 (XFCE, i3, bspwm, MATE, KDE/GNOME X11): crosshair click-to-pick window!
+            let rect = x11::pick_window_rect()?;
+            let img = x11::capture_region(rect)?;
+            return Ok(Some(img));
         }
         Ok(None)
     }
