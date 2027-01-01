@@ -162,6 +162,51 @@ struct WlRegistryListener {
 }
 
 #[repr(C)]
+struct WlOutputListener {
+    geometry: unsafe extern "C" fn(
+        *mut c_void,
+        *mut c_void,
+        i32,
+        i32,
+        i32,
+        i32,
+        i32,
+        *const c_char,
+        *const c_char,
+        i32,
+    ),
+    mode: unsafe extern "C" fn(*mut c_void, *mut c_void, u32, i32, i32, i32),
+    done: unsafe extern "C" fn(*mut c_void, *mut c_void),
+    scale: unsafe extern "C" fn(*mut c_void, *mut c_void, i32),
+}
+
+struct OutputGeom {
+    x: i32,
+    y: i32,
+}
+
+unsafe extern "C" fn out_geometry(
+    data: *mut c_void,
+    _out: *mut c_void,
+    x: i32,
+    y: i32,
+    _pw: i32,
+    _ph: i32,
+    _sub: i32,
+    _make: *const c_char,
+    _model: *const c_char,
+    _transform: i32,
+) {
+    let g = &mut *(data.cast::<OutputGeom>());
+    g.x = x;
+    g.y = y;
+}
+
+unsafe extern "C" fn out_mode(_d: *mut c_void, _o: *mut c_void, _f: u32, _w: i32, _h: i32, _r: i32) {}
+unsafe extern "C" fn out_done(_d: *mut c_void, _o: *mut c_void) {}
+unsafe extern "C" fn out_scale(_d: *mut c_void, _o: *mut c_void, _s: i32) {}
+
+#[repr(C)]
 struct WlrFrameListener {
     buffer: unsafe extern "C" fn(*mut c_void, *mut c_void, u32, u32, u32, u32),
     flags: unsafe extern "C" fn(*mut c_void, *mut c_void, u32),
@@ -314,14 +359,7 @@ pub fn capture_screen(screen_index: Option<usize>) -> Result<RawImage, i32> {
             return portal::capture_portal(screen_index);
         };
 
-        let out_idx = screen_index.unwrap_or(0);
-        let Some(&out_name) = reg_state.output_names.get(out_idx) else {
-            proxy_destroy(registry);
-            disconnect(display);
-            return Err(err::ERR_SCREEN_NOT_FOUND);
-        };
-
-        // wl_registry::bind (opcode 0)
+        // wl_registry::bind (opcode 0) for `wl_shm` and `zwlr_screencopy_manager_v1`.
         let shm = marshal_flags(
             registry,
             0,
@@ -330,17 +368,6 @@ pub fn capture_screen(screen_index: Option<usize>) -> Result<RawImage, i32> {
             0,
             shm_name,
             b"wl_shm\0".as_ptr().cast::<c_char>(),
-            1u32,
-            ptr::null_mut::<c_void>(),
-        );
-        let output = marshal_flags(
-            registry,
-            0,
-            wl_output_iface,
-            1,
-            0,
-            out_name,
-            b"wl_output\0".as_ptr().cast::<c_char>(),
             1u32,
             ptr::null_mut::<c_void>(),
         );
@@ -356,12 +383,9 @@ pub fn capture_screen(screen_index: Option<usize>) -> Result<RawImage, i32> {
             ptr::null_mut::<c_void>(),
         );
 
-        if shm.is_null() || output.is_null() || mgr.is_null() {
+        if shm.is_null() || mgr.is_null() {
             if !mgr.is_null() {
                 proxy_destroy(mgr);
-            }
-            if !output.is_null() {
-                proxy_destroy(output);
             }
             if !shm.is_null() {
                 proxy_destroy(shm);
@@ -371,152 +395,241 @@ pub fn capture_screen(screen_index: Option<usize>) -> Result<RawImage, i32> {
             return Err(err::ERR_CAPTURE_FAILED);
         }
 
-        // zwlr_screencopy_manager_v1::capture_output (opcode 0)
-        let frame = marshal_flags(
-            mgr,
-            0,
-            &WLR_FRAME_INTERFACE as *const WlInterface,
-            1,
-            0,
-            ptr::null_mut::<c_void>(),
-            0i32,
-            output,
-        );
-        if frame.is_null() {
-            proxy_destroy(mgr);
-            proxy_destroy(output);
-            proxy_destroy(shm);
-            proxy_destroy(registry);
-            disconnect(display);
-            return Err(err::ERR_CAPTURE_FAILED);
-        }
+        // Capture a single `wl_output` proxy into a `RawImage` with its virtual origin `(ox, oy)`.
+        let capture_one_output = |out_name: u32| -> Result<RawImage, i32> {
+            let output = marshal_flags(
+                registry,
+                0,
+                wl_output_iface,
+                2,
+                0,
+                out_name,
+                b"wl_output\0".as_ptr().cast::<c_char>(),
+                2u32,
+                ptr::null_mut::<c_void>(),
+            );
+            if output.is_null() {
+                return Err(err::ERR_CAPTURE_FAILED);
+            }
+            let mut geom = OutputGeom { x: 0, y: 0 };
+            let olis = WlOutputListener {
+                geometry: out_geometry,
+                mode: out_mode,
+                done: out_done,
+                scale: out_scale,
+            };
+            let _ = add_listener(
+                output,
+                (&olis as *const WlOutputListener).cast::<*const c_void>(),
+                (&mut geom as *mut OutputGeom).cast::<c_void>(),
+            );
 
-        let mut fstate = FrameState {
-            got_buffer: false,
-            format: 0,
-            width: 0,
-            height: 0,
-            stride: 0,
-            flags: 0,
-            ready: false,
-            failed: false,
-        };
-        let flistener = WlrFrameListener {
-            buffer: frame_buffer,
-            flags: frame_flags,
-            ready: frame_ready,
-            failed: frame_failed,
-        };
-        let _ = add_listener(
-            frame,
-            (&flistener as *const WlrFrameListener).cast::<*const c_void>(),
-            (&mut fstate as *mut FrameState).cast::<c_void>(),
-        );
-        let _ = roundtrip(display);
+            // zwlr_screencopy_manager_v1::capture_output (opcode 0)
+            let frame = marshal_flags(
+                mgr,
+                0,
+                &WLR_FRAME_INTERFACE as *const WlInterface,
+                1,
+                0,
+                ptr::null_mut::<c_void>(),
+                0i32,
+                output,
+            );
+            if frame.is_null() {
+                proxy_destroy(output);
+                return Err(err::ERR_CAPTURE_FAILED);
+            }
 
-        let result = if fstate.got_buffer && fstate.width > 0 && fstate.height > 0 && fstate.stride >= fstate.width * 4 {
-            let buf_size = (fstate.stride as usize)
-                .checked_mul(fstate.height as usize)
-                .ok_or(err::ERR_ALLOC_FAILED);
-            match buf_size {
-                Ok(size) => {
-                    let fd = memfd_create(b"rustshot-wl\0".as_ptr().cast::<c_char>(), MFD_CLOEXEC);
-                    if fd < 0 || ftruncate(fd, size as i64) != 0 {
-                        if fd >= 0 {
-                            let _ = close(fd);
-                        }
-                        Err(err::ERR_ALLOC_FAILED)
-                    } else {
-                        let mapped = mmap(
-                            ptr::null_mut(),
-                            size,
-                            PROT_READ | PROT_WRITE,
-                            MAP_SHARED,
-                            fd,
-                            0,
-                        );
-                        if mapped as isize == -1 {
-                            let _ = close(fd);
+            let mut fstate = FrameState {
+                got_buffer: false,
+                format: 0,
+                width: 0,
+                height: 0,
+                stride: 0,
+                flags: 0,
+                ready: false,
+                failed: false,
+            };
+            let flistener = WlrFrameListener {
+                buffer: frame_buffer,
+                flags: frame_flags,
+                ready: frame_ready,
+                failed: frame_failed,
+            };
+            let _ = add_listener(
+                frame,
+                (&flistener as *const WlrFrameListener).cast::<*const c_void>(),
+                (&mut fstate as *mut FrameState).cast::<c_void>(),
+            );
+            let _ = roundtrip(display);
+
+            let res = if fstate.got_buffer
+                && fstate.width > 0
+                && fstate.height > 0
+                && fstate.stride >= fstate.width * 4
+            {
+                let buf_size = (fstate.stride as usize)
+                    .checked_mul(fstate.height as usize)
+                    .ok_or(err::ERR_ALLOC_FAILED);
+                match buf_size {
+                    Ok(size) => {
+                        let fd =
+                            memfd_create(b"rustshot-wl\0".as_ptr().cast::<c_char>(), MFD_CLOEXEC);
+                        if fd < 0 || ftruncate(fd, size as i64) != 0 {
+                            if fd >= 0 {
+                                let _ = close(fd);
+                            }
                             Err(err::ERR_ALLOC_FAILED)
                         } else {
-                            // wl_shm::create_pool (opcode 0)
-                            let pool = marshal_flags(
-                                shm,
-                                0,
-                                wl_shm_pool_iface,
-                                1,
-                                0,
-                                ptr::null_mut::<c_void>(),
+                            let mapped = mmap(
+                                ptr::null_mut(),
+                                size,
+                                PROT_READ | PROT_WRITE,
+                                MAP_SHARED,
                                 fd,
-                                size as i32,
+                                0,
                             );
-                            // wl_shm_pool::create_buffer (opcode 0)
-                            let buffer = if !pool.is_null() {
-                                marshal_flags(
-                                    pool,
+                            if mapped as isize == -1 {
+                                let _ = close(fd);
+                                Err(err::ERR_ALLOC_FAILED)
+                            } else {
+                                let pool = marshal_flags(
+                                    shm,
                                     0,
-                                    wl_buffer_iface,
+                                    wl_shm_pool_iface,
                                     1,
                                     0,
                                     ptr::null_mut::<c_void>(),
-                                    0i32,
-                                    fstate.width as i32,
-                                    fstate.height as i32,
-                                    fstate.stride as i32,
-                                    fstate.format,
-                                )
-                            } else {
-                                ptr::null_mut()
-                            };
-                            let img_res = if !buffer.is_null() {
-                                // zwlr_screencopy_frame_v1::copy (opcode 0)
-                                let _ = marshal_flags(frame, 0, ptr::null(), 1, 0, buffer);
-
-                                while !fstate.ready && !fstate.failed {
-                                    if dispatch(display) < 0 {
-                                        fstate.failed = true;
-                                        break;
+                                    fd,
+                                    size as i32,
+                                );
+                                let buffer = if !pool.is_null() {
+                                    marshal_flags(
+                                        pool,
+                                        0,
+                                        wl_buffer_iface,
+                                        1,
+                                        0,
+                                        ptr::null_mut::<c_void>(),
+                                        0i32,
+                                        fstate.width as i32,
+                                        fstate.height as i32,
+                                        fstate.stride as i32,
+                                        fstate.format,
+                                    )
+                                } else {
+                                    ptr::null_mut()
+                                };
+                                let img_res = if !buffer.is_null() {
+                                    let _ = marshal_flags(frame, 0, ptr::null(), 1, 0, buffer);
+                                    while !fstate.ready && !fstate.failed {
+                                        if dispatch(display) < 0 {
+                                            fstate.failed = true;
+                                            break;
+                                        }
                                     }
-                                }
-
-                                if fstate.ready && !fstate.failed {
-                                    convert_shm_to_raw(mapped.cast::<u8>(), &fstate)
+                                    if fstate.ready && !fstate.failed {
+                                        convert_shm_to_raw(mapped.cast::<u8>(), &fstate).map(
+                                            |mut img| {
+                                                img.origin_x = geom.x;
+                                                img.origin_y = geom.y;
+                                                img
+                                            },
+                                        )
+                                    } else {
+                                        Err(err::ERR_CAPTURE_FAILED)
+                                    }
                                 } else {
                                     Err(err::ERR_CAPTURE_FAILED)
-                                }
-                            } else {
-                                Err(err::ERR_CAPTURE_FAILED)
-                            };
+                                };
 
-                            if !buffer.is_null() {
-                                proxy_destroy(buffer);
+                                if !buffer.is_null() {
+                                    proxy_destroy(buffer);
+                                }
+                                if !pool.is_null() {
+                                    proxy_destroy(pool);
+                                }
+                                let _ = munmap(mapped, size);
+                                let _ = close(fd);
+                                img_res
                             }
-                            if !pool.is_null() {
-                                proxy_destroy(pool);
-                            }
-                            let _ = munmap(mapped, size);
-                            let _ = close(fd);
-                            img_res
                         }
                     }
+                    Err(e) => Err(e),
                 }
-                Err(e) => Err(e),
-            }
-        } else {
-            Err(err::ERR_CAPTURE_FAILED)
+            } else {
+                Err(err::ERR_CAPTURE_FAILED)
+            };
+
+            proxy_destroy(frame);
+            proxy_destroy(output);
+            res
         };
 
-        if !frame.is_null() {
-            proxy_destroy(frame);
-        }
+        let result = if let Some(idx) = screen_index {
+            match reg_state.output_names.get(idx) {
+                Some(&out_name) => capture_one_output(out_name),
+                None => Err(err::ERR_SCREEN_NOT_FOUND),
+            }
+        } else if reg_state.output_names.len() == 1 {
+            capture_one_output(reg_state.output_names[0])
+        } else {
+            // Multi-monitor Wayland capture: capture all `wl_output`s and stitch into one
+            // unified virtual-desktop `RawImage` (handles negative/positive coordinates).
+            let mut tiles: Vec<RawImage> = Vec::with_capacity(reg_state.output_names.len());
+            for &out_name in &reg_state.output_names {
+                if let Ok(tile) = capture_one_output(out_name) {
+                    tiles.push(tile);
+                }
+            }
+            stitch_output_tiles(tiles)
+        };
+
         proxy_destroy(mgr);
-        proxy_destroy(output);
         proxy_destroy(shm);
         proxy_destroy(registry);
         disconnect(display);
 
         result
     }
+}
+
+fn stitch_output_tiles(tiles: Vec<RawImage>) -> Result<RawImage, i32> {
+    if tiles.is_empty() {
+        return Err(err::ERR_SCREEN_NOT_FOUND);
+    }
+    if tiles.len() == 1 {
+        return Ok(tiles.into_iter().next().unwrap());
+    }
+    let mut min_x = i32::MAX;
+    let mut min_y = i32::MAX;
+    let mut max_x = i32::MIN;
+    let mut max_y = i32::MIN;
+    for t in &tiles {
+        min_x = min_x.min(t.origin_x);
+        min_y = min_y.min(t.origin_y);
+        max_x = max_x.max(t.origin_x.saturating_add(t.width as i32));
+        max_y = max_y.max(t.origin_y.saturating_add(t.height as i32));
+    }
+    let total_w = (max_x - min_x).max(1) as u32;
+    let total_h = (max_y - min_y).max(1) as u32;
+    let total_px = (total_w as usize)
+        .checked_mul(total_h as usize)
+        .ok_or(err::ERR_ALLOC_FAILED)?;
+    let mut pixels = vec![0xFF00_0000u32; total_px].into_boxed_slice();
+
+    for t in &tiles {
+        let ox = (t.origin_x - min_x) as usize;
+        let oy = (t.origin_y - min_y) as usize;
+        let tw = t.width as usize;
+        let th = t.height as usize;
+        for row in 0..th {
+            let dst_start = (oy + row) * (total_w as usize) + ox;
+            let src_start = row * tw;
+            pixels[dst_start..dst_start + tw].copy_from_slice(&t.pixels[src_start..src_start + tw]);
+        }
+    }
+    Ok(RawImage::with_origin(min_x, min_y, total_w, total_h, pixels))
 }
 
 unsafe fn convert_shm_to_raw(base: *const u8, f: &FrameState) -> Result<RawImage, i32> {

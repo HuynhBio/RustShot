@@ -87,10 +87,14 @@ union XEvent {
 
 extern "C" {
     fn fork() -> c_int;
+    fn getenv(name: *const c_char) -> *const c_char;
     fn waitpid(pid: c_int, status: *mut c_int, options: c_int) -> c_int;
     fn _exit(status: c_int) -> !;
     fn setsid() -> c_int;
     fn poll(fds: *mut PollFd, nfds: c_ulong, timeout: c_int) -> c_int;
+    fn write(fd: c_int, buf: *const c_void, count: usize) -> isize;
+    fn close(fd: c_int) -> c_int;
+    fn signal(sig: c_int, handler: usize) -> usize;
 }
 
 type XOpenDisplayFn = unsafe extern "C" fn(*const c_char) -> *mut c_void;
@@ -159,9 +163,473 @@ pub fn copy_bytes_forked(mime_nul: &[u8], payload: &[u8]) -> Result<(), i32> {
             _exit(0);
         }
 
-        serve_x11_clipboard_child(mime_nul, payload);
+        // Try Native Wayland data-control clipboard first (Sway, Hyprland, KDE 6, Niri, COSMIC);
+        // fall back seamlessly to X11/XWayland clipboard (GNOME, Cinnamon, Xorg) if unavailable.
+        let wl_env = getenv(b"WAYLAND_DISPLAY\0".as_ptr().cast::<c_char>());
+        let served_wl = if !wl_env.is_null() && *wl_env != 0 {
+            serve_wayland_clipboard_child(mime_nul, payload)
+        } else {
+            false
+        };
+        if !served_wl {
+            serve_x11_clipboard_child(mime_nul, payload);
+        }
         _exit(0);
     }
+}
+
+// ---------------------------------------------------------------------------
+// Native Wayland Clipboard (`ext_data_control_manager_v1` / `zwlr_data_control_manager_v1`)
+// ---------------------------------------------------------------------------
+
+#[repr(C)]
+struct WlMessage {
+    name: *const c_char,
+    signature: *const c_char,
+    types: *const *const WlInterface,
+}
+
+#[repr(C)]
+struct WlInterface {
+    name: *const c_char,
+    version: c_int,
+    method_count: c_int,
+    methods: *const WlMessage,
+    event_count: c_int,
+    events: *const WlMessage,
+}
+
+unsafe impl Sync for WlMessage {}
+unsafe impl Sync for WlInterface {}
+
+#[repr(transparent)]
+struct SyncIfacePtr(*const WlInterface);
+unsafe impl Sync for SyncIfacePtr {}
+
+static WL_NULL_TYPES: [SyncIfacePtr; 4] = [
+    SyncIfacePtr(ptr::null()),
+    SyncIfacePtr(ptr::null()),
+    SyncIfacePtr(ptr::null()),
+    SyncIfacePtr(ptr::null()),
+];
+
+static DC_SRC_METHODS: [WlMessage; 2] = [
+    WlMessage {
+        name: b"offer\0".as_ptr().cast::<c_char>(),
+        signature: b"s\0".as_ptr().cast::<c_char>(),
+        types: WL_NULL_TYPES.as_ptr().cast::<*const WlInterface>(),
+    },
+    WlMessage {
+        name: b"destroy\0".as_ptr().cast::<c_char>(),
+        signature: b"\0".as_ptr().cast::<c_char>(),
+        types: WL_NULL_TYPES.as_ptr().cast::<*const WlInterface>(),
+    },
+];
+
+static DC_SRC_EVENTS: [WlMessage; 2] = [
+    WlMessage {
+        name: b"send\0".as_ptr().cast::<c_char>(),
+        signature: b"sh\0".as_ptr().cast::<c_char>(),
+        types: WL_NULL_TYPES.as_ptr().cast::<*const WlInterface>(),
+    },
+    WlMessage {
+        name: b"cancelled\0".as_ptr().cast::<c_char>(),
+        signature: b"\0".as_ptr().cast::<c_char>(),
+        types: WL_NULL_TYPES.as_ptr().cast::<*const WlInterface>(),
+    },
+];
+
+static WLR_DC_SRC_IFACE: WlInterface = WlInterface {
+    name: b"zwlr_data_control_source_v1\0".as_ptr().cast::<c_char>(),
+    version: 1,
+    method_count: 2,
+    methods: DC_SRC_METHODS.as_ptr(),
+    event_count: 2,
+    events: DC_SRC_EVENTS.as_ptr(),
+};
+
+static EXT_DC_SRC_IFACE: WlInterface = WlInterface {
+    name: b"ext_data_control_source_v1\0".as_ptr().cast::<c_char>(),
+    version: 1,
+    method_count: 2,
+    methods: DC_SRC_METHODS.as_ptr(),
+    event_count: 2,
+    events: DC_SRC_EVENTS.as_ptr(),
+};
+
+static DC_DEV_METHODS: [WlMessage; 2] = [
+    WlMessage {
+        name: b"set_selection\0".as_ptr().cast::<c_char>(),
+        signature: b"?o\0".as_ptr().cast::<c_char>(),
+        types: WL_NULL_TYPES.as_ptr().cast::<*const WlInterface>(),
+    },
+    WlMessage {
+        name: b"destroy\0".as_ptr().cast::<c_char>(),
+        signature: b"\0".as_ptr().cast::<c_char>(),
+        types: WL_NULL_TYPES.as_ptr().cast::<*const WlInterface>(),
+    },
+];
+
+static WLR_DC_DEV_IFACE: WlInterface = WlInterface {
+    name: b"zwlr_data_control_device_v1\0".as_ptr().cast::<c_char>(),
+    version: 1,
+    method_count: 2,
+    methods: DC_DEV_METHODS.as_ptr(),
+    event_count: 0,
+    events: ptr::null(),
+};
+
+static EXT_DC_DEV_IFACE: WlInterface = WlInterface {
+    name: b"ext_data_control_device_v1\0".as_ptr().cast::<c_char>(),
+    version: 1,
+    method_count: 2,
+    methods: DC_DEV_METHODS.as_ptr(),
+    event_count: 0,
+    events: ptr::null(),
+};
+
+static WLR_MGR_SRC_TYPES: [SyncIfacePtr; 1] = [SyncIfacePtr(&WLR_DC_SRC_IFACE as *const WlInterface)];
+static WLR_MGR_DEV_TYPES: [SyncIfacePtr; 2] = [
+    SyncIfacePtr(&WLR_DC_DEV_IFACE as *const WlInterface),
+    SyncIfacePtr(ptr::null()),
+];
+static WLR_DC_MGR_METHODS: [WlMessage; 2] = [
+    WlMessage {
+        name: b"create_data_source\0".as_ptr().cast::<c_char>(),
+        signature: b"n\0".as_ptr().cast::<c_char>(),
+        types: WLR_MGR_SRC_TYPES.as_ptr().cast::<*const WlInterface>(),
+    },
+    WlMessage {
+        name: b"get_data_device\0".as_ptr().cast::<c_char>(),
+        signature: b"no\0".as_ptr().cast::<c_char>(),
+        types: WLR_MGR_DEV_TYPES.as_ptr().cast::<*const WlInterface>(),
+    },
+];
+static WLR_DC_MGR_IFACE: WlInterface = WlInterface {
+    name: b"zwlr_data_control_manager_v1\0".as_ptr().cast::<c_char>(),
+    version: 1,
+    method_count: 2,
+    methods: WLR_DC_MGR_METHODS.as_ptr(),
+    event_count: 0,
+    events: ptr::null(),
+};
+
+static EXT_MGR_SRC_TYPES: [SyncIfacePtr; 1] = [SyncIfacePtr(&EXT_DC_SRC_IFACE as *const WlInterface)];
+static EXT_MGR_DEV_TYPES: [SyncIfacePtr; 2] = [
+    SyncIfacePtr(&EXT_DC_DEV_IFACE as *const WlInterface),
+    SyncIfacePtr(ptr::null()),
+];
+static EXT_DC_MGR_METHODS: [WlMessage; 2] = [
+    WlMessage {
+        name: b"create_data_source\0".as_ptr().cast::<c_char>(),
+        signature: b"n\0".as_ptr().cast::<c_char>(),
+        types: EXT_MGR_SRC_TYPES.as_ptr().cast::<*const WlInterface>(),
+    },
+    WlMessage {
+        name: b"get_data_device\0".as_ptr().cast::<c_char>(),
+        signature: b"no\0".as_ptr().cast::<c_char>(),
+        types: EXT_MGR_DEV_TYPES.as_ptr().cast::<*const WlInterface>(),
+    },
+];
+static EXT_DC_MGR_IFACE: WlInterface = WlInterface {
+    name: b"ext_data_control_manager_v1\0".as_ptr().cast::<c_char>(),
+    version: 1,
+    method_count: 2,
+    methods: EXT_DC_MGR_METHODS.as_ptr(),
+    event_count: 0,
+    events: ptr::null(),
+};
+
+#[repr(C)]
+struct WlRegistryListener {
+    global: unsafe extern "C" fn(*mut c_void, *mut c_void, u32, *const c_char, u32),
+    global_remove: unsafe extern "C" fn(*mut c_void, *mut c_void, u32),
+}
+
+#[repr(C)]
+struct DcSourceListener {
+    send: unsafe extern "C" fn(*mut c_void, *mut c_void, *const c_char, c_int),
+    cancelled: unsafe extern "C" fn(*mut c_void, *mut c_void),
+}
+
+struct WlClipReg {
+    ext_mgr: Option<u32>,
+    wlr_mgr: Option<u32>,
+    seat: Option<u32>,
+}
+
+struct WlClipServeState<'a> {
+    payload: &'a [u8],
+    cancelled: bool,
+}
+
+unsafe fn wl_cstr_eq(p: *const c_char, target: &[u8]) -> bool {
+    if p.is_null() {
+        return false;
+    }
+    for (i, &b) in target.iter().enumerate() {
+        if *p.add(i) as u8 != b {
+            return false;
+        }
+    }
+    *p.add(target.len()) == 0
+}
+
+unsafe extern "C" fn wl_clip_reg_global(
+    data: *mut c_void,
+    _reg: *mut c_void,
+    name: u32,
+    iface: *const c_char,
+    _ver: u32,
+) {
+    let st = &mut *(data.cast::<WlClipReg>());
+    if wl_cstr_eq(iface, b"ext_data_control_manager_v1") {
+        st.ext_mgr = Some(name);
+    } else if wl_cstr_eq(iface, b"zwlr_data_control_manager_v1") {
+        st.wlr_mgr = Some(name);
+    } else if wl_cstr_eq(iface, b"wl_seat") && st.seat.is_none() {
+        st.seat = Some(name);
+    }
+}
+
+unsafe extern "C" fn wl_clip_reg_remove(_d: *mut c_void, _r: *mut c_void, _n: u32) {}
+
+unsafe extern "C" fn dc_source_send(
+    data: *mut c_void,
+    _src: *mut c_void,
+    _mime: *const c_char,
+    fd: c_int,
+) {
+    let st = &*(data.cast::<WlClipServeState<'_>>());
+    let mut off = 0usize;
+    while off < st.payload.len() {
+        let n = write(
+            fd,
+            st.payload.as_ptr().add(off).cast::<c_void>(),
+            st.payload.len() - off,
+        );
+        if n <= 0 {
+            break;
+        }
+        off += n as usize;
+    }
+    let _ = close(fd);
+}
+
+unsafe extern "C" fn dc_source_cancelled(data: *mut c_void, _src: *mut c_void) {
+    let st = &mut *(data.cast::<WlClipServeState<'_>>());
+    st.cancelled = true;
+}
+
+type WlDisplayConnectFn = unsafe extern "C" fn(*const c_char) -> *mut c_void;
+type WlDisplayDisconnectFn = unsafe extern "C" fn(*mut c_void);
+type WlDisplayRoundtripFn = unsafe extern "C" fn(*mut c_void) -> c_int;
+type WlDisplayDispatchFn = unsafe extern "C" fn(*mut c_void) -> c_int;
+type WlProxyMarshalFlagsFn = unsafe extern "C" fn(
+    *mut c_void,
+    u32,
+    *const WlInterface,
+    u32,
+    u32,
+    ...
+) -> *mut c_void;
+type WlProxyAddListenerFn =
+    unsafe extern "C" fn(*mut c_void, *const *const c_void, *mut c_void) -> c_int;
+type WlProxyDestroyFn = unsafe extern "C" fn(*mut c_void);
+
+/// Serves Wayland clipboard via `ext_data_control_manager_v1` / `zwlr_data_control_manager_v1`.
+/// Returns `true` if served natively on Wayland, or `false` to fall back to X11/XWayland.
+unsafe fn serve_wayland_clipboard_child(mime_nul: &[u8], payload: &[u8]) -> bool {
+    let Ok(wl) = DynLib::open_any(&[b"libwayland-client.so.0\0", b"libwayland-client.so\0"]) else {
+        return false;
+    };
+    let Ok(connect): Result<WlDisplayConnectFn, _> = wl.symbol(b"wl_display_connect\0") else {
+        return false;
+    };
+    let Ok(disconnect): Result<WlDisplayDisconnectFn, _> = wl.symbol(b"wl_display_disconnect\0")
+    else {
+        return false;
+    };
+    let Ok(roundtrip): Result<WlDisplayRoundtripFn, _> = wl.symbol(b"wl_display_roundtrip\0")
+    else {
+        return false;
+    };
+    let Ok(dispatch): Result<WlDisplayDispatchFn, _> = wl.symbol(b"wl_display_dispatch\0") else {
+        return false;
+    };
+    let Ok(marshal_flags): Result<WlProxyMarshalFlagsFn, _> =
+        wl.symbol(b"wl_proxy_marshal_flags\0")
+    else {
+        return false;
+    };
+    let Ok(add_listener): Result<WlProxyAddListenerFn, _> = wl.symbol(b"wl_proxy_add_listener\0")
+    else {
+        return false;
+    };
+    let Ok(proxy_destroy): Result<WlProxyDestroyFn, _> = wl.symbol(b"wl_proxy_destroy\0") else {
+        return false;
+    };
+    let Ok(wl_reg_iface): Result<*const WlInterface, _> = wl.symbol(b"wl_registry_interface\0")
+    else {
+        return false;
+    };
+    let Ok(wl_seat_iface): Result<*const WlInterface, _> = wl.symbol(b"wl_seat_interface\0") else {
+        return false;
+    };
+
+    let display = connect(ptr::null());
+    if display.is_null() {
+        return false;
+    }
+
+    let registry = marshal_flags(display, 1, wl_reg_iface, 1, 0, ptr::null_mut::<c_void>());
+    if registry.is_null() {
+        disconnect(display);
+        return false;
+    }
+
+    let mut reg_st = WlClipReg {
+        ext_mgr: None,
+        wlr_mgr: None,
+        seat: None,
+    };
+    let reg_lis = WlRegistryListener {
+        global: wl_clip_reg_global,
+        global_remove: wl_clip_reg_remove,
+    };
+    let _ = add_listener(
+        registry,
+        (&reg_lis as *const WlRegistryListener).cast::<*const c_void>(),
+        (&mut reg_st as *mut WlClipReg).cast::<c_void>(),
+    );
+    let _ = roundtrip(display);
+
+    let (mgr_name, mgr_iface, src_iface, dev_iface, mgr_cname) = if let Some(n) = reg_st.ext_mgr {
+        (
+            n,
+            &EXT_DC_MGR_IFACE as *const WlInterface,
+            &EXT_DC_SRC_IFACE as *const WlInterface,
+            &EXT_DC_DEV_IFACE as *const WlInterface,
+            b"ext_data_control_manager_v1\0".as_slice(),
+        )
+    } else if let Some(n) = reg_st.wlr_mgr {
+        (
+            n,
+            &WLR_DC_MGR_IFACE as *const WlInterface,
+            &WLR_DC_SRC_IFACE as *const WlInterface,
+            &WLR_DC_DEV_IFACE as *const WlInterface,
+            b"zwlr_data_control_manager_v1\0".as_slice(),
+        )
+    } else {
+        proxy_destroy(registry);
+        disconnect(display);
+        return false;
+    };
+
+    let Some(seat_name) = reg_st.seat else {
+        proxy_destroy(registry);
+        disconnect(display);
+        return false;
+    };
+
+    let mgr = marshal_flags(
+        registry,
+        0,
+        mgr_iface,
+        1,
+        0,
+        mgr_name,
+        mgr_cname.as_ptr().cast::<c_char>(),
+        1u32,
+        ptr::null_mut::<c_void>(),
+    );
+    let seat = marshal_flags(
+        registry,
+        0,
+        wl_seat_iface,
+        1,
+        0,
+        seat_name,
+        b"wl_seat\0".as_ptr().cast::<c_char>(),
+        1u32,
+        ptr::null_mut::<c_void>(),
+    );
+    if mgr.is_null() || seat.is_null() {
+        if !seat.is_null() { proxy_destroy(seat); }
+        if !mgr.is_null() { proxy_destroy(mgr); }
+        proxy_destroy(registry);
+        disconnect(display);
+        return false;
+    }
+
+    let source = marshal_flags(mgr, 0, src_iface, 1, 0, ptr::null_mut::<c_void>());
+    let device = marshal_flags(mgr, 1, dev_iface, 1, 0, ptr::null_mut::<c_void>(), seat);
+    if source.is_null() || device.is_null() {
+        if !device.is_null() { proxy_destroy(device); }
+        if !source.is_null() { proxy_destroy(source); }
+        proxy_destroy(seat);
+        proxy_destroy(mgr);
+        proxy_destroy(registry);
+        disconnect(display);
+        return false;
+    }
+
+    // Ignore SIGPIPE so a receiver closing its pipe early never kills the clipboard holder.
+    let _ = signal(13, 1);
+
+    let mut serve_st = WlClipServeState {
+        payload,
+        cancelled: false,
+    };
+    let src_lis = DcSourceListener {
+        send: dc_source_send,
+        cancelled: dc_source_cancelled,
+    };
+    let _ = add_listener(
+        source,
+        (&src_lis as *const DcSourceListener).cast::<*const c_void>(),
+        (&mut serve_st as *mut WlClipServeState<'_>).cast::<c_void>(),
+    );
+
+    if mime_nul == b"UTF8_STRING\0" {
+        let _ = marshal_flags(
+            source,
+            0,
+            ptr::null(),
+            1,
+            0,
+            b"text/plain;charset=utf-8\0".as_ptr().cast::<c_char>(),
+        );
+        let _ = marshal_flags(
+            source,
+            0,
+            ptr::null(),
+            1,
+            0,
+            b"text/plain\0".as_ptr().cast::<c_char>(),
+        );
+    } else {
+        let _ = marshal_flags(source, 0, ptr::null(), 1, 0, mime_nul.as_ptr().cast::<c_char>());
+    }
+
+    // set_selection (opcode 0)
+    let _ = marshal_flags(device, 0, ptr::null(), 1, 0, source);
+    let _ = roundtrip(display);
+
+    // Event-driven sleep in `wl_display_dispatch` (0.0% idle CPU) until another app takes clipboard.
+    while !serve_st.cancelled {
+        if dispatch(display) < 0 {
+            break;
+        }
+    }
+
+    proxy_destroy(source);
+    proxy_destroy(device);
+    proxy_destroy(seat);
+    proxy_destroy(mgr);
+    proxy_destroy(registry);
+    disconnect(display);
+    true
 }
 
 unsafe fn serve_x11_clipboard_child(mime_nul: &[u8], payload: &[u8]) {
