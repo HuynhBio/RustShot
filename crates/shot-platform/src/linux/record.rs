@@ -953,6 +953,7 @@ pub fn run_recording_session(
             &mut bar_attrs,
         );
         let gc = x_create_gc(dpy, bar_win, 0, ptr::null_mut());
+        super::x11::apply_x11_rounded_shape(dpy, bar_win, REC_BAR_W, REC_BAR_H, 8);
         let _ = x_map_raised(dpy, bar_win);
 
         let mut bar_buf = vec![0xFF18_1A1Fu32; (REC_BAR_W as usize) * (REC_BAR_H as usize)];

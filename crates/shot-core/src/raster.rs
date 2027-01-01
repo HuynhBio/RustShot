@@ -844,9 +844,81 @@ pub fn draw_rounded_rect_fill_aa(
     draw_rounded_rect_aa_inner(scratch, band, x, y, w, h, radius, 0.0, color);
 }
 
+/// Applies an analytical SDF rounded-corner alpha mask to a floating window buffer
+/// and outputs **premultiplied ARGB8888** (required by Wayland `WL_SHM_FORMAT_ARGB8888`).
+///
+/// Pixels strictly outside the rounded boundary become `0x0000_0000` (fully transparent),
+/// pixels along the 1px outer anti-aliased edge are smoothly premultiplied, and interior
+/// pixels remain opaque.
+pub fn apply_rounded_window_mask_premul(buf: &mut [u32], w: u32, h: u32, radius: f32) {
+    if w == 0 || h == 0 || buf.len() < (w as usize) * (h as usize) {
+        return;
+    }
+    let wf = w as f32;
+    let hf = h as f32;
+    let r = (radius.max(0.0) + 0.5).min(0.5 * wf.min(hf));
+    let cx = 0.5 * wf;
+    let cy = 0.5 * hf;
+    let bx = 0.5 * wf - r;
+    let by = 0.5 * hf - r;
+    let corner = (ceil_i32(r) + 2).max(0) as u32;
+    let wi = w as usize;
+
+    for y in 0..h {
+        let in_top_or_bot = y < corner || y >= h.saturating_sub(corner);
+        if !in_top_or_bot {
+            continue;
+        }
+        let qy = (y as f32 + 0.5 - cy).abs() - by;
+        let qy_pos = qy.max(0.0);
+        let row = (y as usize) * wi;
+
+        let x_left_end = corner.min(w);
+        let x_right_start = w.saturating_sub(corner).max(x_left_end);
+        for x in (0..x_left_end).chain(x_right_start..w) {
+            let qx = (x as f32 + 0.5 - cx).abs() - bx;
+            let qx_pos = qx.max(0.0);
+            let sdf = sqrt_f32(qx_pos * qx_pos + qy_pos * qy_pos) + qx.max(qy).min(0.0) - r;
+            let cov = (0.5 - sdf).clamp(0.0, 1.0);
+            if cov <= 0.0 {
+                buf[row + x as usize] = 0x0000_0000;
+            } else if cov < 1.0 {
+                let px = buf[row + x as usize];
+                let a = (cov * 255.0 + 0.5) as u32;
+                let pr = (((px >> 16) & 0xFF) * a + 127) / 255;
+                let pg = (((px >> 8) & 0xFF) * a + 127) / 255;
+                let pb = ((px & 0xFF) * a + 127) / 255;
+                buf[row + x as usize] = (a << 24) | (pr << 16) | (pg << 8) | pb;
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rounded_window_mask_clears_corners_and_premultiplies_edges() {
+        let (w, h) = (120u32, 40u32);
+        let mut buf = vec![0xFF20_4060u32; (w * h) as usize];
+        apply_rounded_window_mask_premul(&mut buf, w, h, 12.0);
+        // All 4 outer corners must be fully transparent.
+        assert_eq!(buf[0], 0);
+        assert_eq!(buf[(w - 1) as usize], 0);
+        assert_eq!(buf[((h - 1) * w) as usize], 0);
+        assert_eq!(buf[((h - 1) * w + (w - 1)) as usize], 0);
+        // Interior center remains untouched opaque color.
+        assert_eq!(buf[((h / 2) * w + (w / 2)) as usize], 0xFF20_4060);
+        // Premultiplied invariant holds everywhere: R,G,B <= A.
+        for &px in &buf {
+            let a = (px >> 24) & 0xFF;
+            let r = (px >> 16) & 0xFF;
+            let g = (px >> 8) & 0xFF;
+            let b = px & 0xFF;
+            assert!(r <= a && g <= a && b <= a);
+        }
+    }
 
     #[test]
     fn snap_angle_45_locks_horizontal_vertical_and_diagonal() {

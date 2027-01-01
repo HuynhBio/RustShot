@@ -722,3 +722,122 @@ pub fn pick_window_rect() -> Result<Rect, i32> {
     }
 }
 
+#[repr(C)]
+struct XRectangle {
+    x: i16,
+    y: i16,
+    width: u16,
+    height: u16,
+}
+
+type XShapeCombineRectanglesFn = unsafe extern "C" fn(
+    *mut c_void,
+    c_ulong,
+    c_int,
+    c_int,
+    c_int,
+    *const XRectangle,
+    c_int,
+    c_int,
+    c_int,
+);
+
+/// Clips an X11/XWayland window to a rounded rectangle using the X11 SHAPE extension
+/// (`libXext.so.6` `XShapeCombineRectangles`) so 24-bit RGB windows never show square corners.
+pub(super) unsafe fn apply_x11_rounded_shape(
+    dpy: *mut c_void,
+    win: c_ulong,
+    w: u32,
+    h: u32,
+    radius: u32,
+) {
+    if dpy.is_null() || win == 0 || w == 0 || h == 0 || radius == 0 {
+        return;
+    }
+    let Ok(xext) = DynLib::open_any(&[b"libXext.so.6\0", b"libXext.so\0"]) else {
+        return;
+    };
+    let Ok(combine): Result<XShapeCombineRectanglesFn, _> =
+        xext.symbol(b"XShapeCombineRectangles\0")
+    else {
+        return;
+    };
+
+    let r = radius.min(w / 2).min(h / 2) as i32;
+    if r <= 0 {
+        return;
+    }
+    let mut rects: Vec<XRectangle> = Vec::with_capacity((r as usize) * 2 + 1);
+    let rf = r as f32;
+    let r2 = rf * rf;
+
+    // Integer scanline inset for row offset `row_from_edge` in `0..r`.
+    let inset_for = |row_from_edge: i32| -> i32 {
+        let dy = rf - (row_from_edge as f32 + 0.5);
+        let dx2 = (r2 - dy * dy).max(0.0);
+        // Integer Newton-Raphson sqrt (no libm dependency).
+        let mut s = dx2;
+        if s > 0.0 {
+            let mut g = rf;
+            for _ in 0..8 {
+                g = 0.5 * (g + s / g);
+            }
+            s = g;
+        }
+        ((rf - s).max(0.0) + 0.5) as i32
+    };
+
+    // Top rounded corner scanlines (`YXBanded` requires strictly ascending `y`).
+    for y in 0..r {
+        let ins = inset_for(y);
+        let rw = (w as i32 - 2 * ins).max(0);
+        if rw > 0 {
+            rects.push(XRectangle {
+                x: ins as i16,
+                y: y as i16,
+                width: rw as u16,
+                height: 1,
+            });
+        }
+    }
+    // Middle full-width band.
+    let mid_h = (h as i32 - 2 * r).max(0);
+    if mid_h > 0 {
+        rects.push(XRectangle {
+            x: 0,
+            y: r as i16,
+            width: w as u16,
+            height: mid_h as u16,
+        });
+    }
+    // Bottom rounded corner scanlines.
+    for y in (h as i32 - r)..(h as i32) {
+        let row_from_bot = (h as i32 - 1) - y;
+        let ins = inset_for(row_from_bot);
+        let rw = (w as i32 - 2 * ins).max(0);
+        if rw > 0 {
+            rects.push(XRectangle {
+                x: ins as i16,
+                y: y as i16,
+                width: rw as u16,
+                height: 1,
+            });
+        }
+    }
+
+    const SHAPE_BOUNDING: c_int = 0;
+    const SHAPE_SET: c_int = 0;
+    const YX_BANDED: c_int = 3;
+    combine(
+        dpy,
+        win,
+        SHAPE_BOUNDING,
+        0,
+        0,
+        rects.as_ptr(),
+        rects.len() as c_int,
+        SHAPE_SET,
+        YX_BANDED,
+    );
+}
+

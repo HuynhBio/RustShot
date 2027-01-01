@@ -12,6 +12,7 @@ use alloc::string::String;
 use core::ffi::{c_char, c_int, c_short, c_uint, c_ulong, c_void};
 use core::ptr;
 
+use shot_core::raster::apply_rounded_window_mask_premul;
 use shot_core::rec_ui::{
     align_even_rect, render_rec_bar, RecBarHit, RecordFormat, RecordPhase, RecordSessionState,
     REC_BAR_H, REC_BAR_W,
@@ -799,6 +800,7 @@ pub fn run_settings_bar_wayland(cfg: &mut AppConfig, variant: BarVariant) -> Res
                         let px = shm_buf.pixels_mut();
                         render_settings_bar(px, w, h, ctx.cfg, &ctx.bar, 1.0);
                         composite_labels_freetype(px, w, h, ctx.cfg, &ctx.bar);
+                        apply_rounded_window_mask_premul(px, w, h, 12.0);
                         let _ = marshal(surface, 1, ptr::null(), 1, 0, shm_buf.buffer, 0i32, 0i32);
                         let _ = marshal(surface, 2, ptr::null(), 1, 0, 0i32, 0i32, w as i32, h as i32);
                         let _ = marshal(surface, 6, ptr::null(), 1, 0);
@@ -1455,7 +1457,9 @@ pub fn run_recording_session_wayland(
                     }
 
                     if ctx.needs_redraw {
-                        render_rec_bar(bar_shm.pixels_mut(), &ctx.session);
+                        let px = bar_shm.pixels_mut();
+                        render_rec_bar(px, &ctx.session);
+                        apply_rounded_window_mask_premul(px, REC_BAR_W, REC_BAR_H, 8.0);
                         let _ = marshal(bar_surface, 1, ptr::null(), 1, 0, bar_shm.buffer, 0i32, 0i32);
                         let _ = marshal(bar_surface, 2, ptr::null(), 1, 0, 0i32, 0i32, REC_BAR_W as i32, REC_BAR_H as i32);
                         let _ = marshal(bar_surface, 6, ptr::null(), 1, 0);

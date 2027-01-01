@@ -465,6 +465,7 @@ fn run_bar_dialog(cfg: &mut AppConfig, variant: BarVariant) -> Result<bool, i32>
             &mut attrs,
         );
         let gc = x_create_gc(dpy, win, 0, ptr::null_mut());
+        super::x11::apply_x11_rounded_shape(dpy, win, w, h, 12);
         let _ = x_map_raised(dpy, win);
         let _ = x_grab_kb(dpy, win, 1, 1, 1, 0);
 
