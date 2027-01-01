@@ -4,10 +4,8 @@
 //! and chunked `shot_core::ai::Sha256` verification before renaming `.part` files into `models/`.
 
 use shot_core::ai::{
-    sha256_to_hex, AiProfile, BgEnginePref, Sha256, ALL_BG_AI_ENGINES, DICT_OCR_MULTI,
-    DICT_OCR_VI_EN, MODEL_BEN2, MODEL_BIREFNET_LITE, MODEL_ISNET_ANIME, MODEL_ISNET_GENERAL,
-    MODEL_MODNET, MODEL_OCR_DET, MODEL_OCR_REC_MULTI, MODEL_OCR_REC_VI_EN, MODEL_ORMBG,
-    MODEL_RMBG14, MODEL_RMBG20, MODEL_U2NET, MODEL_U2NETP,
+    sha256_to_hex, AiProfile, Sha256, DICT_OCR_MULTI, DICT_OCR_VI_EN, MODEL_OCR_DET,
+    MODEL_OCR_REC_MULTI, MODEL_OCR_REC_VI_EN,
 };
 use shot_core::fmt_ascii::format_u64;
 use shot_core::AppConfig;
@@ -30,60 +28,6 @@ struct ModelAsset {
     url: &'static str,
     /// Optional 64-char lowercase hex SHA-256 checksum (empty = verify non-empty only).
     sha256_hex: &'static str,
-}
-
-fn asset_for_bg_engine(engine: BgEnginePref) -> Option<ModelAsset> {
-    let (filename, url) = match engine {
-        BgEnginePref::LiteU2NetP => (
-            MODEL_U2NETP,
-            "https://github.com/danielgatis/rembg/releases/download/v0.0.0/u2netp.onnx",
-        ),
-        BgEnginePref::U2Net => (
-            MODEL_U2NET,
-            "https://github.com/danielgatis/rembg/releases/download/v0.0.0/u2net.onnx",
-        ),
-        BgEnginePref::ModNet => (
-            MODEL_MODNET,
-            "https://huggingface.co/Xenova/modnet/resolve/main/onnx/model_quantized.onnx",
-        ),
-        BgEnginePref::QualityRmbg14 => (
-            MODEL_RMBG14,
-            "https://huggingface.co/briaai/RMBG-1.4/resolve/main/onnx/model_quantized.onnx",
-        ),
-        BgEnginePref::Ormbg => (
-            MODEL_ORMBG,
-            "https://huggingface.co/onnx-community/ormbg-ONNX/resolve/main/onnx/model_quantized.onnx",
-        ),
-        BgEnginePref::IsNetGeneral => (
-            MODEL_ISNET_GENERAL,
-            "https://github.com/danielgatis/rembg/releases/download/v0.0.0/isnet-general-use.onnx",
-        ),
-        BgEnginePref::IsNetAnime => (
-            MODEL_ISNET_ANIME,
-            "https://github.com/danielgatis/rembg/releases/download/v0.0.0/isnet-anime.onnx",
-        ),
-        BgEnginePref::BiRefNetLite => (
-            MODEL_BIREFNET_LITE,
-            "https://github.com/danielgatis/rembg/releases/download/v0.0.0/BiRefNet-general-bb_swin_v1_tiny-epoch_232.onnx",
-        ),
-        BgEnginePref::Ben2 => (
-            MODEL_BEN2,
-            "https://huggingface.co/PramaLLC/BEN2/resolve/main/BEN2_Base.onnx",
-        ),
-        BgEnginePref::Rmbg20 => (
-            MODEL_RMBG20,
-            "https://huggingface.co/yamura4/RMBG-2.0-ONNX/resolve/main/onnx/model_quantized.onnx",
-        ),
-        BgEnginePref::Auto
-        | BgEnginePref::FastAlgoV2
-        | BgEnginePref::CbCrChromaKey
-        | BgEnginePref::RgbSoftThreshold => return None,
-    };
-    Some(ModelAsset {
-        filename,
-        url,
-        sha256_hex: "",
-    })
 }
 
 fn ocr_assets_for_profile(profile: AiProfile) -> &'static [ModelAsset] {
@@ -301,14 +245,6 @@ pub fn run_ai_command(
                 ort_library_filename().as_bytes(),
                 find_ort_library(&cfg.ai).as_deref(),
             );
-            for eng in ALL_BG_AI_ENGINES {
-                if let Some(spec) = eng.spec() {
-                    print_status_line(
-                        spec.filename.as_bytes(),
-                        find_model_file(&cfg.ai, spec.filename).as_deref(),
-                    );
-                }
-            }
             for name in [
                 MODEL_OCR_DET,
                 MODEL_OCR_REC_VI_EN,
@@ -328,7 +264,7 @@ pub fn run_ai_command(
                 let _ = write_stderr(b"error: cannot create models directory\n");
                 return 1;
             }
-            let _ = write_stdout(b"Installing RustShot CPU AI pack [");
+            let _ = write_stdout(b"Installing RustShot CPU OCR pack [");
             let _ = write_stdout(profile.as_str().as_bytes());
             let _ = write_stdout(b"] into: ");
             let _ = write_stdout(install_dir.as_bytes());
@@ -337,18 +273,6 @@ pub fn run_ai_command(
             let mut failed = false;
             if find_ort_library(&cfg.ai).is_none() && !ensure_ort_runtime(backend, &install_dir) {
                 failed = true;
-            }
-            let bg_engine = if cfg.ai.bg_engine.spec().is_some() {
-                cfg.ai.bg_engine
-            } else if profile == AiProfile::Lite {
-                BgEnginePref::LiteU2NetP
-            } else {
-                BgEnginePref::QualityRmbg14
-            };
-            if let Some(bg_asset) = asset_for_bg_engine(bg_engine) {
-                if !download_one_asset(backend, &install_dir, &bg_asset) {
-                    failed = true;
-                }
             }
             for asset in ocr_assets_for_profile(profile) {
                 if !download_one_asset(backend, &install_dir, asset) {
@@ -364,32 +288,8 @@ pub fn run_ai_command(
             }
             if failed { 1 } else { 0 }
         }
-        AiCliAction::InstallBgModel(engine) => {
-            if std::fs::create_dir_all(&install_dir).is_err() {
-                let _ = write_stderr(b"error: cannot create models directory\n");
-                return 1;
-            }
-            let mut failed = false;
-            if find_ort_library(&cfg.ai).is_none() && !ensure_ort_runtime(backend, &install_dir) {
-                failed = true;
-            }
-            if let Some(bg_asset) = asset_for_bg_engine(engine) {
-                if !download_one_asset(backend, &install_dir, &bg_asset) {
-                    failed = true;
-                }
-            }
-            if failed { 1 } else { 0 }
-        }
         AiCliAction::Remove => {
             let mut removed = 0u64;
-            for eng in ALL_BG_AI_ENGINES {
-                if let Some(spec) = eng.spec() {
-                    let p = join_native_path(&install_dir, spec.filename);
-                    if std::fs::remove_file(&p).is_ok() {
-                        removed += 1;
-                    }
-                }
-            }
             for name in [
                 ort_library_filename(),
                 MODEL_OCR_DET,

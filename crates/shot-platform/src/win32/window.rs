@@ -256,20 +256,6 @@ unsafe fn apply_cursor(kind: CursorKind) {
 }
 
 unsafe fn sync_text_and_invalidate(hwnd: HWND, ctx: &mut OverlayCtx<'_>) {
-    if ctx.state.bg_remove_needs_ai {
-        if let Some(sel) = ctx.state.selection {
-            let wait = LoadCursorW(ptr::null_mut(), windows_sys::Win32::UI::WindowsAndMessaging::IDC_WAIT);
-            if !wait.is_null() {
-                SetCursor(wait);
-            }
-            let mask = crate::ai_exec::run_ai_remove_bg(ctx.bg, sel, &ctx.state.ai_config)
-                .ok()
-                .flatten();
-            ctx.state.apply_ai_bg_remove_mask(sel, mask, ctx.bg);
-        } else {
-            ctx.state.bg_remove_needs_ai = false;
-        }
-    }
     if let Some(tid) = ctx.state.text_needs_raster.take() {
         ctx.state.mark_text_dirty(tid);
         if let Some(entry) = ctx.state.store.text_entry_mut(tid) {

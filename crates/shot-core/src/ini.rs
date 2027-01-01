@@ -584,7 +584,7 @@ hide_buttons = pin, blur, cancel
         custom.shortcuts.set(ShortcutAction::Save, "Ctrl+Shift+S");
         custom.ai.enabled = true;
         custom.ai.profile = AiProfile::Multilingual;
-        custom.ai.bg_engine = BgEnginePref::QualityRmbg14;
+        custom.ai.bg_engine = BgEnginePref::CbCrChromaKey;
         custom.ai.ocr_engine = OcrEnginePref::MultilingualCjk;
         custom.ai.models_dir = String::from("C:\\Models");
         let serialized = custom.to_ini_string();

@@ -7,7 +7,6 @@ extern crate alloc;
 
 use alloc::string::String;
 use alloc::vec::Vec;
-use shot_core::filter::BgRemoveMask;
 use shot_core::rec_ui::RecordFormat;
 use shot_core::{AiConfig, AppConfig, AppState, DefaultCaptureMode, Language, OverlayAction, RawImage, Rect};
 
@@ -108,21 +107,6 @@ pub trait PlatformBackend {
         _canvas_size: (u32, u32),
     ) -> Result<Option<RawImage>, i32> {
         Err(shot_core::err::ERR_UNSUPPORTED)
-    }
-
-    /// Returns `true` if ONNX Runtime and a compatible AI Remove-Background model are installed.
-    fn has_ai_bg_model(&self, cfg: &AiConfig) -> bool {
-        ai_exec::has_ai_bg_model(cfg)
-    }
-
-    /// Runs CPU AI background removal on `crop` inside `img`; returns `Ok(None)` when unavailable.
-    fn ai_remove_background(
-        &self,
-        img: &RawImage,
-        crop: Rect,
-        cfg: &AiConfig,
-    ) -> Result<Option<BgRemoveMask>, i32> {
-        ai_exec::run_ai_remove_bg(img, crop, cfg)
     }
 
     /// Runs OCR text recognition on `crop` inside `img` (ONNX CPU or OS native fallback).

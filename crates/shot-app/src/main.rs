@@ -377,7 +377,6 @@ fn run() -> i32 {
             let mut state = AppState::with_config(ovl_cfg, bg.width, bg.height);
             state.shortcuts = cfg.shortcuts.clone();
             state.ai_config = cfg.ai.clone();
-            state.ai_bg_available = backend.has_ai_bg_model(&cfg.ai);
             state.set_window_rects(local_windows);
             state.active_color = cfg.default_color;
             state.thickness = cfg.default_thickness;

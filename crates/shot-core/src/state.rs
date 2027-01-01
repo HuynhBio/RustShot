@@ -335,19 +335,12 @@ pub struct AppState {
     pub bg_remove_mode: BgRemoveMode,
     /// Color-distance tolerance (`8..=120`) for algorithmic background removal V2.
     pub bg_remove_tolerance: u8,
-    /// Cached selection rect, tolerance & engine flag for `bg_remove_mask`.
+    /// Cached selection rect & tolerance for `bg_remove_mask`.
     pub bg_remove_cache_rect: Option<Rect>,
     pub bg_remove_cache_tol: u8,
-    pub bg_remove_cache_ai: bool,
     pub bg_remove_mask: BgRemoveMask,
-    /// CPU AI configuration loaded from `rustshot.ini` `[AI]`.
+    /// CPU AI OCR & background-removal algorithm configuration loaded from `rustshot.ini` `[AI]`.
     pub ai_config: AiConfig,
-    /// Set by the platform layer when ONNX Runtime + an AI BG model are installed.
-    pub ai_bg_available: bool,
-    /// `true` when the active BG removal uses ONNX AI (vs fast Algo V2).
-    pub bg_remove_uses_ai: bool,
-    /// Signals the platform overlay loop to run AI BG inference for `self.selection`.
-    pub bg_remove_needs_ai: bool,
     drag: DragMode,
     rotate_origin: Option<RotateOrigin>,
     pencil_resize_origin: Vec<(i16, i16)>,
@@ -387,12 +380,8 @@ impl Default for AppState {
             bg_remove_tolerance: BG_REMOVE_DEFAULT_TOLERANCE,
             bg_remove_cache_rect: None,
             bg_remove_cache_tol: 0,
-            bg_remove_cache_ai: false,
             bg_remove_mask: BgRemoveMask::default(),
             ai_config: AiConfig::default(),
-            ai_bg_available: false,
-            bg_remove_uses_ai: false,
-            bg_remove_needs_ai: false,
             drag: DragMode::Idle,
             rotate_origin: None,
             pencil_resize_origin: Vec::new(),
@@ -859,34 +848,17 @@ impl AppState {
             if !self.bg_remove_mask.alpha.is_empty() {
                 self.bg_remove_mask = BgRemoveMask::default();
                 self.bg_remove_cache_rect = None;
-                self.bg_remove_cache_ai = false;
             }
-            self.bg_remove_needs_ai = false;
             return;
         }
         let Some(sel) = self.selection else {
             if !self.bg_remove_mask.alpha.is_empty() {
                 self.bg_remove_mask = BgRemoveMask::default();
                 self.bg_remove_cache_rect = None;
-                self.bg_remove_cache_ai = false;
             }
-            self.bg_remove_needs_ai = false;
             return;
         };
-        if self.bg_remove_uses_ai {
-            // Keep precomputed AI mask intact when selection hasn't changed.
-            if self.bg_remove_cache_ai
-                && self.bg_remove_cache_rect == Some(sel)
-                && self.bg_remove_mask.alpha.len() == (sel.w as usize) * (sel.h as usize)
-            {
-                return;
-            }
-            // Selection resized while AI mode is active -> request fresh AI pass.
-            self.bg_remove_needs_ai = true;
-            return;
-        }
-        if !self.bg_remove_cache_ai
-            && self.bg_remove_cache_rect == Some(sel)
+        if self.bg_remove_cache_rect == Some(sel)
             && self.bg_remove_cache_tol == self.bg_remove_tolerance
             && self.bg_remove_mask.alpha.len() == (sel.w as usize) * (sel.h as usize)
         {
@@ -900,64 +872,14 @@ impl AppState {
         );
         self.bg_remove_cache_rect = Some(sel);
         self.bg_remove_cache_tol = self.bg_remove_tolerance;
-        self.bg_remove_cache_ai = false;
     }
 
-    /// Applies an AI-computed `BgRemoveMask` from the platform layer, or falls back cleanly to the selected non-AI algorithm.
-    pub fn apply_ai_bg_remove_mask(&mut self, rect: Rect, mask: Option<BgRemoveMask>, bg: &RawImage) {
-        self.bg_remove_needs_ai = false;
-        if let Some(m) = mask {
-            if m.alpha.len() == (rect.w as usize) * (rect.h as usize) {
-                self.bg_remove_mask = m;
-                self.bg_remove_cache_rect = Some(rect);
-                self.bg_remove_cache_ai = true;
-                self.dirty.mark(rect);
-                return;
-            }
-        }
-        // Fallback to configured non-AI algorithm cleanly without breaking the user flow.
-        self.bg_remove_uses_ai = false;
-        self.bg_remove_cache_ai = false;
-        self.bg_remove_mask = compute_bg_remove_mask_with_algo(
-            bg,
-            rect,
-            self.bg_remove_tolerance,
-            self.ai_config.bg_engine.non_ai_algo(),
-        );
-        self.bg_remove_cache_rect = Some(rect);
-        self.bg_remove_cache_tol = self.bg_remove_tolerance;
-        self.dirty.mark(rect);
-    }
-
-    /// Triggers the unified Remove-Background toggle (prefers AI when installed; `force_algo_v2`
-    /// forces the instant non-AI algorithm).
-    pub fn toggle_bg_remove(&mut self, force_algo_v2: bool, screen_w: u32, screen_h: u32) {
+    /// Cycles the non-AI Remove-Background mode (`Off` -> `Transparent` -> `White` -> `Off`).
+    pub fn toggle_bg_remove(&mut self, _force_algo: bool, screen_w: u32, screen_h: u32) {
         let Some(sel) = self.selection else {
             return;
         };
-        let want_ai = !force_algo_v2
-            && self.ai_bg_available
-            && !self.ai_config.bg_engine.is_non_ai();
-        if self.bg_remove_mode.is_active() && self.bg_remove_uses_ai != want_ai {
-            // Switching engine (e.g. Shift-click to drop from AI -> V2) keeps current mode active.
-            self.bg_remove_uses_ai = want_ai;
-            self.bg_remove_needs_ai = want_ai;
-        } else {
-            self.bg_remove_mode = self.bg_remove_mode.cycle();
-            if self.bg_remove_mode.is_active() {
-                self.bg_remove_uses_ai = want_ai;
-                if want_ai
-                    && !(self.bg_remove_cache_ai
-                        && self.bg_remove_cache_rect == Some(sel)
-                        && self.bg_remove_mask.alpha.len() == (sel.w as usize) * (sel.h as usize))
-                {
-                    self.bg_remove_needs_ai = true;
-                }
-            } else {
-                self.bg_remove_uses_ai = false;
-                self.bg_remove_needs_ai = false;
-            }
-        }
+        self.bg_remove_mode = self.bg_remove_mode.cycle();
         self.dirty.mark(sel);
         self.dirty
             .mark(Rect::new(sel.x - 8, sel.y - 40, sel.w + 16, 48));
@@ -2704,38 +2626,28 @@ mod tests {
     }
 
     #[test]
-    fn remove_bg_prefers_ai_caches_across_modes_and_shift_forces_v2() {
+    fn remove_bg_cycles_modes_and_ocr_toolbar_actions() {
         let mut st = AppState::default();
         let sel = Rect::new(10, 10, 20, 20);
         st.selection = Some(sel);
-        st.ai_bg_available = true;
         let bg = RawImage::new(64, 64, alloc::vec![0xFFFF_FFFFu32; 64 * 64].into_boxed_slice());
 
-        // 1. Normal click -> AI Transparent, requests inference once.
+        // 1. First click -> Transparent, computes non-AI mask on sync.
         st.toggle_bg_remove(false, 64, 64);
         assert_eq!(st.bg_remove_mode, BgRemoveMode::Transparent);
-        assert!(st.bg_remove_uses_ai);
-        assert!(st.bg_remove_needs_ai);
+        st.sync_bg_remove_cache(&bg);
+        assert_eq!(st.bg_remove_cache_rect, Some(sel));
+        assert_eq!(st.bg_remove_mask.alpha.len(), 20 * 20);
 
-        // Simulate platform returning AI mask.
-        let fake_mask = BgRemoveMask {
-            bg_rgb: (255, 255, 255),
-            alpha: alloc::vec![128u8; 20 * 20],
-        };
-        st.apply_ai_bg_remove_mask(sel, Some(fake_mask), &bg);
-        assert!(!st.bg_remove_needs_ai);
-        assert!(st.bg_remove_cache_ai);
-
-        // 2. Second normal click -> AI White, reuses cached mask (0 ms, no re-inference!).
+        // 2. Second click -> White, reuses cached mask.
         st.toggle_bg_remove(false, 64, 64);
         assert_eq!(st.bg_remove_mode, BgRemoveMode::White);
-        assert!(!st.bg_remove_needs_ai);
 
-        // 3. Shift-click while active -> drops to Fast Algo V2 keeping White active.
-        st.toggle_bg_remove(true, 64, 64);
-        assert_eq!(st.bg_remove_mode, BgRemoveMode::White);
-        assert!(!st.bg_remove_uses_ai);
-        assert!(!st.bg_remove_needs_ai);
+        // 3. Third click -> Off, releases cached mask.
+        st.toggle_bg_remove(false, 64, 64);
+        assert_eq!(st.bg_remove_mode, BgRemoveMode::Off);
+        st.sync_bg_remove_cache(&bg);
+        assert!(st.bg_remove_mask.alpha.is_empty());
 
         // 4. OCR toolbar button click & Shift+click + Ctrl+E / Ctrl+Shift+E shortcuts.
         let bar = toolbar::toolbar_rect(sel, 1920, 1080);

@@ -613,16 +613,6 @@ pub fn run_overlay(bg: &RawImage, state: &mut AppState) -> Result<OverlayAction,
         };
 
         let mut flush_dirty = |state: &mut AppState| {
-            if state.bg_remove_needs_ai {
-                if let Some(sel) = state.selection {
-                    let mask = crate::ai_exec::run_ai_remove_bg(bg, sel, &state.ai_config)
-                        .ok()
-                        .flatten();
-                    state.apply_ai_bg_remove_mask(sel, mask, bg);
-                } else {
-                    state.bg_remove_needs_ai = false;
-                }
-            }
             if let Some(tid) = state.text_needs_raster.take() {
                 state.mark_text_dirty(tid);
                 if let Some(entry) = state.store.text_entry_mut(tid) {

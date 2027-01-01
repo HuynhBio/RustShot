@@ -57,99 +57,43 @@ impl AiProfile {
     }
 }
 
-/// Preferred Background Removal engine (10 ONNX CPU models + Auto + 3 non-AI algorithms).
+/// Preferred non-AI Background Removal algorithm (selectable in Settings and `rustshot.ini`).
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum BgEnginePref {
+    /// Euclidean RGB distance with Hermite smoothstep dual-threshold feathering.
     #[default]
-    Auto = 0,
-    LiteU2NetP = 1,
-    U2Net = 2,
-    ModNet = 3,
-    QualityRmbg14 = 4,
-    Ormbg = 5,
-    IsNetGeneral = 6,
-    IsNetAnime = 7,
-    BiRefNetLite = 8,
-    Ben2 = 9,
-    Rmbg20 = 10,
-    FastAlgoV2 = 11,
-    CbCrChromaKey = 12,
-    RgbSoftThreshold = 13,
-}
-
-/// Model preprocessing & postprocessing descriptor shared across `shot-core`, `shot-platform`, and `shot-app`.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct BgModelSpec {
-    pub engine: BgEnginePref,
-    pub filename: &'static str,
-    pub input_size: u32,
-    pub mean: [f32; 3],
-    pub std: [f32; 3],
-    /// When `true`, raw output logits are converted through `sigmoid(x)` before upsampling.
-    pub apply_sigmoid: bool,
+    RgbSoftThreshold = 0,
+    /// BT.601 YCbCr chromaticity keying (shadow-invariant on green/blue/colored backdrops).
+    CbCrChromaKey = 1,
+    /// Edge-stopped geodesic BFS + checkerboard + 3-ring vector matting (Multi-Cue V3).
+    MultiCueV3 = 2,
 }
 
 impl BgEnginePref {
     #[must_use]
     pub fn parse(s: &str) -> Option<Self> {
-        if s.eq_ignore_ascii_case("auto") {
-            Some(Self::Auto)
-        } else if s.eq_ignore_ascii_case("lite")
-            || s.eq_ignore_ascii_case("u2netp")
-            || s.eq_ignore_ascii_case("u2-netp")
-        {
-            Some(Self::LiteU2NetP)
-        } else if s.eq_ignore_ascii_case("u2net") || s.eq_ignore_ascii_case("u2-net") {
-            Some(Self::U2Net)
-        } else if s.eq_ignore_ascii_case("modnet") {
-            Some(Self::ModNet)
-        } else if s.eq_ignore_ascii_case("quality")
-            || s.eq_ignore_ascii_case("rmbg14")
-            || s.eq_ignore_ascii_case("rmbg-1.4")
-        {
-            Some(Self::QualityRmbg14)
-        } else if s.eq_ignore_ascii_case("ormbg") {
-            Some(Self::Ormbg)
-        } else if s.eq_ignore_ascii_case("isnet")
-            || s.eq_ignore_ascii_case("isnet-general")
-            || s.eq_ignore_ascii_case("isnet-general-use")
-        {
-            Some(Self::IsNetGeneral)
-        } else if s.eq_ignore_ascii_case("isnet-anime") || s.eq_ignore_ascii_case("isnet_anime") {
-            Some(Self::IsNetAnime)
-        } else if s.eq_ignore_ascii_case("birefnet")
-            || s.eq_ignore_ascii_case("birefnet-lite")
-            || s.eq_ignore_ascii_case("birefnet_lite")
-            || s.eq_ignore_ascii_case("birefnet-general-lite")
-        {
-            Some(Self::BiRefNetLite)
-        } else if s.eq_ignore_ascii_case("ben2") {
-            Some(Self::Ben2)
-        } else if s.eq_ignore_ascii_case("rmbg20")
-            || s.eq_ignore_ascii_case("rmbg-2.0")
-            || s.eq_ignore_ascii_case("rmbg2")
-        {
-            Some(Self::Rmbg20)
-        } else if s.eq_ignore_ascii_case("cbcr")
+        if s.eq_ignore_ascii_case("cbcr")
             || s.eq_ignore_ascii_case("cbcr_chroma")
             || s.eq_ignore_ascii_case("chroma_key")
             || s.eq_ignore_ascii_case("chroma")
         {
             Some(Self::CbCrChromaKey)
-        } else if s.eq_ignore_ascii_case("rgb_soft")
-            || s.eq_ignore_ascii_case("rgb_threshold")
-            || s.eq_ignore_ascii_case("soft_threshold")
-            || s.eq_ignore_ascii_case("rgb")
-        {
-            Some(Self::RgbSoftThreshold)
         } else if s.eq_ignore_ascii_case("algo_v2")
             || s.eq_ignore_ascii_case("algo_v3")
             || s.eq_ignore_ascii_case("fast")
             || s.eq_ignore_ascii_case("v2")
             || s.eq_ignore_ascii_case("v3")
+            || s.eq_ignore_ascii_case("multi_cue")
         {
-            Some(Self::FastAlgoV2)
+            Some(Self::MultiCueV3)
+        } else if s.eq_ignore_ascii_case("rgb_soft")
+            || s.eq_ignore_ascii_case("rgb_threshold")
+            || s.eq_ignore_ascii_case("soft_threshold")
+            || s.eq_ignore_ascii_case("rgb")
+            || s.eq_ignore_ascii_case("auto")
+        {
+            Some(Self::RgbSoftThreshold)
         } else {
             None
         }
@@ -159,52 +103,20 @@ impl BgEnginePref {
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
-            Self::Auto => "auto",
-            Self::LiteU2NetP => "u2netp",
-            Self::U2Net => "u2net",
-            Self::ModNet => "modnet",
-            Self::QualityRmbg14 => "rmbg-1.4",
-            Self::Ormbg => "ormbg",
-            Self::IsNetGeneral => "isnet-general-use",
-            Self::IsNetAnime => "isnet-anime",
-            Self::BiRefNetLite => "birefnet-general-lite",
-            Self::Ben2 => "ben2",
-            Self::Rmbg20 => "rmbg-2.0",
-            Self::CbCrChromaKey => "cbcr",
             Self::RgbSoftThreshold => "rgb_soft",
-            Self::FastAlgoV2 => "algo_v3",
+            Self::CbCrChromaKey => "cbcr",
+            Self::MultiCueV3 => "algo_v3",
         }
     }
 
-    /// Returns `true` when this preference explicitly selects a non-AI algorithmic engine.
-    #[inline]
-    #[must_use]
-    pub const fn is_non_ai(self) -> bool {
-        matches!(
-            self,
-            Self::CbCrChromaKey | Self::RgbSoftThreshold | Self::FastAlgoV2
-        )
-    }
-
-    /// Resolves the active non-AI algorithm (used when AI is disabled or a non-AI mode is chosen).
+    /// Resolves the corresponding non-AI algorithm implementation in `crate::filter`.
     #[inline]
     #[must_use]
     pub const fn non_ai_algo(self) -> crate::filter::NonAiBgAlgo {
         match self {
             Self::CbCrChromaKey => crate::filter::NonAiBgAlgo::CbCrChromaKey,
-            Self::FastAlgoV2 => crate::filter::NonAiBgAlgo::MultiCueV3,
-            _ => crate::filter::NonAiBgAlgo::RgbSoftThreshold,
-        }
-    }
-
-    /// Cycles strictly among non-AI algorithms (used in Settings when AI is turned OFF).
-    #[inline]
-    #[must_use]
-    pub const fn cycle_non_ai(self) -> Self {
-        match self {
-            Self::CbCrChromaKey => Self::RgbSoftThreshold,
-            Self::RgbSoftThreshold => Self::FastAlgoV2,
-            _ => Self::CbCrChromaKey,
+            Self::MultiCueV3 => crate::filter::NonAiBgAlgo::MultiCueV3,
+            Self::RgbSoftThreshold => crate::filter::NonAiBgAlgo::RgbSoftThreshold,
         }
     }
 
@@ -212,130 +124,12 @@ impl BgEnginePref {
     #[must_use]
     pub const fn cycle(self) -> Self {
         match self {
-            Self::Auto => Self::LiteU2NetP,
-            Self::LiteU2NetP => Self::U2Net,
-            Self::U2Net => Self::ModNet,
-            Self::ModNet => Self::QualityRmbg14,
-            Self::QualityRmbg14 => Self::Ormbg,
-            Self::Ormbg => Self::IsNetGeneral,
-            Self::IsNetGeneral => Self::IsNetAnime,
-            Self::IsNetAnime => Self::BiRefNetLite,
-            Self::BiRefNetLite => Self::Ben2,
-            Self::Ben2 => Self::Rmbg20,
-            Self::Rmbg20 => Self::CbCrChromaKey,
-            Self::CbCrChromaKey => Self::RgbSoftThreshold,
-            Self::RgbSoftThreshold => Self::FastAlgoV2,
-            Self::FastAlgoV2 => Self::Auto,
-        }
-    }
-
-    /// Returns the ONNX model preprocessing/postprocessing spec for a concrete AI BG engine.
-    #[inline]
-    #[must_use]
-    pub const fn spec(self) -> Option<BgModelSpec> {
-        const IMAGENET_MEAN: [f32; 3] = [0.485, 0.456, 0.406];
-        const IMAGENET_STD: [f32; 3] = [0.229, 0.224, 0.225];
-        const HALF: [f32; 3] = [0.5, 0.5, 0.5];
-        const ONE: [f32; 3] = [1.0, 1.0, 1.0];
-        match self {
-            Self::LiteU2NetP => Some(BgModelSpec {
-                engine: Self::LiteU2NetP,
-                filename: MODEL_U2NETP,
-                input_size: 320,
-                mean: IMAGENET_MEAN,
-                std: IMAGENET_STD,
-                apply_sigmoid: false,
-            }),
-            Self::U2Net => Some(BgModelSpec {
-                engine: Self::U2Net,
-                filename: MODEL_U2NET,
-                input_size: 320,
-                mean: IMAGENET_MEAN,
-                std: IMAGENET_STD,
-                apply_sigmoid: false,
-            }),
-            Self::ModNet => Some(BgModelSpec {
-                engine: Self::ModNet,
-                filename: MODEL_MODNET,
-                input_size: 512,
-                mean: HALF,
-                std: HALF,
-                apply_sigmoid: false,
-            }),
-            Self::QualityRmbg14 => Some(BgModelSpec {
-                engine: Self::QualityRmbg14,
-                filename: MODEL_RMBG14,
-                input_size: 1024,
-                mean: HALF,
-                std: ONE,
-                apply_sigmoid: false,
-            }),
-            Self::Ormbg => Some(BgModelSpec {
-                engine: Self::Ormbg,
-                filename: MODEL_ORMBG,
-                input_size: 1024,
-                mean: HALF,
-                std: ONE,
-                apply_sigmoid: false,
-            }),
-            Self::IsNetGeneral => Some(BgModelSpec {
-                engine: Self::IsNetGeneral,
-                filename: MODEL_ISNET_GENERAL,
-                input_size: 1024,
-                mean: HALF,
-                std: ONE,
-                apply_sigmoid: false,
-            }),
-            Self::IsNetAnime => Some(BgModelSpec {
-                engine: Self::IsNetAnime,
-                filename: MODEL_ISNET_ANIME,
-                input_size: 1024,
-                mean: HALF,
-                std: ONE,
-                apply_sigmoid: false,
-            }),
-            Self::BiRefNetLite => Some(BgModelSpec {
-                engine: Self::BiRefNetLite,
-                filename: MODEL_BIREFNET_LITE,
-                input_size: 1024,
-                mean: IMAGENET_MEAN,
-                std: IMAGENET_STD,
-                apply_sigmoid: true,
-            }),
-            Self::Ben2 => Some(BgModelSpec {
-                engine: Self::Ben2,
-                filename: MODEL_BEN2,
-                input_size: 1024,
-                mean: IMAGENET_MEAN,
-                std: IMAGENET_STD,
-                apply_sigmoid: false,
-            }),
-            Self::Rmbg20 => Some(BgModelSpec {
-                engine: Self::Rmbg20,
-                filename: MODEL_RMBG20,
-                input_size: 1024,
-                mean: IMAGENET_MEAN,
-                std: IMAGENET_STD,
-                apply_sigmoid: true,
-            }),
-            Self::Auto | Self::FastAlgoV2 | Self::CbCrChromaKey | Self::RgbSoftThreshold => None,
+            Self::RgbSoftThreshold => Self::CbCrChromaKey,
+            Self::CbCrChromaKey => Self::MultiCueV3,
+            Self::MultiCueV3 => Self::RgbSoftThreshold,
         }
     }
 }
-
-/// All 10 supported CPU ONNX background removal engines (ordered from highest quality to lightest).
-pub const ALL_BG_AI_ENGINES: [BgEnginePref; 10] = [
-    BgEnginePref::Rmbg20,
-    BgEnginePref::BiRefNetLite,
-    BgEnginePref::Ben2,
-    BgEnginePref::Ormbg,
-    BgEnginePref::QualityRmbg14,
-    BgEnginePref::IsNetGeneral,
-    BgEnginePref::IsNetAnime,
-    BgEnginePref::ModNet,
-    BgEnginePref::U2Net,
-    BgEnginePref::LiteU2NetP,
-];
 
 /// Preferred OCR text recognition engine.
 #[repr(u8)]
@@ -407,17 +201,7 @@ pub struct AiConfig {
     pub models_dir: String,
 }
 
-/// Standard filenames inside `models/`.
-pub const MODEL_U2NETP: &str = "u2netp-int8.onnx";
-pub const MODEL_U2NET: &str = "u2net.onnx";
-pub const MODEL_MODNET: &str = "modnet.onnx";
-pub const MODEL_RMBG14: &str = "rmbg-1.4-int8.onnx";
-pub const MODEL_ORMBG: &str = "ormbg.onnx";
-pub const MODEL_ISNET_GENERAL: &str = "isnet-general-use.onnx";
-pub const MODEL_ISNET_ANIME: &str = "isnet-anime.onnx";
-pub const MODEL_BIREFNET_LITE: &str = "birefnet-general-lite.onnx";
-pub const MODEL_BEN2: &str = "ben2.onnx";
-pub const MODEL_RMBG20: &str = "rmbg-2.0.onnx";
+/// Standard OCR filenames inside `models/`.
 pub const MODEL_OCR_DET: &str = "ppocr_v5_det_int8.onnx";
 pub const MODEL_OCR_REC_VI_EN: &str = "ppocr_v5_latin_vi_rec_int8.onnx";
 pub const MODEL_OCR_REC_MULTI: &str = "ppocr_v5_cjk_multi_rec_int8.onnx";
@@ -489,46 +273,6 @@ pub fn f32_to_f16(val: f32) -> u16 {
         }
     } else {
         sign | ((half_exp as u16) << 10) | ((rounded >> 13) as u16)
-    }
-}
-
-/// Pure `#![no_std]` fast `exp(x)` approximation (`x` clamped to `[-16, 16]`) using range
-/// reduction `exp(x) = 2^k * exp(r)` with a degree-4 minimax polynomial (max error < 1e-4).
-#[inline]
-fn fast_exp_f32(x: f32) -> f32 {
-    let x = x.clamp(-16.0, 16.0);
-    const INV_LN2: f32 = 1.442_695;
-    const LN2: f32 = 0.693_147_2;
-    let kf = x * INV_LN2;
-    let k = if kf >= 0.0 {
-        (kf + 0.5) as i32
-    } else {
-        (kf - 0.5) as i32
-    };
-    let r = x - (k as f32) * LN2;
-    let poly = 1.0 + r * (1.0 + r * (0.5 + r * (0.166_666_7 + r * 0.041_666_7)));
-    let bits = ((k + 127).clamp(1, 254) as u32) << 23;
-    poly * f32::from_bits(bits)
-}
-
-/// Applies in-place sigmoid `1 / (1 + exp(-x))` to raw logit model outputs (such as
-/// `BiRefNet_lite`, `RMBG-2.0`, `BEN2`) when `force_sigmoid` is set and values lie outside `[0, 1]`.
-pub fn apply_sigmoid_if_logits(matte: &mut [f32], force_sigmoid: bool) {
-    let mut has_logits = false;
-    for &v in matte.iter() {
-        if v.is_finite() && (v < -0.05 || v > 1.05) {
-            has_logits = true;
-            break;
-        }
-    }
-    if !has_logits {
-        // Already in `[0, 1]` (e.g. ONNX export with baked Sigmoid node) — do not double-sigmoid!
-        let _ = force_sigmoid;
-        return;
-    }
-    for v in matte.iter_mut() {
-        let x = if v.is_finite() { *v } else { 0.0 };
-        *v = 1.0 / (1.0 + fast_exp_f32(-x));
     }
 }
 
@@ -615,91 +359,6 @@ pub fn preprocess_rgb_nchw(
             out[idx] = (r - mean[0]) * inv_std[0];
             out[plane + idx] = (g - mean[1]) * inv_std[1];
             out[plane * 2 + idx] = (b - mean[2]) * inv_std[2];
-        }
-    }
-
-    out
-}
-
-/// Min-max normalizes a model alpha matte (`src_w × src_h`) and bilinearly upsamples it to
-/// `dst_w × dst_h` byte alphas (`0..=255`).
-#[must_use]
-pub fn upsample_matte_bilinear(
-    matte: &[f32],
-    src_w: u32,
-    src_h: u32,
-    dst_w: u32,
-    dst_h: u32,
-) -> Vec<u8> {
-    let sw = src_w as usize;
-    let sh = src_h as usize;
-    let dw = dst_w as usize;
-    let dh = dst_h as usize;
-    let need_src = sw.saturating_mul(sh);
-    let need_dst = dw.saturating_mul(dh);
-    if need_src == 0 || need_dst == 0 || matte.len() < need_src {
-        return Vec::new();
-    }
-
-    let mut min_v = f32::INFINITY;
-    let mut max_v = f32::NEG_INFINITY;
-    for &v in &matte[..need_src] {
-        if v.is_finite() {
-            if v < min_v {
-                min_v = v;
-            }
-            if v > max_v {
-                max_v = v;
-            }
-        }
-    }
-    let span = max_v - min_v;
-    // Stretch min..max to 0..1 when there is meaningful foreground/background contrast
-    // (or values lie outside [0, 1]); avoid amplifying flat noise when the whole crop is empty.
-    let use_minmax = span > 0.15 || (span > 1e-5 && (min_v < -0.02 || max_v > 1.02));
-    let inv_span = if use_minmax { 1.0 / span } else { 0.0 };
-
-    let mut out = vec![0u8; need_dst];
-    let sx_scale = sw as f32 / dw as f32;
-    let sy_scale = sh as f32 / dh as f32;
-    let finite_or_zero = |x: f32| if x.is_finite() { x } else { 0.0 };
-
-    for dy in 0..dh {
-        let fy = ((dy as f32 + 0.5) * sy_scale - 0.5).clamp(0.0, (sh - 1) as f32);
-        let y_lo = fy as usize;
-        let y_hi = (y_lo + 1).min(sh - 1);
-        let wy = fy - y_lo as f32;
-        let inv_wy = 1.0 - wy;
-        let r_lo = y_lo * sw;
-        let r_hi = y_hi * sw;
-        let d_row = dy * dw;
-
-        for dx in 0..dw {
-            let fx = ((dx as f32 + 0.5) * sx_scale - 0.5).clamp(0.0, (sw - 1) as f32);
-            let x_lo = fx as usize;
-            let x_hi = (x_lo + 1).min(sw - 1);
-            let wx = fx - x_lo as f32;
-            let inv_wx = 1.0 - wx;
-
-            let v = finite_or_zero(matte[r_lo + x_lo]) * (inv_wx * inv_wy)
-                + finite_or_zero(matte[r_lo + x_hi]) * (wx * inv_wy)
-                + finite_or_zero(matte[r_hi + x_lo]) * (inv_wx * wy)
-                + finite_or_zero(matte[r_hi + x_hi]) * (wx * wy);
-
-            let norm = if inv_span > 0.0 {
-                ((v - min_v) * inv_span).clamp(0.0, 1.0)
-            } else {
-                v.clamp(0.0, 1.0)
-            };
-            // Snap extreme tails (< 3% -> 0, > 97% -> 255) for crisp transparent backgrounds.
-            let a = if norm <= 0.03 {
-                0u8
-            } else if norm >= 0.97 {
-                255u8
-            } else {
-                (norm * 255.0 + 0.5) as u8
-            };
-            out[d_row + dx] = a;
         }
     }
 
@@ -1104,13 +763,6 @@ mod tests {
         // Top-left pixel is pure red -> R = (1.0 - 0.5)/0.5 = +1.0, B = -1.0.
         assert!((tensor[0] - 1.0).abs() < 1e-4);
         assert!((tensor[32] - (-1.0)).abs() < 1e-4);
-
-        // Upsample 2×2 matte [0.0, 1.0; 0.0, 1.0] to 200×60.
-        let matte = [0.0f32, 1.0, 0.0, 1.0];
-        let alpha = upsample_matte_bilinear(&matte, 2, 2, 200, 60);
-        assert_eq!(alpha.len(), 200 * 60);
-        assert_eq!(alpha[0], 0);
-        assert_eq!(alpha[199], 255);
     }
 
     #[test]
@@ -1157,38 +809,18 @@ mod tests {
     }
 
     #[test]
-    fn bg_engine_pref_roundtrips_all_10_models_and_sigmoid_handles_logits() {
-        for eng in ALL_BG_AI_ENGINES {
-            let s = eng.as_str();
-            assert_eq!(BgEnginePref::parse(s), Some(eng), "failed roundtrip for {s}");
-            let spec = eng.spec().expect("concrete AI engine must have BgModelSpec");
-            assert_eq!(spec.engine, eng);
-            assert!(spec.input_size >= 320);
-        }
-        // Raw logits (-6.0, 0.0, +6.0) -> sigmoid -> (~0.0025, 0.5, ~0.9975).
-        let mut logits = [-6.0f32, 0.0, 6.0];
-        apply_sigmoid_if_logits(&mut logits, true);
-        assert!(logits[0] < 0.01);
-        assert!((logits[1] - 0.5).abs() < 1e-3);
-        assert!(logits[2] > 0.99);
-
-        // Already-normalized `[0, 1]` probabilities must NOT be double-sigmoided.
-        let mut probs = [0.0f32, 0.5, 1.0];
-        apply_sigmoid_if_logits(&mut probs, true);
-        assert_eq!(probs, [0.0, 0.5, 1.0]);
-        // Non-AI algorithmic preferences roundtrip cleanly and cycle independently when AI is off.
+    fn bg_engine_pref_roundtrips_and_cycles_non_ai_algorithms() {
         for eng in [
-            BgEnginePref::CbCrChromaKey,
             BgEnginePref::RgbSoftThreshold,
-            BgEnginePref::FastAlgoV2,
+            BgEnginePref::CbCrChromaKey,
+            BgEnginePref::MultiCueV3,
         ] {
-            assert!(eng.is_non_ai());
             assert_eq!(BgEnginePref::parse(eng.as_str()), Some(eng));
-            assert!(eng.spec().is_none());
         }
-        assert_eq!(BgEnginePref::CbCrChromaKey.cycle_non_ai(), BgEnginePref::RgbSoftThreshold);
-        assert_eq!(BgEnginePref::RgbSoftThreshold.cycle_non_ai(), BgEnginePref::FastAlgoV2);
-        assert_eq!(BgEnginePref::FastAlgoV2.cycle_non_ai(), BgEnginePref::CbCrChromaKey);
+        assert_eq!(BgEnginePref::parse("auto"), Some(BgEnginePref::RgbSoftThreshold));
+        assert_eq!(BgEnginePref::RgbSoftThreshold.cycle(), BgEnginePref::CbCrChromaKey);
+        assert_eq!(BgEnginePref::CbCrChromaKey.cycle(), BgEnginePref::MultiCueV3);
+        assert_eq!(BgEnginePref::MultiCueV3.cycle(), BgEnginePref::RgbSoftThreshold);
     }
 
     #[test]
@@ -1211,18 +843,6 @@ mod tests {
         }
         assert!(f16_to_f32(f32_to_f16(f32::NAN)).is_nan());
         assert!(f16_to_f32(f32_to_f16(f32::INFINITY)).is_infinite());
-    }
-
-    #[test]
-    fn upsample_matte_handles_nan_and_does_not_amplify_flat_background_noise() {
-        let flat_bg = [0.002f32, 0.005, 0.008, 0.010];
-        let a = upsample_matte_bilinear(&flat_bg, 2, 2, 4, 4);
-        assert!(a.iter().all(|&v| v == 0), "flat noise should stay 0, got {a:?}");
-
-        let with_nan = [0.0f32, f32::NAN, 1.0, 1.0];
-        let b = upsample_matte_bilinear(&with_nan, 2, 2, 4, 4);
-        assert_eq!(b.len(), 16);
-        assert_eq!(b[15], 255);
     }
 }
 

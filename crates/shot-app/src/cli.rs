@@ -1,13 +1,12 @@
 //! Zero-dependency manual CLI argument parser (no `clap`, no `core::fmt`).
 
 use shot_core::fmt_ascii::parse_u32_ascii;
-use shot_core::{AiProfile, BgEnginePref, Language};
+use shot_core::{AiProfile, Language};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AiCliAction {
     Status,
     Install(Option<AiProfile>),
-    InstallBgModel(BgEnginePref),
     Remove,
 }
 
@@ -180,13 +179,6 @@ pub fn parse_args<S: AsRef<str>>(args: &[S]) -> Result<CliOptions, CliError> {
                         if let Some(p) = AiProfile::parse(p_arg.as_ref()) {
                             i += 1;
                             AiCliAction::Install(Some(p))
-                        } else if let Some(bg) = BgEnginePref::parse(p_arg.as_ref()) {
-                            if bg.spec().is_some() {
-                                i += 1;
-                                AiCliAction::InstallBgModel(bg)
-                            } else {
-                                AiCliAction::Install(None)
-                            }
                         } else {
                             AiCliAction::Install(None)
                         }
@@ -339,22 +331,6 @@ mod tests {
         assert_eq!(
             parse_args(&["ai", "install", "multilingual"]).unwrap().command,
             Command::Ai(AiCliAction::Install(Some(AiProfile::Multilingual)))
-        );
-        assert_eq!(
-            parse_args(&["ai", "install", "birefnet-general-lite"])
-                .unwrap()
-                .command,
-            Command::Ai(AiCliAction::InstallBgModel(BgEnginePref::BiRefNetLite))
-        );
-        assert_eq!(
-            parse_args(&["ai", "install", "isnet-anime"])
-                .unwrap()
-                .command,
-            Command::Ai(AiCliAction::InstallBgModel(BgEnginePref::IsNetAnime))
-        );
-        assert_eq!(
-            parse_args(&["ai", "install", "rmbg-2.0"]).unwrap().command,
-            Command::Ai(AiCliAction::InstallBgModel(BgEnginePref::Rmbg20))
         );
         assert_eq!(
             parse_args(&["ai", "remove"]).unwrap().command,

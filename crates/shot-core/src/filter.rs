@@ -2141,96 +2141,6 @@ pub fn compute_bg_remove_mask(img: &RawImage, crop: Rect, tolerance: u8) -> BgRe
     BgRemoveMask { bg_rgb, alpha }
 }
 
-/// Refines an upsampled CNN alpha matte (e.g. 320×320 `U2-Netp` -> 1080p) against the full-res
-/// RGB image so crisp UI/text/object boundaries snap cleanly to 1px high-resolution edges.
-pub fn refine_ai_matte_edges(img: &RawImage, crop: Rect, alpha: &mut [u8]) {
-    let Some(vis) = img.clamp_crop(crop) else {
-        return;
-    };
-    let w = vis.w as usize;
-    let h = vis.h as usize;
-    if w < 4 || h < 4 || alpha.len() != w.saturating_mul(h) {
-        return;
-    }
-    let stride = img.width as usize;
-    let x0 = vis.x as usize;
-    let y0 = vis.y as usize;
-    let mut updates: Vec<(u32, u8)> = Vec::new();
-
-    for ly in 0..h {
-        let row = ly * w;
-        for lx in 0..w {
-            let idx = row + lx;
-            let a_cnn = alpha[idx];
-            if a_cnn <= 4 || a_cnn >= 251 {
-                continue;
-            }
-            let y_lo = ly.saturating_sub(4);
-            let y_hi = (ly + 4).min(h - 1);
-            let x_lo = lx.saturating_sub(4);
-            let x_hi = (lx + 4).min(w - 1);
-            let mut br_s = 0i32;
-            let mut bg_s = 0i32;
-            let mut bb_s = 0i32;
-            let mut bn = 0i32;
-            let mut fr_s = 0i32;
-            let mut fg_s = 0i32;
-            let mut fb_s = 0i32;
-            let mut fn_ = 0i32;
-
-            for ny in y_lo..=y_hi {
-                let m_row = ny * w;
-                let s_row = (y0 + ny) * stride + x0;
-                for nx in x_lo..=x_hi {
-                    let na = alpha[m_row + nx];
-                    if na <= 16 {
-                        let (r, g, b) = unpack_rgb(img.pixels[s_row + nx]);
-                        br_s += r;
-                        bg_s += g;
-                        bb_s += b;
-                        bn += 1;
-                    } else if na >= 239 {
-                        let (r, g, b) = unpack_rgb(img.pixels[s_row + nx]);
-                        fr_s += r;
-                        fg_s += g;
-                        fb_s += b;
-                        fn_ += 1;
-                    }
-                }
-            }
-            if bn > 0 && fn_ > 0 {
-                let br = (br_s + bn / 2) / bn;
-                let bg = (bg_s + bn / 2) / bn;
-                let bb = (bb_s + bn / 2) / bn;
-                let fr = (fr_s + fn_ / 2) / fn_;
-                let fg = (fg_s + fn_ / 2) / fn_;
-                let fb = (fb_s + fn_ / 2) / fn_;
-                let vr = fr - br;
-                let vg = fg - bg;
-                let vb = fb - bb;
-                let v_sq = (vr * vr + vg * vg + vb * vb) as i64;
-                if v_sq >= 400 {
-                    let (pr, pg, pb) = unpack_rgb(img.pixels[(y0 + ly) * stride + x0 + lx]);
-                    let dot = ((pr - br) * vr + (pg - bg) * vg + (pb - bb) * vb).clamp(0, v_sq as i32) as i64;
-                    let a_proj = ((dot * 255 + v_sq / 2) / v_sq).clamp(0, 255) as u32;
-                    let blended = ((a_proj * 7 + (a_cnn as u32) * 3 + 5) / 10).min(255) as u8;
-                    let snapped = if blended <= 6 {
-                        0
-                    } else if blended >= 249 {
-                        255
-                    } else {
-                        blended
-                    };
-                    updates.push((idx as u32, snapped));
-                }
-            }
-        }
-    }
-    for &(idx, a) in &updates {
-        alpha[idx as usize] = a;
-    }
-}
-
 #[inline]
 const fn finish_decontaminated_rgb(
     cr: u32,
@@ -3169,31 +3079,6 @@ mod tests {
             apply_bg_remove_at(&img, Rect::new(-4, -4, 8, 8), &m_strip, 0, 0, BgRemoveMode::Transparent),
             0
         );
-
-        // `refine_ai_matte_edges` snaps blurry CNN ramp to crisp high-res RGB edge.
-        let mut sharp_px = vec![0xFFFF_FFFFu32; 16 * 16];
-        for y in 0..16 {
-            for x in 8..16 {
-                sharp_px[y * 16 + x] = 0xFF10_1010;
-            }
-        }
-        let sharp_img = RawImage::new(16, 16, sharp_px.into_boxed_slice());
-        let mut blurry_alpha = vec![0u8; 16 * 16];
-        for y in 0..16 {
-            for x in 0..16 {
-                blurry_alpha[y * 16 + x] = match x {
-                    0..=5 => 0,
-                    6 => 60,
-                    7 => 115, // still pure white `#FFFFFF` in high-res image!
-                    8 => 145, // already pure black `#101010` in high-res image!
-                    9 => 205,
-                    _ => 255,
-                };
-            }
-        }
-        refine_ai_matte_edges(&sharp_img, sharp_img.full_rect(), &mut blurry_alpha);
-        assert!(blurry_alpha[8 * 16 + 7] <= 40, "white side of edge should tighten toward 0");
-        assert!(blurry_alpha[8 * 16 + 8] >= 215, "black side of edge should tighten toward 255");
     }
 
     #[test]

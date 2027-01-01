@@ -1247,17 +1247,6 @@ pub fn run_overlay(bg: &RawImage, state: &mut AppState) -> Result<OverlayAction,
                 let flush_dirty = |ctx: &mut WlOverlayCtx<'_>,
                                    shm_pixels: &mut [u32],
                                    scratch: &mut [u32]| {
-                    if ctx.state.bg_remove_needs_ai {
-                        if let Some(sel) = ctx.state.selection {
-                            let mask =
-                                crate::ai_exec::run_ai_remove_bg(bg, sel, &ctx.state.ai_config)
-                                    .ok()
-                                    .flatten();
-                            ctx.state.apply_ai_bg_remove_mask(sel, mask, bg);
-                        } else {
-                            ctx.state.bg_remove_needs_ai = false;
-                        }
-                    }
                     if let Some(tid) = ctx.state.text_needs_raster.take() {
                         ctx.state.mark_text_dirty(tid);
                         if let Some(entry) = ctx.state.store.text_entry_mut(tid) {
