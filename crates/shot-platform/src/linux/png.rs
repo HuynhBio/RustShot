@@ -174,8 +174,9 @@ pub fn encode_png(img: &RawImage, crop: Rect) -> Result<Vec<u8>, i32> {
 }
 
 const PNG_IMAGE_VERSION: u32 = 1;
-// PNG_FORMAT_FLAG_ALPHA (0x01) | PNG_FORMAT_FLAG_COLOR (0x02) | PNG_FORMAT_FLAG_BGR (0x08)
-const PNG_FORMAT_BGRA: u32 = 0x0B;
+// PNG_FORMAT_FLAG_ALPHA (0x01) | PNG_FORMAT_FLAG_COLOR (0x02) | PNG_FORMAT_FLAG_BGR (0x10)
+// (0x08 is PNG_FORMAT_FLAG_COLORMAP, which requires a non-null colormap pointer!)
+const PNG_FORMAT_BGRA: u32 = 0x13;
 
 #[repr(C)]
 struct PngImage {
