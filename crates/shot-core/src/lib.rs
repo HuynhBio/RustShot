@@ -10,6 +10,7 @@ pub mod filter;
 pub mod fmt_ascii;
 pub mod ini;
 pub mod raster;
+pub mod settings_bar;
 pub mod state;
 pub mod theme;
 pub mod toolbar;

@@ -162,7 +162,7 @@ impl AppConfig {
                     cfg.hotkey_region.clear();
                     cfg.hotkey_region.push_str(val);
                 }
-                "hotkey_full" => {
+                "hotkey_full" | "hotkey_fullscreen" => {
                     cfg.hotkey_full.clear();
                     cfg.hotkey_full.push_str(val);
                 }
@@ -291,7 +291,7 @@ impl AppConfig {
         out.push_str("hotkey_region = ");
         out.push_str(&self.hotkey_region);
         out.push('\n');
-        out.push_str("hotkey_full = ");
+        out.push_str("hotkey_fullscreen = ");
         out.push_str(&self.hotkey_full);
         out.push('\n');
         out.push_str("hotkey_window = ");

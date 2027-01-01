@@ -14,7 +14,7 @@ pub mod window;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::ptr;
-use shot_core::{err, AppConfig, AppState, OverlayAction, RawImage, Rect};
+use shot_core::{err, AppConfig, AppState, DefaultCaptureMode, OverlayAction, RawImage, Rect};
 use windows_sys::Win32::Foundation::{FreeLibrary, HWND};
 use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryA};
 
@@ -166,6 +166,10 @@ impl PlatformBackend for Win32Backend {
 
     fn run_settings_dialog(&self, cfg: &mut AppConfig) -> Result<bool, i32> {
         settings::run_settings_dialog(cfg)
+    }
+
+    fn run_mode_picker(&self, cfg: &mut AppConfig) -> Result<Option<DefaultCaptureMode>, i32> {
+        settings::run_mode_picker(cfg)
     }
 }
 

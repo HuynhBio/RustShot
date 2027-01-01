@@ -1,31 +1,44 @@
-//! Native Win32 Dark-Themed Settings window (`RustShot --setting`).
+//! Borderless Floating Minimal Settings Bar on Windows (`theme-setting.md`).
 //!
-//! Styled to match RustShot Theme v2 (`#181A1F` surface, `#32363F` borders, `#EA580C` Rust Orange CTA).
-//! 100% Event-Driven (`GetMessageW`), zero external GUI crates, live EN/VI switching.
+//! - Pure `WS_POPUP | WS_VISIBLE` (`WS_EX_TOPMOST | WS_EX_TOOLWINDOW`), rounded corners (`r = 12px`).
+//! - Renders background, borders, dividers, RustShot logo, and all SDF icons via `shot-core::settings_bar`.
+//! - Renders crisp text labels via GDI `Segoe UI` onto an offscreen backbuffer (zero flicker).
+//! - 100% Event-Driven (`GetMessageW`, 0.0% idle CPU) with native `WM_NCHITTEST -> HTCAPTION` dragging.
 
-use alloc::string::String;
+use alloc::vec;
 use alloc::vec::Vec;
 use core::ffi::c_void;
 use core::ptr;
 
-use shot_core::{err, AppConfig, DefaultCaptureMode, Language};
-use windows_sys::Win32::Foundation::{FreeLibrary, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
-use windows_sys::Win32::Graphics::Gdi::{
-    BeginPaint, CreateFontW, CreatePen, CreateSolidBrush, DeleteObject, DrawTextW, EndPaint,
-    FillRect, InvalidateRect, LineTo, MoveToEx, RoundRect, SelectObject, SetBkColor, SetBkMode,
-    SetTextColor, DT_CENTER, DT_SINGLELINE, DT_VCENTER, HBRUSH, HDC, HFONT, HPEN, PAINTSTRUCT,
-    PS_SOLID, TRANSPARENT,
+use shot_core::settings_bar::{
+    render_settings_bar, BarVariant, SettingsBarState, SettingsHit, SettingsOutcome,
 };
-use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryA};
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{VK_ESCAPE, VK_RETURN};
+use shot_core::{err, AppConfig, DefaultCaptureMode};
+use windows_sys::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows_sys::Win32::Graphics::Gdi::{
+    BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW, CreateRoundRectRgn,
+    DeleteDC, DeleteObject, DrawTextW, EndPaint, InvalidateRect, SelectObject, SetBkMode,
+    SetDIBitsToDevice, SetTextColor, SetWindowRgn, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
+    DIB_RGB_COLORS, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_SINGLELINE, DT_VCENTER, HFONT,
+    PAINTSTRUCT, SRCCOPY, TRANSPARENT,
+};
+use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+    GetKeyState, SetFocus, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_F1, VK_F12,
+    VK_HOME, VK_INSERT, VK_LEFT, VK_MENU, VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SHIFT,
+    VK_SNAPSHOT, VK_SPACE, VK_TAB, VK_UP,
+};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
-    GetSystemMetrics, GetWindowLongPtrW, GetWindowTextW, LoadCursorW, PostQuitMessage,
-    RegisterClassW, SendMessageW, SetForegroundWindow, SetWindowLongPtrW, SetWindowTextW,
-    ShowWindow, TranslateMessage, UnregisterClassW, CREATESTRUCTW, GWLP_USERDATA, IDC_ARROW, MSG,
-    SM_CXSCREEN, SM_CYSCREEN, SW_SHOW, WM_CLOSE, WM_COMMAND, WM_KEYDOWN, WM_NCCREATE, WM_PAINT,
-    WNDCLASSW, WS_CAPTION, WS_CHILD, WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
+    GetSystemMetrics, GetWindowLongPtrW, GetWindowRect, LoadCursorW, PostQuitMessage,
+    RegisterClassW, SetCursor, SetForegroundWindow, SetWindowLongPtrW, ShowWindow,
+    TranslateMessage, UnregisterClassW, CREATESTRUCTW, GWLP_USERDATA, IDC_ARROW, IDC_HAND, MSG,
+    SM_CXSCREEN, SM_CYSCREEN, SW_SHOW, WM_CLOSE, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN,
+    WM_MOUSEMOVE, WM_NCCREATE, WM_NCHITTEST, WM_PAINT, WM_SETCURSOR, WM_SYSKEYDOWN,
+    WNDCLASSW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
 };
+
+use super::capture::enumerate_monitors;
 
 const SETTINGS_CLASS_W: &[u16] = &[
     b'R' as u16,
@@ -36,296 +49,167 @@ const SETTINGS_CLASS_W: &[u16] = &[
     b'h' as u16,
     b'o' as u16,
     b't' as u16,
-    b'S' as u16,
-    b'e' as u16,
-    b't' as u16,
+    b'B' as u16,
+    b'a' as u16,
+    b'r' as u16,
     0,
 ];
 
-const WIN_W: i32 = 446;
-const WIN_H: i32 = 368;
+const HTCLIENT: LRESULT = 1;
+const HTCAPTION: LRESULT = 2;
+const WM_MOUSELEAVE: u32 = 0x02A3;
 
-// Win32 COLORREF (0x00BBGGRR) matching RustShot Theme v2 (`theme.rs`).
-const COL_BG: u32 = 0x001F_1A18;          // #181A1F
-const COL_INPUT_BG: u32 = 0x002C_2522;    // #22252C
-const COL_BTN_BG: u32 = 0x0034_2C28;      // #282C34
-const COL_BORDER: u32 = 0x003F_3632;      // #32363F
-const COL_DIVIDER: u32 = 0x003A_312D;     // #2D313A
-const COL_ORANGE: u32 = 0x000C_58EA;      // #EA580C
-const COL_ORANGE_DARK: u32 = 0x000C_41C2; // #C2410C
-const COL_TEXT: u32 = 0x00EB_E7E5;        // #E5E7EB
-const COL_TEXT_MUTED: u32 = 0x00AF_A39C;  // #9CA3AF
-const COL_WHITE: u32 = 0x00FF_FFFF;       // #FFFFFF
-
-const WM_SETFONT: u32 = 0x0030;
-const WM_DRAWITEM: u32 = 0x002B;
-const WM_CTLCOLOREDIT: u32 = 0x0133;
-const WM_CTLCOLORLISTBOX: u32 = 0x0134;
-const WM_CTLCOLORBTN: u32 = 0x0135;
-const WM_CTLCOLORSTATIC: u32 = 0x0138;
-
-const CB_ADDSTRING: u32 = 0x0143;
-const CB_GETCURSEL: u32 = 0x0147;
-const CB_RESETCONTENT: u32 = 0x014B;
-const CB_SETCURSEL: u32 = 0x014E;
-const CBN_SELCHANGE: u16 = 1;
-
-const CBS_DROPDOWNLIST: u32 = 0x0003;
-const ES_AUTOHSCROLL: u32 = 0x0080;
-const BS_OWNERDRAW: u32 = 0x000B;
-const ODS_SELECTED: u32 = 0x0001;
-
-const DWMWA_USE_IMMERSIVE_DARK_MODE: u32 = 20;
-const DWMWA_CAPTION_COLOR: u32 = 35;
-
-const ID_CB_MODE: isize = 101;
-const ID_CB_LANG: isize = 102;
-const ID_ED_HK_REGION: isize = 103;
-const ID_ED_HK_FULL: isize = 104;
-const ID_ED_HK_WINDOW: isize = 105;
-const ID_BTN_SAVE: isize = 201;
-const ID_BTN_CANCEL: isize = 202;
-
-type DwmSetWindowAttributeFn =
-    unsafe extern "system" fn(HWND, u32, *const c_void, u32) -> i32;
-
-#[repr(C)]
-struct DrawItemStruct {
-    ctl_type: u32,
-    ctl_id: u32,
-    item_id: u32,
-    item_action: u32,
-    item_state: u32,
-    hwnd_item: HWND,
-    hdc: HDC,
-    rc_item: RECT,
-    item_data: usize,
-}
-
-struct SettingsCtx<'a> {
+struct BarCtx<'a> {
     cfg: &'a mut AppConfig,
+    bar: SettingsBarState,
     saved: bool,
-    lang: Language,
-    br_bg: HBRUSH,
-    br_input: HBRUSH,
-    br_btn: HBRUSH,
-    br_orange: HBRUSH,
-    br_orange_dark: HBRUSH,
-    pen_border: HPEN,
-    pen_divider: HPEN,
-    pen_orange: HPEN,
-    font_body: HFONT,
+    dpi_scale: f32,
+    w: u32,
+    h: u32,
+    buf: Vec<u32>,
+    font_reg: HFONT,
     font_bold: HFONT,
-    font_title: HFONT,
-    lbl_subtitle: HWND,
-    lbl_mode: HWND,
-    lbl_lang: HWND,
-    lbl_hk_title: HWND,
-    lbl_hk_region: HWND,
-    lbl_hk_full: HWND,
-    lbl_hk_window: HWND,
-    cb_mode: HWND,
-    cb_lang: HWND,
-    ed_hk_region: HWND,
-    ed_hk_full: HWND,
-    ed_hk_window: HWND,
-    btn_save: HWND,
-    btn_cancel: HWND,
 }
 
-fn to_wide(s: &str) -> Vec<u16> {
-    let mut v: Vec<u16> = s.encode_utf16().collect();
-    v.push(0);
-    v
+#[inline]
+const fn argb_to_colorref(argb: u32) -> u32 {
+    let r = (argb >> 16) & 0xFF;
+    let g = (argb >> 8) & 0xFF;
+    let b = argb & 0xFF;
+    (b << 16) | (g << 8) | r
 }
 
-unsafe fn set_text(hwnd: HWND, s: &str) {
-    let w = to_wide(s);
-    SetWindowTextW(hwnd, w.as_ptr());
-}
-
-unsafe fn read_text(hwnd: HWND) -> String {
-    let mut buf = [0u16; 128];
-    let n = GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
-    if n <= 0 {
-        return String::new();
+fn vk_to_key_name(vk: u16) -> Option<&'static str> {
+    match vk {
+        x if x == VK_SNAPSHOT => Some("PrintScreen"),
+        x if x == VK_SPACE => Some("Space"),
+        x if x == VK_TAB => Some("Tab"),
+        x if x == VK_INSERT => Some("Insert"),
+        x if x == VK_DELETE => Some("Delete"),
+        x if x == VK_HOME => Some("Home"),
+        x if x == VK_END => Some("End"),
+        x if x == VK_PRIOR => Some("PgUp"),
+        x if x == VK_NEXT => Some("PgDn"),
+        x if x == VK_UP => Some("Up"),
+        x if x == VK_DOWN => Some("Down"),
+        x if x == VK_LEFT => Some("Left"),
+        x if x == VK_RIGHT => Some("Right"),
+        x if (VK_F1..=VK_F12).contains(&x) => {
+            const FKEYS: [&str; 12] = [
+                "F1", "F2", "F3", "F4", "F5", "F6", "F7", "F8", "F9", "F10", "F11", "F12",
+            ];
+            Some(FKEYS[(x - VK_F1) as usize])
+        }
+        0x30..=0x39 => {
+            const DIGS: [&str; 10] = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9"];
+            Some(DIGS[(vk - 0x30) as usize])
+        }
+        0x41..=0x5A => {
+            const CHARS: [&str; 26] = [
+                "A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K", "L", "M", "N", "O", "P",
+                "Q", "R", "S", "T", "U", "V", "W", "X", "Y", "Z",
+            ];
+            Some(CHARS[(vk - 0x41) as usize])
+        }
+        _ => None,
     }
-    String::from_utf16_lossy(&buf[..n as usize])
 }
 
-unsafe fn add_cb_item(cb: HWND, s: &str) {
-    let w = to_wide(s);
-    SendMessageW(cb, CB_ADDSTRING, 0, w.as_ptr() as LPARAM);
-}
+unsafe fn paint_bar(hwnd: HWND, ctx: &mut BarCtx<'_>) {
+    render_settings_bar(&mut ctx.buf, ctx.w, ctx.h, ctx.cfg, &ctx.bar, ctx.dpi_scale);
 
-unsafe fn enable_dark_titlebar(hwnd: HWND) {
-    let dll = LoadLibraryA(b"dwmapi.dll\0".as_ptr());
-    if dll.is_null() {
+    let mut ps: PAINTSTRUCT = core::mem::zeroed();
+    let hdc = BeginPaint(hwnd, &mut ps);
+    if hdc.is_null() {
         return;
     }
-    if let Some(sym) = GetProcAddress(dll, b"DwmSetWindowAttribute\0".as_ptr()) {
-        let set_attr: DwmSetWindowAttributeFn = core::mem::transmute(sym);
-        let dark: u32 = 1;
-        let _ = set_attr(
-            hwnd,
-            DWMWA_USE_IMMERSIVE_DARK_MODE,
-            (&dark as *const u32).cast::<c_void>(),
-            4,
+
+    let mem_dc = CreateCompatibleDC(hdc);
+    let bmp = CreateCompatibleBitmap(hdc, ctx.w as i32, ctx.h as i32);
+    if !mem_dc.is_null() && !bmp.is_null() {
+        let old_bmp = SelectObject(mem_dc, bmp);
+
+        let mut bmi: BITMAPINFO = core::mem::zeroed();
+        bmi.bmiHeader = BITMAPINFOHEADER {
+            biSize: core::mem::size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: ctx.w as i32,
+            biHeight: -(ctx.h as i32),
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB,
+            biSizeImage: 0,
+            biXPelsPerMeter: 0,
+            biYPelsPerMeter: 0,
+            biClrUsed: 0,
+            biClrImportant: 0,
+        };
+        SetDIBitsToDevice(
+            mem_dc,
+            0,
+            0,
+            ctx.w,
+            ctx.h,
+            0,
+            0,
+            0,
+            ctx.h,
+            ctx.buf.as_ptr().cast::<c_void>(),
+            &bmi,
+            DIB_RGB_COLORS,
         );
-        let cap_col: u32 = COL_BG;
-        let _ = set_attr(
-            hwnd,
-            DWMWA_CAPTION_COLOR,
-            (&cap_col as *const u32).cast::<c_void>(),
-            4,
-        );
-    }
-    FreeLibrary(dll);
-}
 
-unsafe fn apply_language_labels(hwnd: HWND, ctx: &mut SettingsCtx<'_>, lang: Language) {
-    ctx.lang = lang;
-    let mode_sel = SendMessageW(ctx.cb_mode, CB_GETCURSEL, 0, 0).max(0);
-    SendMessageW(ctx.cb_mode, CB_RESETCONTENT, 0, 0);
-    match lang {
-        Language::En => {
-            set_text(hwnd, "RustShot Settings");
-            set_text(ctx.lbl_subtitle, "Preferences & Capture Hotkeys");
-            set_text(ctx.lbl_mode, "Default capture mode");
-            set_text(ctx.lbl_lang, "Interface language");
-            set_text(ctx.lbl_hk_title, "CAPTURE HOTKEYS");
-            set_text(ctx.lbl_hk_region, "Region / GUI");
-            set_text(ctx.lbl_hk_full, "Fullscreen");
-            set_text(ctx.lbl_hk_window, "Active Window");
-            set_text(ctx.btn_save, "Save");
-            set_text(ctx.btn_cancel, "Cancel");
-            add_cb_item(ctx.cb_mode, "Region (Interactive GUI)");
-            add_cb_item(ctx.cb_mode, "Fullscreen (All monitors)");
-            add_cb_item(ctx.cb_mode, "Active Window");
-        }
-        Language::Vi => {
-            set_text(hwnd, "Cài đặt RustShot");
-            set_text(ctx.lbl_subtitle, "Tùy chỉnh chế độ chụp & phím tắt");
-            set_text(ctx.lbl_mode, "Chế độ chụp mặc định");
-            set_text(ctx.lbl_lang, "Ngôn ngữ giao diện");
-            set_text(ctx.lbl_hk_title, "PHÍM TẮT CÁC CHẾ ĐỘ CHỤP");
-            set_text(ctx.lbl_hk_region, "Chụp vùng (GUI)");
-            set_text(ctx.lbl_hk_full, "Toàn màn hình");
-            set_text(ctx.lbl_hk_window, "Chụp riêng 1 cửa sổ");
-            set_text(ctx.btn_save, "Lưu");
-            set_text(ctx.btn_cancel, "Hủy");
-            add_cb_item(ctx.cb_mode, "Chọn vùng (Giao diện tương tác)");
-            add_cb_item(ctx.cb_mode, "Toàn màn hình");
-            add_cb_item(ctx.cb_mode, "Chụp riêng 1 cửa sổ");
-        }
-    }
-    SendMessageW(ctx.cb_mode, CB_SETCURSEL, mode_sel as WPARAM, 0);
-    InvalidateRect(ctx.btn_save, ptr::null(), 1);
-    InvalidateRect(ctx.btn_cancel, ptr::null(), 1);
-}
-
-unsafe fn commit_and_close(ctx: &mut SettingsCtx<'_>) {
-    let mode_idx = SendMessageW(ctx.cb_mode, CB_GETCURSEL, 0, 0);
-    ctx.cfg.default_mode = match mode_idx {
-        1 => DefaultCaptureMode::Fullscreen,
-        2 => DefaultCaptureMode::Window,
-        _ => DefaultCaptureMode::Region,
-    };
-    let lang_idx = SendMessageW(ctx.cb_lang, CB_GETCURSEL, 0, 0);
-    ctx.cfg.language = if lang_idx == 1 {
-        Language::Vi
-    } else {
-        Language::En
-    };
-    let r = read_text(ctx.ed_hk_region);
-    if !r.is_empty() {
-        ctx.cfg.hotkey_region = r;
-    }
-    let f = read_text(ctx.ed_hk_full);
-    if !f.is_empty() {
-        ctx.cfg.hotkey_full = f;
-    }
-    let w = read_text(ctx.ed_hk_window);
-    if !w.is_empty() {
-        ctx.cfg.hotkey_window = w;
-    }
-    ctx.saved = true;
-    PostQuitMessage(0);
-}
-
-unsafe fn draw_owner_button(dis: &DrawItemStruct, ctx: &SettingsCtx<'_>) {
-    let is_save = dis.ctl_id as isize == ID_BTN_SAVE;
-    let is_pressed = (dis.item_state & ODS_SELECTED) != 0;
-
-    // Clear corners with window background before drawing rounded pill.
-    FillRect(dis.hdc, &dis.rc_item, ctx.br_bg);
-
-    let (fill_br, border_pen, txt_col) = if is_save {
-        (
-            if is_pressed {
-                ctx.br_orange_dark
-            } else {
-                ctx.br_orange
-            },
-            ctx.pen_orange,
-            COL_WHITE,
-        )
-    } else {
-        (
-            if is_pressed { ctx.br_input } else { ctx.br_btn },
-            ctx.pen_border,
-            COL_TEXT,
-        )
-    };
-
-    let old_br = SelectObject(dis.hdc, fill_br);
-    let old_pen = SelectObject(dis.hdc, border_pen);
-    RoundRect(
-        dis.hdc,
-        dis.rc_item.left,
-        dis.rc_item.top,
-        dis.rc_item.right,
-        dis.rc_item.bottom,
-        12,
-        12,
-    );
-    SelectObject(dis.hdc, old_br);
-    SelectObject(dis.hdc, old_pen);
-
-    let mut buf = [0u16; 32];
-    let n = GetWindowTextW(dis.hwnd_item, buf.as_mut_ptr(), buf.len() as i32);
-    if n > 0 {
-        let old_font = SelectObject(
-            dis.hdc,
-            if is_save {
+        SetBkMode(mem_dc, TRANSPARENT as i32);
+        let labels = ctx.bar.text_labels(ctx.cfg, ctx.dpi_scale);
+        for lbl in labels {
+            if lbl.text.is_empty() {
+                continue;
+            }
+            let font = if lbl.bold {
                 ctx.font_bold
             } else {
-                ctx.font_body
-            },
+                ctx.font_reg
+            };
+            let old_font = SelectObject(mem_dc, font);
+            SetTextColor(mem_dc, argb_to_colorref(lbl.color));
+            let wide: Vec<u16> = lbl.text.encode_utf16().collect();
+            let mut rc = RECT {
+                left: lbl.rect.x,
+                top: lbl.rect.y,
+                right: lbl.rect.x + lbl.rect.w as i32,
+                bottom: lbl.rect.y + lbl.rect.h as i32,
+            };
+            let flags = DT_SINGLELINE
+                | DT_VCENTER
+                | DT_END_ELLIPSIS
+                | if lbl.centered { DT_CENTER } else { DT_LEFT };
+            DrawTextW(mem_dc, wide.as_ptr(), wide.len() as i32, &mut rc, flags);
+            SelectObject(mem_dc, old_font);
+        }
+
+        BitBlt(
+            hdc,
+            0,
+            0,
+            ctx.w as i32,
+            ctx.h as i32,
+            mem_dc,
+            0,
+            0,
+            SRCCOPY,
         );
-        SetBkMode(dis.hdc, TRANSPARENT as i32);
-        SetTextColor(dis.hdc, txt_col);
-        let mut rc = dis.rc_item;
-        DrawTextW(
-            dis.hdc,
-            buf.as_ptr(),
-            n,
-            &mut rc,
-            DT_CENTER | DT_VCENTER | DT_SINGLELINE,
-        );
-        SelectObject(dis.hdc, old_font);
+        SelectObject(mem_dc, old_bmp);
     }
+
+    if !bmp.is_null() {
+        DeleteObject(bmp);
+    }
+    if !mem_dc.is_null() {
+        DeleteDC(mem_dc);
+    }
+    EndPaint(hwnd, &ps);
 }
 
-unsafe fn draw_input_frame(hdc: HDC, ctx: &SettingsCtx<'_>, x: i32, y: i32, w: i32, h: i32) {
-    let old_br = SelectObject(hdc, ctx.br_input);
-    let old_pen = SelectObject(hdc, ctx.pen_border);
-    RoundRect(hdc, x, y, x + w, y + h, 8, 8);
-    SelectObject(hdc, old_br);
-    SelectObject(hdc, old_pen);
-}
-
-unsafe extern "system" fn settings_wnd_proc(
+unsafe extern "system" fn bar_wnd_proc(
     hwnd: HWND,
     msg: u32,
     wparam: WPARAM,
@@ -341,116 +225,119 @@ unsafe extern "system" fn settings_wnd_proc(
     if ptr_val == 0 {
         return DefWindowProcW(hwnd, msg, wparam, lparam);
     }
-    let ctx = &mut *(ptr_val as *mut SettingsCtx<'_>);
+    let ctx = &mut *(ptr_val as *mut BarCtx<'_>);
 
     match msg {
+        WM_ERASEBKGND => 1,
         WM_PAINT => {
-            let mut ps: PAINTSTRUCT = core::mem::zeroed();
-            let hdc = BeginPaint(hwnd, &mut ps);
-            if !hdc.is_null() {
-                FillRect(hdc, &ps.rcPaint, ctx.br_bg);
-
-                // Orange accent bar next to header title.
-                let accent_rc = RECT {
-                    left: 20,
-                    top: 16,
-                    right: 24,
-                    bottom: 42,
-                };
-                FillRect(hdc, &accent_rc, ctx.br_orange);
-
-                // Crisp "RustShot" title.
-                let old_font = SelectObject(hdc, ctx.font_title);
-                SetBkMode(hdc, TRANSPARENT as i32);
-                SetTextColor(hdc, COL_WHITE);
-                let title_w = to_wide("RustShot");
-                let mut trc = RECT {
-                    left: 34,
-                    top: 12,
-                    right: 220,
-                    bottom: 34,
-                };
-                DrawTextW(hdc, title_w.as_ptr(), 8, &mut trc, DT_SINGLELINE);
-                SelectObject(hdc, old_font);
-
-                // Subtle horizontal dividers matching Theme v2 (`#2D313A`).
-                let old_pen = SelectObject(hdc, ctx.pen_divider);
-                for y in [56, 146, 272] {
-                    MoveToEx(hdc, 20, y, ptr::null_mut());
-                    LineTo(hdc, WIN_W - 36, y);
-                }
-                SelectObject(hdc, old_pen);
-
-                // Flat dark rounded borders around the 3 hotkey EDIT inputs.
-                for y in [180, 212, 244] {
-                    draw_input_frame(hdc, ctx, 184, y, 224, 24);
-                }
-
-                EndPaint(hwnd, &ps);
-            }
+            paint_bar(hwnd, ctx);
             0
         }
-        WM_CTLCOLORSTATIC => {
-            let hdc = wparam as HDC;
-            let ctrl = lparam as HWND;
-            SetBkMode(hdc, TRANSPARENT as i32);
-            let col = if ctrl == ctx.lbl_hk_title {
-                COL_ORANGE
-            } else if ctrl == ctx.lbl_subtitle {
-                COL_TEXT_MUTED
+        WM_NCHITTEST => {
+            let sx = (lparam & 0xFFFF) as i16 as i32;
+            let sy = ((lparam >> 16) & 0xFFFF) as i16 as i32;
+            let mut wr: RECT = core::mem::zeroed();
+            GetWindowRect(hwnd, &mut wr);
+            let hit =
+                SettingsBarState::hit_test_for(ctx.bar.variant, sx - wr.left, sy - wr.top, ctx.dpi_scale);
+            if hit == SettingsHit::Drag {
+                if ctx.bar.handle_mouse_leave() {
+                    InvalidateRect(hwnd, ptr::null(), 0);
+                }
+                HTCAPTION
             } else {
-                COL_TEXT
+                HTCLIENT
+            }
+        }
+        WM_SETCURSOR => {
+            let idc = if ctx.bar.hovered.is_some() {
+                IDC_HAND
+            } else {
+                IDC_ARROW
             };
-            SetTextColor(hdc, col);
-            ctx.br_bg as LRESULT
+            let hcur = LoadCursorW(ptr::null_mut(), idc);
+            if !hcur.is_null() {
+                SetCursor(hcur);
+            }
+            1
         }
-        WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX => {
-            let hdc = wparam as HDC;
-            SetTextColor(hdc, COL_WHITE);
-            SetBkColor(hdc, COL_INPUT_BG);
-            ctx.br_input as LRESULT
-        }
-        WM_CTLCOLORBTN => ctx.br_bg as LRESULT,
-        WM_DRAWITEM => {
-            if lparam != 0 {
-                let dis = &*(lparam as *const DrawItemStruct);
-                draw_owner_button(dis, ctx);
-                return 1;
+        WM_MOUSEMOVE => {
+            let x = (lparam & 0xFFFF) as i16 as i32;
+            let y = ((lparam >> 16) & 0xFFFF) as i16 as i32;
+            if ctx.bar.handle_mouse_move(x, y, ctx.dpi_scale) {
+                InvalidateRect(hwnd, ptr::null(), 0);
             }
             0
         }
-        WM_COMMAND => {
-            let id = (wparam & 0xFFFF) as isize;
-            let notify = ((wparam >> 16) & 0xFFFF) as u16;
-            if id == ID_BTN_SAVE {
-                commit_and_close(ctx);
-                return 0;
-            }
-            if id == ID_BTN_CANCEL {
-                ctx.saved = false;
-                PostQuitMessage(0);
-                return 0;
-            }
-            if id == ID_CB_LANG && notify == CBN_SELCHANGE {
-                let sel = SendMessageW(ctx.cb_lang, CB_GETCURSEL, 0, 0);
-                let lang = if sel == 1 { Language::Vi } else { Language::En };
-                apply_language_labels(hwnd, ctx, lang);
-                return 0;
+        WM_MOUSELEAVE => {
+            if ctx.bar.handle_mouse_leave() {
+                InvalidateRect(hwnd, ptr::null(), 0);
             }
             0
         }
-        WM_KEYDOWN => {
+        WM_LBUTTONDOWN => {
+            let x = (lparam & 0xFFFF) as i16 as i32;
+            let y = ((lparam >> 16) & 0xFFFF) as i16 as i32;
+            match ctx.bar.handle_click(ctx.cfg, x, y, ctx.dpi_scale) {
+                Some(SettingsOutcome::Save) => {
+                    ctx.saved = true;
+                    PostQuitMessage(0);
+                }
+                Some(SettingsOutcome::Cancel) => {
+                    ctx.saved = false;
+                    PostQuitMessage(0);
+                }
+                None => {
+                    InvalidateRect(hwnd, ptr::null(), 0);
+                }
+            }
+            0
+        }
+        WM_KEYDOWN | WM_SYSKEYDOWN => {
             let vk = wparam as u16;
             if vk == VK_ESCAPE {
-                ctx.saved = false;
-                PostQuitMessage(0);
+                if ctx.bar.handle_escape() == Some(SettingsOutcome::Cancel) {
+                    ctx.saved = false;
+                    PostQuitMessage(0);
+                } else {
+                    InvalidateRect(hwnd, ptr::null(), 0);
+                }
+                return 0;
+            }
+            if ctx.bar.listening.is_some() {
+                if let Some(key_name) = vk_to_key_name(vk) {
+                    let ctrl = GetKeyState(VK_CONTROL as i32) < 0;
+                    let alt = GetKeyState(VK_MENU as i32) < 0;
+                    let shift = GetKeyState(VK_SHIFT as i32) < 0;
+                    let combo = SettingsBarState::format_hotkey(ctrl, alt, shift, key_name);
+                    if ctx.bar.record_hotkey(ctx.cfg, &combo) {
+                        InvalidateRect(hwnd, ptr::null(), 0);
+                    }
+                }
                 return 0;
             }
             if vk == VK_RETURN {
-                commit_and_close(ctx);
+                if ctx.bar.handle_enter() == Some(SettingsOutcome::Save) {
+                    ctx.saved = true;
+                    PostQuitMessage(0);
+                }
                 return 0;
             }
-            DefWindowProcW(hwnd, msg, wparam, lparam)
+            if vk == VK_LEFT {
+                ctx.bar.step_mode(ctx.cfg, -1);
+                InvalidateRect(hwnd, ptr::null(), 0);
+                return 0;
+            }
+            if vk == VK_RIGHT {
+                ctx.bar.step_mode(ctx.cfg, 1);
+                InvalidateRect(hwnd, ptr::null(), 0);
+                return 0;
+            }
+            if (0x31..=0x33).contains(&vk) && ctx.bar.select_mode_digit(ctx.cfg, (vk - 0x30) as u8) {
+                InvalidateRect(hwnd, ptr::null(), 0);
+                return 0;
+            }
+            0
         }
         WM_CLOSE => {
             ctx.saved = false;
@@ -461,256 +348,117 @@ unsafe extern "system" fn settings_wnd_proc(
     }
 }
 
-/// Opens a compact Theme-v2-styled native Win32 Settings window; returns `Ok(true)` if saved.
+/// Opens the borderless Floating Minimal Settings Bar; returns `Ok(true)` if saved.
 pub fn run_settings_dialog(cfg: &mut AppConfig) -> Result<bool, i32> {
-    // SAFETY: Standard Win32 window + GDI resource lifecycle; every handle is freed before return.
+    run_bar_dialog(cfg, BarVariant::FullSettings)
+}
+
+/// Opens the ultra-compact 3-group Mode Picker Bar (`theme-gui.md`); returns `Ok(Some(mode))` on OK.
+pub fn run_mode_picker(cfg: &mut AppConfig) -> Result<Option<DefaultCaptureMode>, i32> {
+    let ok = run_bar_dialog(cfg, BarVariant::CompactMode)?;
+    Ok(if ok { Some(cfg.default_mode) } else { None })
+}
+
+fn run_bar_dialog(cfg: &mut AppConfig, variant: BarVariant) -> Result<bool, i32> {
+    let monitors = enumerate_monitors();
+    let dpi_scale = monitors
+        .iter()
+        .find(|m| m.primary)
+        .or_else(|| monitors.first())
+        .map(|m| (m.scale_milli as f32) / 1000.0)
+        .unwrap_or(1.0)
+        .clamp(1.0, 4.0);
+
+    let (w, h) = SettingsBarState::physical_size_for(variant, dpi_scale);
+
+    // SAFETY: Standard Win32 borderless window lifecycle; fonts, window, and class are freed on exit.
     unsafe {
         let hinstance: HINSTANCE = GetModuleHandleW(ptr::null());
-        let br_bg = CreateSolidBrush(COL_BG);
-        let br_input = CreateSolidBrush(COL_INPUT_BG);
-        let br_btn = CreateSolidBrush(COL_BTN_BG);
-        let br_orange = CreateSolidBrush(COL_ORANGE);
-        let br_orange_dark = CreateSolidBrush(COL_ORANGE_DARK);
-        let pen_border = CreatePen(PS_SOLID, 1, COL_BORDER);
-        let pen_divider = CreatePen(PS_SOLID, 1, COL_DIVIDER);
-        let pen_orange = CreatePen(PS_SOLID, 1, COL_ORANGE);
-
-        let font_name = to_wide("Segoe UI");
-        let font_body = CreateFontW(-14, 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, font_name.as_ptr());
-        let font_bold = CreateFontW(-13, 0, 0, 0, 600, 0, 0, 0, 1, 0, 0, 5, 0, font_name.as_ptr());
-        let font_title =
-            CreateFontW(-18, 0, 0, 0, 700, 0, 0, 0, 1, 0, 0, 5, 0, font_name.as_ptr());
-
         let wc = WNDCLASSW {
             style: 0,
-            lpfnWndProc: Some(settings_wnd_proc),
+            lpfnWndProc: Some(bar_wnd_proc),
             cbClsExtra: 0,
             cbWndExtra: 0,
             hInstance: hinstance,
             hIcon: ptr::null_mut(),
             hCursor: LoadCursorW(ptr::null_mut(), IDC_ARROW),
-            hbrBackground: br_bg,
+            hbrBackground: ptr::null_mut(),
             lpszMenuName: ptr::null(),
             lpszClassName: SETTINGS_CLASS_W.as_ptr(),
         };
         RegisterClassW(&wc);
 
-        let init_lang = cfg.language;
-        let mut ctx = SettingsCtx {
+        let font_name: [u16; 9] = [
+            b'S' as u16,
+            b'e' as u16,
+            b'g' as u16,
+            b'o' as u16,
+            b'e' as u16,
+            b' ' as u16,
+            b'U' as u16,
+            b'I' as u16,
+            0,
+        ];
+        let font_h = -((13.0 * dpi_scale + 0.5) as i32);
+        let font_reg = CreateFontW(font_h, 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, font_name.as_ptr());
+        let font_bold =
+            CreateFontW(font_h, 0, 0, 0, 600, 0, 0, 0, 1, 0, 0, 5, 0, font_name.as_ptr());
+
+        let mut ctx = BarCtx {
             cfg,
+            bar: SettingsBarState::for_variant(variant),
             saved: false,
-            lang: init_lang,
-            br_bg,
-            br_input,
-            br_btn,
-            br_orange,
-            br_orange_dark,
-            pen_border,
-            pen_divider,
-            pen_orange,
-            font_body,
+            dpi_scale,
+            w,
+            h,
+            buf: vec![0xFF18_1A1Fu32; (w as usize) * (h as usize)],
+            font_reg,
             font_bold,
-            font_title,
-            lbl_subtitle: ptr::null_mut(),
-            lbl_mode: ptr::null_mut(),
-            lbl_lang: ptr::null_mut(),
-            lbl_hk_title: ptr::null_mut(),
-            lbl_hk_region: ptr::null_mut(),
-            lbl_hk_full: ptr::null_mut(),
-            lbl_hk_window: ptr::null_mut(),
-            cb_mode: ptr::null_mut(),
-            cb_lang: ptr::null_mut(),
-            ed_hk_region: ptr::null_mut(),
-            ed_hk_full: ptr::null_mut(),
-            ed_hk_window: ptr::null_mut(),
-            btn_save: ptr::null_mut(),
-            btn_cancel: ptr::null_mut(),
         };
 
-        let sx = (GetSystemMetrics(SM_CXSCREEN) - WIN_W).max(0) / 2;
-        let sy = (GetSystemMetrics(SM_CYSCREEN) - WIN_H).max(0) / 2;
-        let title = to_wide("RustShot Settings");
+        let sx = (GetSystemMetrics(SM_CXSCREEN) - w as i32).max(0) / 2;
+        let sy = (GetSystemMetrics(SM_CYSCREEN) - h as i32).max(0) / 2;
+        let empty = [0u16; 1];
 
         let hwnd = CreateWindowExW(
-            0,
+            WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
             SETTINGS_CLASS_W.as_ptr(),
-            title.as_ptr(),
-            WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_VISIBLE,
+            empty.as_ptr(),
+            WS_POPUP | WS_VISIBLE,
             sx,
             sy,
-            WIN_W,
-            WIN_H,
+            w as i32,
+            h as i32,
             ptr::null_mut(),
             ptr::null_mut(),
             hinstance,
-            (&mut ctx as *mut SettingsCtx<'_>).cast::<c_void>(),
+            (&mut ctx as *mut BarCtx<'_>).cast::<c_void>(),
         );
         if hwnd.is_null() {
-            UnregisterClassW(SETTINGS_CLASS_W.as_ptr(), hinstance);
-            for obj in [
-                br_bg,
-                br_input,
-                br_btn,
-                br_orange,
-                br_orange_dark,
-                pen_border,
-                pen_divider,
-                pen_orange,
-                font_body,
-                font_bold,
-                font_title,
-            ] {
-                if !obj.is_null() {
-                    DeleteObject(obj);
-                }
+            if !font_reg.is_null() {
+                DeleteObject(font_reg);
             }
+            if !font_bold.is_null() {
+                DeleteObject(font_bold);
+            }
+            UnregisterClassW(SETTINGS_CLASS_W.as_ptr(), hinstance);
             return Err(err::ERR_CAPTURE_FAILED);
         }
 
-        enable_dark_titlebar(hwnd);
-
-        let cls_static = to_wide("STATIC");
-        let cls_combo = to_wide("COMBOBOX");
-        let cls_edit = to_wide("EDIT");
-        let cls_btn = to_wide("BUTTON");
-        let empty = [0u16; 1];
-
-        let mk_ctrl = |cls: &[u16],
-                       style: u32,
-                       x: i32,
-                       y: i32,
-                       w: i32,
-                       h: i32,
-                       id: isize,
-                       font: HFONT|
-         -> HWND {
-            let c = CreateWindowExW(
-                0,
-                cls.as_ptr(),
-                empty.as_ptr(),
-                WS_CHILD | WS_VISIBLE | style,
-                x,
-                y,
-                w,
-                h,
-                hwnd,
-                id as *mut c_void,
-                hinstance,
-                ptr::null(),
-            );
-            if !c.is_null() && !font.is_null() {
-                SendMessageW(c, WM_SETFONT, font as WPARAM, 1);
+        // Apply crisp rounded window region (`radius = 12px * dpi_scale`).
+        let corner = (24.0 * dpi_scale + 0.5) as i32;
+        let rgn = CreateRoundRectRgn(0, 0, w as i32 + 1, h as i32 + 1, corner, corner);
+        if !rgn.is_null() {
+            // Ownership of `rgn` transfers to Windows upon success.
+            if SetWindowRgn(hwnd, rgn, 1) == 0 {
+                DeleteObject(rgn);
             }
-            c
-        };
-
-        ctx.lbl_subtitle = mk_ctrl(&cls_static, 0, 34, 32, 340, 18, 0, font_body);
-
-        ctx.lbl_mode = mk_ctrl(&cls_static, 0, 22, 74, 155, 22, 0, font_body);
-        ctx.cb_mode = mk_ctrl(
-            &cls_combo,
-            CBS_DROPDOWNLIST | WS_TABSTOP,
-            184,
-            70,
-            224,
-            140,
-            ID_CB_MODE,
-            font_body,
-        );
-
-        ctx.lbl_lang = mk_ctrl(&cls_static, 0, 22, 110, 155, 22, 0, font_body);
-        ctx.cb_lang = mk_ctrl(
-            &cls_combo,
-            CBS_DROPDOWNLIST | WS_TABSTOP,
-            184,
-            106,
-            224,
-            120,
-            ID_CB_LANG,
-            font_body,
-        );
-
-        ctx.lbl_hk_title = mk_ctrl(&cls_static, 0, 22, 156, 360, 18, 0, font_bold);
-
-        ctx.lbl_hk_region = mk_ctrl(&cls_static, 0, 22, 184, 155, 20, 0, font_body);
-        ctx.ed_hk_region = mk_ctrl(
-            &cls_edit,
-            ES_AUTOHSCROLL | WS_TABSTOP,
-            190,
-            184,
-            212,
-            18,
-            ID_ED_HK_REGION,
-            font_body,
-        );
-
-        ctx.lbl_hk_full = mk_ctrl(&cls_static, 0, 22, 216, 155, 20, 0, font_body);
-        ctx.ed_hk_full = mk_ctrl(
-            &cls_edit,
-            ES_AUTOHSCROLL | WS_TABSTOP,
-            190,
-            216,
-            212,
-            18,
-            ID_ED_HK_FULL,
-            font_body,
-        );
-
-        ctx.lbl_hk_window = mk_ctrl(&cls_static, 0, 22, 248, 155, 20, 0, font_body);
-        ctx.ed_hk_window = mk_ctrl(
-            &cls_edit,
-            ES_AUTOHSCROLL | WS_TABSTOP,
-            190,
-            248,
-            212,
-            18,
-            ID_ED_HK_WINDOW,
-            font_body,
-        );
-
-        ctx.btn_cancel = mk_ctrl(
-            &cls_btn,
-            BS_OWNERDRAW | WS_TABSTOP,
-            224,
-            286,
-            88,
-            32,
-            ID_BTN_CANCEL,
-            font_body,
-        );
-        ctx.btn_save = mk_ctrl(
-            &cls_btn,
-            BS_OWNERDRAW | WS_TABSTOP,
-            320,
-            286,
-            88,
-            32,
-            ID_BTN_SAVE,
-            font_bold,
-        );
-
-        add_cb_item(ctx.cb_lang, "English");
-        add_cb_item(ctx.cb_lang, "Tiếng Việt");
-        let lang_idx = match ctx.cfg.language {
-            Language::En => 0,
-            Language::Vi => 1,
-        };
-        SendMessageW(ctx.cb_lang, CB_SETCURSEL, lang_idx, 0);
-
-        apply_language_labels(hwnd, &mut ctx, init_lang);
-        let mode_idx = match ctx.cfg.default_mode {
-            DefaultCaptureMode::Region => 0,
-            DefaultCaptureMode::Fullscreen => 1,
-            DefaultCaptureMode::Window => 2,
-        };
-        SendMessageW(ctx.cb_mode, CB_SETCURSEL, mode_idx, 0);
-
-        set_text(ctx.ed_hk_region, &ctx.cfg.hotkey_region);
-        set_text(ctx.ed_hk_full, &ctx.cfg.hotkey_full);
-        set_text(ctx.ed_hk_window, &ctx.cfg.hotkey_window);
+        }
 
         ShowWindow(hwnd, SW_SHOW);
         SetForegroundWindow(hwnd);
+        SetFocus(hwnd);
+        InvalidateRect(hwnd, ptr::null(), 0);
 
         let mut msg: MSG = core::mem::zeroed();
         while GetMessageW(&mut msg, ptr::null_mut(), 0, 0) > 0 {
@@ -720,22 +468,11 @@ pub fn run_settings_dialog(cfg: &mut AppConfig) -> Result<bool, i32> {
 
         DestroyWindow(hwnd);
         UnregisterClassW(SETTINGS_CLASS_W.as_ptr(), hinstance);
-        for obj in [
-            br_bg,
-            br_input,
-            br_btn,
-            br_orange,
-            br_orange_dark,
-            pen_border,
-            pen_divider,
-            pen_orange,
-            font_body,
-            font_bold,
-            font_title,
-        ] {
-            if !obj.is_null() {
-                DeleteObject(obj);
-            }
+        if !font_reg.is_null() {
+            DeleteObject(font_reg);
+        }
+        if !font_bold.is_null() {
+            DeleteObject(font_bold);
         }
 
         Ok(ctx.saved)

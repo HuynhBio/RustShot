@@ -128,7 +128,7 @@ pub fn parse_args<S: AsRef<str>>(args: &[S]) -> Result<CliOptions, CliError> {
             "-v" | "--version" => {
                 show_version = true;
             }
-            "gui" if command.is_none() => {
+            "gui" | "--gui" if command.is_none() => {
                 command = Some(Command::Gui);
             }
             "full" if command.is_none() => {
@@ -224,6 +224,7 @@ mod tests {
         assert_eq!(parse_args(&["--setting"]).unwrap().command, Command::Settings);
         assert_eq!(parse_args(&["--settings"]).unwrap().command, Command::Settings);
         assert_eq!(parse_args(&["setting"]).unwrap().command, Command::Settings);
+        assert_eq!(parse_args(&["--gui"]).unwrap().command, Command::Gui);
     }
 
     #[test]

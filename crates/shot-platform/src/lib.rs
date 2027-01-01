@@ -7,7 +7,7 @@ extern crate alloc;
 
 use alloc::string::String;
 use alloc::vec::Vec;
-use shot_core::{AppConfig, AppState, OverlayAction, RawImage, Rect};
+use shot_core::{AppConfig, AppState, DefaultCaptureMode, OverlayAction, RawImage, Rect};
 
 #[cfg(windows)]
 pub mod win32;
@@ -62,6 +62,11 @@ pub trait PlatformBackend {
 
     /// Opens a compact native Settings dialog; returns `Ok(true)` if user saved changes.
     fn run_settings_dialog(&self, _cfg: &mut AppConfig) -> Result<bool, i32> {
+        Err(shot_core::err::ERR_UNSUPPORTED)
+    }
+
+    /// Opens the ultra-compact 3-group Mode Picker Bar (`theme-gui.md`); returns `Ok(Some(mode))` on OK.
+    fn run_mode_picker(&self, _cfg: &mut AppConfig) -> Result<Option<DefaultCaptureMode>, i32> {
         Err(shot_core::err::ERR_UNSUPPORTED)
     }
 }

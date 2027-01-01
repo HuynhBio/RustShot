@@ -17,7 +17,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::ffi::{c_char, c_int, c_long};
 use core::ptr;
-use shot_core::{err, AppConfig, AppState, OverlayAction, RawImage, Rect};
+use shot_core::{err, AppConfig, AppState, DefaultCaptureMode, OverlayAction, RawImage, Rect};
 
 use crate::PlatformBackend;
 
@@ -267,6 +267,10 @@ impl PlatformBackend for LinuxBackend {
 
     fn run_settings_dialog(&self, cfg: &mut AppConfig) -> Result<bool, i32> {
         settings::run_settings_dialog(cfg)
+    }
+
+    fn run_mode_picker(&self, cfg: &mut AppConfig) -> Result<Option<DefaultCaptureMode>, i32> {
+        settings::run_mode_picker(cfg)
     }
 }
 
