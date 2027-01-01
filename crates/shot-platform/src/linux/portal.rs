@@ -578,7 +578,6 @@ pub fn capture_area_silent(region: Rect) -> Result<RawImage, i32> {
             let w_v: i32 = region.w as i32;
             let h_v: i32 = region.h as i32;
             let false_v: u32 = 0;
-            let true_v: u32 = 1;
             let fname_ptr: *const c_char = tmp_path.as_ptr().cast::<c_char>();
 
             let _ = iter_append_basic(&mut it, DBUS_TYPE_INT32, (&x_v as *const i32).cast::<c_void>());
@@ -586,11 +585,12 @@ pub fn capture_area_silent(region: Rect) -> Result<RawImage, i32> {
             let _ = iter_append_basic(&mut it, DBUS_TYPE_INT32, (&w_v as *const i32).cast::<c_void>());
             let _ = iter_append_basic(&mut it, DBUS_TYPE_INT32, (&h_v as *const i32).cast::<c_void>());
             if is_cinnamon {
-                // Cinnamon `ScreenshotArea(i x, i y, i w, i h, b include_cursor, s filename, b flash)`
+                // Pass `false` for both boolean flags (`iiiibsb`) so Cinnamon's white flash animation
+                // is guaranteed disabled across all Cinnamon versions.
                 let _ = iter_append_basic(
                     &mut it,
                     DBUS_TYPE_BOOLEAN,
-                    (&true_v as *const u32).cast::<c_void>(),
+                    (&false_v as *const u32).cast::<c_void>(),
                 );
                 let _ = iter_append_basic(
                     &mut it,

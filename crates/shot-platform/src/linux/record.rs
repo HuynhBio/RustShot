@@ -585,8 +585,11 @@ pub fn run_recording_session(
     // Start in `Idle` (Ready) so the user can choose `MP4` or `GIF` before starting capture.
     let mut session = RecordSessionState::idle(initial_format);
     let mut enc: Option<LinuxEncoder> = None;
+    let mut last_frame_elapsed_us: u64 = 0;
 
-    let start_enc = |session: &mut RecordSessionState, enc: &mut Option<LinuxEncoder>| {
+    let start_enc = |session: &mut RecordSessionState,
+                     enc: &mut Option<LinuxEncoder>,
+                     last_frame_elapsed_us: &mut u64| {
         let want_fmt = session.format;
         let use_fps = if fps > 0 && want_fmt == RecordFormat::Mp4 {
             fps
@@ -604,6 +607,7 @@ pub fn run_recording_session(
         let actual = e.actual_format();
         session.format = actual;
         session.start_recording(monotonic_micros(), if actual == want_fmt { use_fps } else { 0 });
+        *last_frame_elapsed_us = 0;
         if let Ok(first) = capture_record_frame(region, on_wayland) {
             e.push_frame(&first.pixels, session.gif_delay_cs(), output_base_no_ext, region);
             session.format = e.actual_format();
@@ -747,7 +751,32 @@ pub fn run_recording_session(
                 if let (Ok(frame), Some(ref mut e)) =
                     (capture_record_frame(region, on_wayland), &mut enc)
                 {
-                    e.push_frame(&frame.pixels, session.gif_delay_cs(), output_base_no_ext, region);
+                    let dt_us = session.elapsed_us.saturating_sub(last_frame_elapsed_us);
+                    last_frame_elapsed_us = session.elapsed_us;
+                    match e.actual_format() {
+                        RecordFormat::Mp4 => {
+                            // Emit exact CFR frame count matching real wall-clock elapsed time
+                            // so MP4 playback speed & A/V sync stay 1.0x even when D-Bus capture
+                            // takes > 1 frame interval.
+                            let interval = session.frame_interval_us().max(1);
+                            let repeats = ((dt_us + interval / 2) / interval).clamp(1, 30);
+                            for _ in 0..repeats {
+                                e.push_frame(
+                                    &frame.pixels,
+                                    session.gif_delay_cs(),
+                                    output_base_no_ext,
+                                    region,
+                                );
+                                if e.actual_format() != RecordFormat::Mp4 {
+                                    break;
+                                }
+                            }
+                        }
+                        RecordFormat::Gif => {
+                            let delay_cs = ((dt_us + 5_000) / 10_000).clamp(2, 500) as u16;
+                            e.push_frame(&frame.pixels, delay_cs, output_base_no_ext, region);
+                        }
+                    }
                     session.format = e.actual_format();
                 }
                 needs_redraw = true;
@@ -776,7 +805,7 @@ pub fn run_recording_session(
                                     session.toggle_format();
                                     if session.phase != RecordPhase::Idle {
                                         enc = None;
-                                        start_enc(&mut session, &mut enc);
+                                        start_enc(&mut session, &mut enc, &mut last_frame_elapsed_us);
                                     }
                                     needs_redraw = true;
                                 }
@@ -794,7 +823,7 @@ pub fn run_recording_session(
                                 }
                                 RecBarHit::PauseResume => {
                                     if session.phase == RecordPhase::Idle {
-                                        start_enc(&mut session, &mut enc);
+                                        start_enc(&mut session, &mut enc, &mut last_frame_elapsed_us);
                                     } else {
                                         session.toggle_pause(monotonic_micros());
                                     }
@@ -817,7 +846,7 @@ pub fn run_recording_session(
                         } else if session.phase == RecordPhase::Idle
                             && (sym == XK_RETURN || sym == XK_SPACE)
                         {
-                            start_enc(&mut session, &mut enc);
+                            start_enc(&mut session, &mut enc, &mut last_frame_elapsed_us);
                             needs_redraw = true;
                         }
                     }
