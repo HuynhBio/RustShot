@@ -47,10 +47,45 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 cd "$REPO_ROOT"
 
-step() { printf "\n==> %s\n" "$1"; }
-ok()   { printf "  [OK] %s\n" "$1"; }
-warn() { printf "  [WARN] %s\n" "$1"; }
-fail() { printf "  [FAIL] %s\n" "$1" >&2; exit 1; }
+if [[ -t 1 && -z "${NO_COLOR:-}" ]]; then
+    C_RESET=$'\033[0m'
+    C_CYAN=$'\033[1;36m'
+    C_GREEN=$'\033[1;32m'
+    C_WARN_BADGE=$'\033[1;43;30m'
+    C_YELLOW=$'\033[1;33m'
+    C_FAIL_BADGE=$'\033[1;41;97m'
+    C_RED=$'\033[1;31m'
+else
+    C_RESET=""
+    C_CYAN=""
+    C_GREEN=""
+    C_WARN_BADGE=""
+    C_YELLOW=""
+    C_FAIL_BADGE=""
+    C_RED=""
+fi
+
+MISSING_DEPS=()
+
+step() { printf "\n%s==> %s%s\n" "$C_CYAN" "$1" "$C_RESET"; }
+ok()   { printf "  %s[OK]%s %s\n" "$C_GREEN" "$C_RESET" "$1"; }
+warn() { printf "  %s WARN %s %s%s%s\n" "$C_WARN_BADGE" "$C_RESET" "$C_YELLOW" "$1" "$C_RESET"; }
+warn_dep() {
+    MISSING_DEPS+=("$1")
+    warn "$1"
+}
+fail() { printf "  %s FAIL %s %s%s%s\n" "$C_FAIL_BADGE" "$C_RESET" "$C_RED" "$1" "$C_RESET" >&2; exit 1; }
+
+print_missing_deps_summary() {
+    if [[ "${#MISSING_DEPS[@]}" -gt 0 ]]; then
+        printf "\n%s============================================================%s\n" "$C_YELLOW" "$C_RESET"
+        printf "%s MISSING OPTIONAL DEPENDENCIES (%d) %s\n" "$C_WARN_BADGE" "${#MISSING_DEPS[@]}" "$C_RESET"
+        for item in "${MISSING_DEPS[@]}"; do
+            printf "  %s- %s%s\n" "$C_YELLOW" "$item" "$C_RESET"
+        done
+        printf "%s============================================================%s\n" "$C_YELLOW" "$C_RESET"
+    fi
+}
 
 step "1. Checking Rust toolchain & C linker"
 command -v rustc >/dev/null 2>&1 || fail "rustc not found. Install Rust via https://rustup.rs"
@@ -93,7 +128,7 @@ check_lib() {
     if [[ -n "$LDCONFIG_CACHE" ]] && grep -Fq "$lib" <<< "$LDCONFIG_CACHE"; then
         ok "$lib ($role)"
     else
-        warn "$lib not detected via ldconfig ($role — optional depending on desktop session)"
+        warn_dep "$lib not detected via ldconfig ($role — optional depending on desktop session)"
     fi
 }
 check_lib "libpng16.so"         "PNG encoding"
@@ -109,20 +144,20 @@ if command -v ffmpeg >/dev/null 2>&1; then
     if grep -Fq "libx264" <<< "$FFMPEG_ENC"; then
         ok "ffmpeg + libx264 (MP4 screen recording & audio muxing)"
     else
-        warn "ffmpeg found, but libx264 encoder missing (MP4 recording will fall back to built-in GIF)"
+        warn_dep "ffmpeg found, but libx264 encoder missing (MP4 recording will fall back to built-in GIF)"
     fi
 else
-    warn "ffmpeg not found (MP4 recording will fall back to built-in GIF; install 'ffmpeg' for MP4)"
+    warn_dep "ffmpeg not found (MP4 recording will fall back to built-in GIF; install 'ffmpeg' for MP4)"
 fi
 
 if command -v gst-launch-1.0 >/dev/null 2>&1; then
     if command -v gst-inspect-1.0 >/dev/null 2>&1 && gst-inspect-1.0 pipewiresrc >/dev/null 2>&1; then
         ok "gst-launch-1.0 + pipewiresrc (Wayland zero-flash ScreenCast recording)"
     else
-        warn "gst-launch-1.0 found, but 'pipewiresrc' plugin missing (install gstreamer-pipewire for Wayland recording)"
+        warn_dep "gst-launch-1.0 found, but 'pipewiresrc' plugin missing (install gstreamer-pipewire for Wayland recording)"
     fi
 else
-    warn "gst-launch-1.0 not found (optional: needed for PipeWire Wayland ScreenCast recording)"
+    warn_dep "gst-launch-1.0 not found (optional: needed for PipeWire Wayland ScreenCast recording)"
 fi
 
 step "3. Verifying Zero-Bloat dependency policy (AGENTS.md)"
@@ -143,6 +178,7 @@ done
 ok "Zero forbidden crates found in workspace Cargo.toml files"
 
 if [[ "$CHECK_ONLY" -eq 1 ]]; then
+    print_missing_deps_summary
     step "Check-only mode complete. Environment is ready."
     exit 0
 fi
@@ -203,4 +239,5 @@ if [[ "$PROFILE" == "release-min" ]]; then
     fi
     ok "KPI Gate passed (${KB} KB <= ${MAX_SIZE_KB} KB)"
 fi
+print_missing_deps_summary
 
