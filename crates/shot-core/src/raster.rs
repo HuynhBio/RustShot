@@ -456,17 +456,18 @@ fn render_one_band(scratch: &mut [u32], band: Rect, ann: &Annotation, store: &An
             draw_arrow(scratch, band, ann.p1, ann.p2, ann.thickness, ann.color | 0xFF00_0000);
         }
         ToolKind::Marker => {
-            // Semi-transparent highlighter stroke (alpha = 0x68).
-            let marker_color = (ann.color & 0x00FF_FFFF) | 0x6800_0000;
-            let width = (ann.thickness.saturating_mul(3)).max(12);
-            draw_thick_line(
+            // Single-pass SDF capsule blend (~35% alpha) so each pixel is blended exactly once,
+            // keeping underlying text and content clearly visible without overdraw opacity buildup.
+            let marker_color = (ann.color & 0x00FF_FFFF) | 0x5A00_0000;
+            let width = (ann.thickness.saturating_mul(3)).max(12) as f32;
+            draw_capsule_aa(
                 scratch,
                 band,
-                ann.p1.0 as i32,
-                ann.p1.1 as i32,
-                ann.p2.0 as i32,
-                ann.p2.1 as i32,
-                width,
+                ann.p1.0 as f32 + 0.5,
+                ann.p1.1 as f32 + 0.5,
+                ann.p2.0 as f32 + 0.5,
+                ann.p2.1 as f32 + 0.5,
+                width * 0.5,
                 marker_color,
             );
         }
@@ -893,10 +894,19 @@ mod tests {
 
         let band = Rect::new(0, 0, 100, 100);
         let mut buf = vec![0xFFFF_FFFFu32; 100 * 100];
+        // Dark "text" pixel under the marker stroke at (25, 10).
+        buf[10 * 100 + 25] = 0xFF10_1010;
         render_annotations_band(&mut buf, band, &store);
 
-        // Marker blended yellow over white -> blue channel lowered, red/green remain 255.
-        assert_ne!(buf[10 * 100 + 20], 0xFFFF_FFFF);
+        // Marker blended yellow over white once -> blue channel lowered (~165), still translucent.
+        let bg_px = buf[10 * 100 + 20];
+        assert_ne!(bg_px, 0xFFFF_FFFF);
+        assert!((bg_px & 0xFF) > 120, "marker must remain translucent, got {bg_px:#010X}");
+        // Dark content beneath the marker must remain visibly darker than white background.
+        let fg_px = buf[10 * 100 + 25];
+        let bg_r = (bg_px >> 16) & 0xFF;
+        let fg_r = (fg_px >> 16) & 0xFF;
+        assert!(fg_r + 100 < bg_r, "content under marker was obscured: fg={fg_px:#010X}, bg={bg_px:#010X}");
         // Counter circle center area has red or white pixels.
         assert!(buf[60 * 100 + 60] == 0xFFFF_0000 || buf[60 * 100 + 60] == 0xFFFF_FFFF);
         // Text bitmap painted solid blue.

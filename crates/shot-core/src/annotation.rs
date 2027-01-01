@@ -302,6 +302,14 @@ impl AnnotationStore {
                 // Include 32px headroom above the box for the live Font/Size/B/I/Color pill.
                 Rect::new(ann.p1.0 as i32 - 8, ann.p1.1 as i32 - 32, w + 28, h + 44)
             }
+            ToolKind::Marker => {
+                let m_pad = ((ann.thickness as i32 * 3).max(12) / 2) + 4;
+                let x1 = (ann.p1.0 as i32).min(ann.p2.0 as i32) - m_pad;
+                let y1 = (ann.p1.1 as i32).min(ann.p2.1 as i32) - m_pad;
+                let x2 = (ann.p1.0 as i32).max(ann.p2.0 as i32) + m_pad;
+                let y2 = (ann.p1.1 as i32).max(ann.p2.1 as i32) + m_pad;
+                Rect::new(x1, y1, (x2 - x1 + 1).max(1) as u32, (y2 - y1 + 1).max(1) as u32)
+            }
             _ => {
                 let x1 = (ann.p1.0 as i32).min(ann.p2.0 as i32) - pad;
                 let y1 = (ann.p1.1 as i32).min(ann.p2.1 as i32) - pad;
