@@ -142,8 +142,18 @@ fn read_all_file_cstr(path_nul: &[u8]) -> Result<Vec<u8>, i32> {
     }
 }
 
-/// Captures the full Wayland desktop via `org.freedesktop.portal.Screenshot`.
+/// Captures the full Wayland desktop via `org.freedesktop.portal.Screenshot` (non-interactive).
 pub fn capture_portal(_screen_index: Option<usize>) -> Result<RawImage, i32> {
+    capture_portal_ex(false)
+}
+
+/// Opens the compositor's native `xdg-desktop-portal` interactive Screenshot picker so the user
+/// can select any native Wayland window (Cinnamon, GNOME, KDE, wlroots).
+pub fn capture_portal_interactive() -> Result<RawImage, i32> {
+    capture_portal_ex(true)
+}
+
+fn capture_portal_ex(interactive: bool) -> Result<RawImage, i32> {
     let dbus = DynLib::open_any(&[b"libdbus-1.so.3\0", b"libdbus-1.so\0"])?;
 
     // SAFETY: Standard `libdbus-1.so.3` C ABI; every message, error, match rule, and connection
@@ -250,11 +260,11 @@ pub fn capture_portal(_screen_index: Option<usize>) -> Result<RawImage, i32> {
                         &mut var_iter,
                     ) != 0
                     {
-                        let false_val: u32 = 0;
+                        let flag_val: u32 = if interactive && key == b"interactive\0" { 1 } else { 0 };
                         let _ = iter_append_basic(
                             &mut var_iter,
                             DBUS_TYPE_BOOLEAN,
-                            (&false_val as *const u32).cast::<c_void>(),
+                            (&flag_val as *const u32).cast::<c_void>(),
                         );
                         let _ = iter_close_container(&mut entry_iter, &mut var_iter);
                     }
@@ -293,10 +303,11 @@ pub fn capture_portal(_screen_index: Option<usize>) -> Result<RawImage, i32> {
             return Err(err::ERR_UNSUPPORTED);
         }
 
-        // Wait up to 15 seconds for `org.freedesktop.portal.Request.Response`.
+        // Wait up to 30 seconds for `org.freedesktop.portal.Request.Response`.
         let mut uri_bytes: Option<Vec<u8>> = None;
-        let mut failed = false;
-        for _ in 0..60 {
+        let mut cancelled = false;
+        let wait_ticks = if interactive { 120 } else { 60 };
+        for _ in 0..wait_ticks {
             if conn_rw(conn, 250) == 0 {
                 break;
             }
@@ -318,7 +329,7 @@ pub fn capture_portal(_screen_index: Option<usize>) -> Result<RawImage, i32> {
                         let mut code: u32 = 1;
                         iter_get_basic(&mut s_iter, (&mut code as *mut u32).cast::<c_void>());
                         if code != 0 {
-                            failed = true;
+                            cancelled = true;
                         } else if iter_next(&mut s_iter) != 0
                             && iter_get_type(&mut s_iter) == DBUS_TYPE_ARRAY
                         {
@@ -360,7 +371,7 @@ pub fn capture_portal(_screen_index: Option<usize>) -> Result<RawImage, i32> {
                 }
                 msg_unref(incoming);
             }
-            if uri_bytes.is_some() || failed {
+            if uri_bytes.is_some() || cancelled {
                 break;
             }
         }
@@ -368,6 +379,9 @@ pub fn capture_portal(_screen_index: Option<usize>) -> Result<RawImage, i32> {
         bus_remove_match(conn, match_rule.as_ptr().cast::<c_char>(), ptr::null_mut());
         conn_unref(conn);
 
+        if cancelled {
+            return Err(err::ERR_CANCELLED);
+        }
         let uri = uri_bytes.ok_or(err::ERR_CAPTURE_FAILED)?;
         let path_nul = decode_file_uri(&uri).ok_or(err::ERR_CAPTURE_FAILED)?;
         let png_data = read_all_file_cstr(&path_nul)?;

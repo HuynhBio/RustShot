@@ -61,6 +61,12 @@ pub trait PlatformBackend {
         None
     }
 
+    /// Captures a single window directly via compositor/portal interactive picker when supported
+    /// (e.g. Linux Wayland where clients cannot enumerate native Wayland window geometries).
+    fn capture_window_direct(&mut self) -> Result<Option<RawImage>, i32> {
+        Ok(None)
+    }
+
     /// Opens a compact native Settings dialog; returns `Ok(true)` if user saved changes.
     fn run_settings_dialog(&self, _cfg: &mut AppConfig) -> Result<bool, i32> {
         Err(shot_core::err::ERR_UNSUPPORTED)

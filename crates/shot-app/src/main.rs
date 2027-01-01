@@ -485,6 +485,14 @@ fn run() -> i32 {
             }
         }
         Command::Window => {
+            match backend.capture_window_direct() {
+                Ok(Some(img)) => {
+                    let full = img.full_rect();
+                    return export_capture(&backend, img, full, &opts, &cfg, false);
+                }
+                Err(code) if code == shot_core::err::ERR_CANCELLED => return 0,
+                Ok(None) | Err(_) => {}
+            }
             let active = backend.active_window_rect();
             let img = match backend.capture_screen(None) {
                 Ok(i) => i,

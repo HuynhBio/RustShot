@@ -36,6 +36,7 @@ pub mod err {
     pub const ERR_SCREEN_NOT_FOUND: i32 = -7;
     pub const ERR_LIBRARY_LOAD: i32 = -8;
     pub const ERR_ALLOC_FAILED: i32 = -9;
+    pub const ERR_CANCELLED: i32 = -10;
 }
 
 /// Axis-aligned rectangle supporting negative and positive virtual-desktop coordinates.

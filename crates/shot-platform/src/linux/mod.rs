@@ -267,6 +267,17 @@ impl PlatformBackend for LinuxBackend {
         None
     }
 
+    fn capture_window_direct(&mut self) -> Result<Option<RawImage>, i32> {
+        if has_env(b"WAYLAND_DISPLAY\0") {
+            match portal::capture_portal_interactive() {
+                Ok(img) => return Ok(Some(img)),
+                Err(code) if code == err::ERR_CANCELLED => return Err(err::ERR_CANCELLED),
+                Err(_) => {}
+            }
+        }
+        Ok(None)
+    }
+
     fn run_settings_dialog(&self, cfg: &mut AppConfig) -> Result<bool, i32> {
         settings::run_settings_dialog(cfg)
     }

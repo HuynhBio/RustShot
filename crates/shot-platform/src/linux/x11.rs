@@ -417,6 +417,21 @@ type XTranslateCoordinatesFn = unsafe extern "C" fn(
     *mut c_ulong,
 ) -> c_int;
 type XGetInputFocusFn = unsafe extern "C" fn(*mut c_void, *mut c_ulong, *mut c_int) -> c_int;
+type XInternAtomFn = unsafe extern "C" fn(*mut c_void, *const c_char, c_int) -> c_ulong;
+type XGetWindowPropertyFn = unsafe extern "C" fn(
+    *mut c_void,
+    c_ulong,
+    c_ulong,
+    c_long,
+    c_long,
+    c_int,
+    c_ulong,
+    *mut c_ulong,
+    *mut c_int,
+    *mut c_ulong,
+    *mut c_ulong,
+    *mut *mut u8,
+) -> c_int;
 type XFreeFn = unsafe extern "C" fn(*mut c_void) -> c_int;
 
 const IS_VIEWABLE: c_int = 2;
@@ -514,10 +529,10 @@ pub fn enumerate_windows() -> Vec<Rect> {
     }
 }
 
-/// Returns the bounding rect of the currently focused X11 window (fallback: topmost window).
+/// Returns the bounding rect of the currently focused X11 window (prefers EWMH `_NET_ACTIVE_WINDOW`).
 pub fn active_window_rect() -> Option<Rect> {
     let x11 = DynLib::open_any(&[b"libX11.so.6\0", b"libX11.so\0"]).ok()?;
-    // SAFETY: Standard libX11 input focus query with cleanup.
+    // SAFETY: Standard libX11 EWMH property & input focus query with cleanup.
     unsafe {
         let x_open: XOpenDisplayFn = x11.symbol(b"XOpenDisplay\0").ok()?;
         let x_close: XCloseDisplayFn = x11.symbol(b"XCloseDisplay\0").ok()?;
@@ -526,20 +541,62 @@ pub fn active_window_rect() -> Option<Rect> {
         let x_translate: XTranslateCoordinatesFn =
             x11.symbol(b"XTranslateCoordinates\0").ok()?;
         let x_focus: XGetInputFocusFn = x11.symbol(b"XGetInputFocus\0").ok()?;
+        let x_intern: Option<XInternAtomFn> = x11.symbol(b"XInternAtom\0").ok();
+        let x_get_prop: Option<XGetWindowPropertyFn> = x11.symbol(b"XGetWindowProperty\0").ok();
+        let x_free: Option<XFreeFn> = x11.symbol(b"XFree\0").ok();
 
         let dpy = x_open(ptr::null());
         if dpy.is_null() {
             return None;
         }
         let root = x_root(dpy);
-        let mut focus_win: c_ulong = 0;
-        let mut revert_to: c_int = 0;
-        let _ = x_focus(dpy, &mut focus_win, &mut revert_to);
-        let rect = if focus_win > 1 && focus_win != root {
-            query_x11_window_rect(dpy, root, focus_win, x_attrs, x_translate)
-        } else {
-            None
-        };
+
+        // 1. Prefer EWMH `_NET_ACTIVE_WINDOW` (gives the true top-level frame on X11 WMs).
+        let mut rect: Option<Rect> = None;
+        if let (Some(intern), Some(get_prop), Some(free_fn)) = (x_intern, x_get_prop, x_free) {
+            let atom = intern(dpy, b"_NET_ACTIVE_WINDOW\0".as_ptr().cast::<c_char>(), 1);
+            if atom != 0 {
+                let mut actual_type: c_ulong = 0;
+                let mut actual_fmt: c_int = 0;
+                let mut nitems: c_ulong = 0;
+                let mut bytes_after: c_ulong = 0;
+                let mut prop: *mut u8 = ptr::null_mut();
+                if get_prop(
+                    dpy,
+                    root,
+                    atom,
+                    0,
+                    1,
+                    0,
+                    33, // XA_WINDOW
+                    &mut actual_type,
+                    &mut actual_fmt,
+                    &mut nitems,
+                    &mut bytes_after,
+                    &mut prop,
+                ) == 0
+                    && !prop.is_null()
+                {
+                    if nitems >= 1 && actual_fmt == 32 {
+                        let active_win = ptr::read_unaligned(prop.cast::<c_ulong>());
+                        if active_win > 1 && active_win != root {
+                            rect = query_x11_window_rect(dpy, root, active_win, x_attrs, x_translate);
+                        }
+                    }
+                    let _ = free_fn(prop.cast::<c_void>());
+                }
+            }
+        }
+
+        // 2. Fallback to `XGetInputFocus`.
+        if rect.is_none() {
+            let mut focus_win: c_ulong = 0;
+            let mut revert_to: c_int = 0;
+            let _ = x_focus(dpy, &mut focus_win, &mut revert_to);
+            if focus_win > 1 && focus_win != root {
+                rect = query_x11_window_rect(dpy, root, focus_win, x_attrs, x_translate);
+            }
+        }
         x_close(dpy);
         rect.or_else(|| enumerate_windows().into_iter().next())
     }
