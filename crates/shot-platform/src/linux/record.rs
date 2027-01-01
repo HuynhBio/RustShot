@@ -201,7 +201,7 @@ struct PipeWireFrameReader {
 }
 
 impl PipeWireFrameReader {
-    fn try_open(region: Rect, fps: u32) -> Option<Self> {
+    fn try_open(region: Rect, _fps: u32) -> Option<Self> {
         let session = ScreenCastSession::open_area(region).ok()?;
         let mut fds = [0 as c_int; 2];
         // SAFETY: Spawns `gst-launch-1.0 -q pipewiresrc path=<node_id> ! ... ! fdsink fd=1`
@@ -237,25 +237,23 @@ impl PipeWireFrameReader {
                 if let Ok(s) = core::str::from_utf8(format_u64(region.h as u64, &mut nb)) {
                     caps_arg.push_str(s);
                 }
-                caps_arg.push_str(",framerate=");
-                if let Ok(s) = core::str::from_utf8(format_u64(fps.clamp(1, 60) as u64, &mut nb)) {
-                    caps_arg.push_str(s);
-                }
-                caps_arg.push_str("/1\0");
+                caps_arg.push('\0');
 
-                let argv: [*const c_char; 13] = [
+                let argv: [*const c_char; 15] = [
                     b"gst-launch-1.0\0".as_ptr().cast::<c_char>(),
                     b"-q\0".as_ptr().cast::<c_char>(),
                     b"pipewiresrc\0".as_ptr().cast::<c_char>(),
                     path_arg.as_ptr().cast::<c_char>(),
-                    b"!\0".as_ptr().cast::<c_char>(),
-                    b"videorate\0".as_ptr().cast::<c_char>(),
+                    b"do-timestamp=true\0".as_ptr().cast::<c_char>(),
                     b"!\0".as_ptr().cast::<c_char>(),
                     b"videoconvert\0".as_ptr().cast::<c_char>(),
+                    b"!\0".as_ptr().cast::<c_char>(),
+                    b"videoscale\0".as_ptr().cast::<c_char>(),
                     b"!\0".as_ptr().cast::<c_char>(),
                     caps_arg.as_ptr().cast::<c_char>(),
                     b"!\0".as_ptr().cast::<c_char>(),
                     b"fdsink\0".as_ptr().cast::<c_char>(),
+                    b"fd=1\0".as_ptr().cast::<c_char>(),
                     ptr::null(),
                 ];
                 execvp(b"gst-launch-1.0\0".as_ptr().cast::<c_char>(), argv.as_ptr());
