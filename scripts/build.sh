@@ -101,7 +101,29 @@ check_lib "libfreetype.so.6"    "Text tool & Settings bar rendering"
 check_lib "libX11.so.6"         "X11 capture, overlay & clipboard"
 check_lib "libXext.so.6"        "X11 MIT-SHM fast blit"
 check_lib "libwayland-client.so.0" "Wayland screencopy & overlay"
+check_lib "libdbus-1.so.3"      "Wayland portal & ScreenCast D-Bus"
 check_lib "libcurl.so.4"        "Imgur upload"
+
+if command -v ffmpeg >/dev/null 2>&1; then
+    FFMPEG_ENC="$(ffmpeg -hide_banner -encoders 2>/dev/null || true)"
+    if grep -Fq "libx264" <<< "$FFMPEG_ENC"; then
+        ok "ffmpeg + libx264 (MP4 screen recording & audio muxing)"
+    else
+        warn "ffmpeg found, but libx264 encoder missing (MP4 recording will fall back to built-in GIF)"
+    fi
+else
+    warn "ffmpeg not found (MP4 recording will fall back to built-in GIF; install 'ffmpeg' for MP4)"
+fi
+
+if command -v gst-launch-1.0 >/dev/null 2>&1; then
+    if command -v gst-inspect-1.0 >/dev/null 2>&1 && gst-inspect-1.0 pipewiresrc >/dev/null 2>&1; then
+        ok "gst-launch-1.0 + pipewiresrc (Wayland zero-flash ScreenCast recording)"
+    else
+        warn "gst-launch-1.0 found, but 'pipewiresrc' plugin missing (install gstreamer-pipewire for Wayland recording)"
+    fi
+else
+    warn "gst-launch-1.0 not found (optional: needed for PipeWire Wayland ScreenCast recording)"
+fi
 
 step "3. Verifying Zero-Bloat dependency policy (AGENTS.md)"
 FORBIDDEN=(
