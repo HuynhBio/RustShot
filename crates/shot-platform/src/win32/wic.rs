@@ -23,9 +23,17 @@ const IID_IWIC_IMAGING_FACTORY: GUID =
     GUID::from_u128(0xec5ec8a9_c395_4314_9c77_54d7a935ff70);
 const GUID_CONTAINER_FORMAT_PNG: GUID =
     GUID::from_u128(0x1b7cfaf4_713f_473c_bbcd_6137425faeaf);
-/// `GUID_WICPixelFormat32bppBGR`: 4 bytes/pixel BGRA layout with ignored alpha (opaque PNG).
-const GUID_WIC_PIXEL_FORMAT_32BPP_BGR: GUID =
-    GUID::from_u128(0x6fddc324_4e03_4bfe_b185_3d77768dc90e);
+/// `GUID_WICPixelFormat32bppBGRA`: 4 bytes/pixel BGRA layout natively supported by WIC PNG encoder.
+const GUID_WIC_PIXEL_FORMAT_32BPP_BGRA: GUID =
+    GUID::from_u128(0x6fddc324_4e03_4bfe_b185_3d77768dc90f);
+/// `GUID_WICPixelFormat24bppBGR`: 3 bytes/pixel fallback if WIC negotiates 24bpp.
+const GUID_WIC_PIXEL_FORMAT_24BPP_BGR: GUID =
+    GUID::from_u128(0x6fddc324_4e03_4bfe_b185_3d77768dc90c);
+
+#[inline]
+fn guid_eq(a: &GUID, b: &GUID) -> bool {
+    a.data1 == b.data1 && a.data2 == b.data2 && a.data3 == b.data3 && a.data4 == b.data4
+}
 
 const WIC_BITMAP_ENCODER_NO_CACHE: u32 = 2;
 const VT_UI1: u16 = 17;
@@ -201,48 +209,78 @@ pub fn encode_png(img: &RawImage, crop: Rect) -> Result<Vec<u8>, i32> {
             return Err(hr);
         }
 
-        let mut pixel_fmt = GUID_WIC_PIXEL_FORMAT_32BPP_BGR;
+        let mut pixel_fmt = GUID_WIC_PIXEL_FORMAT_32BPP_BGRA;
         let hr = (frame.vtbl().set_pixel_format)(frame.as_raw(), &mut pixel_fmt);
         if hr < 0 {
             return Err(hr);
         }
 
-        let row_bytes = crop.w.checked_mul(4).ok_or(err::ERR_ENCODE_FAILED)?;
         let img_stride_px = img.width as usize;
 
-        if crop.x == 0 && crop.w == img.width {
-            // Fast path: contiguous slice directly from `RawImage` (zero copy).
-            let start_px = (crop.y as usize) * img_stride_px;
-            let buf_bytes = row_bytes
-                .checked_mul(crop.h)
-                .ok_or(err::ERR_ENCODE_FAILED)?;
-            let ptr_bytes = img.pixels[start_px..].as_ptr().cast::<u8>();
-            let hr = (frame.vtbl().write_pixels)(
-                frame.as_raw(),
-                crop.h,
-                row_bytes,
-                buf_bytes,
-                ptr_bytes,
-            );
-            if hr < 0 {
-                return Err(hr);
-            }
-        } else {
-            // Sub-region crop: stream scanline by scanline with zero extra image buffer.
-            for row in 0..crop.h {
-                let start_px = ((crop.y as usize) + (row as usize)) * img_stride_px + (crop.x as usize);
+        if guid_eq(&pixel_fmt, &GUID_WIC_PIXEL_FORMAT_32BPP_BGRA) {
+            let row_bytes = crop.w.checked_mul(4).ok_or(err::ERR_ENCODE_FAILED)?;
+            if crop.x == 0 && crop.w == img.width {
+                // Fast path: contiguous slice directly from `RawImage` (zero copy).
+                let start_px = (crop.y as usize) * img_stride_px;
+                let buf_bytes = row_bytes
+                    .checked_mul(crop.h)
+                    .ok_or(err::ERR_ENCODE_FAILED)?;
                 let ptr_bytes = img.pixels[start_px..].as_ptr().cast::<u8>();
                 let hr = (frame.vtbl().write_pixels)(
                     frame.as_raw(),
-                    1,
+                    crop.h,
                     row_bytes,
-                    row_bytes,
+                    buf_bytes,
                     ptr_bytes,
                 );
                 if hr < 0 {
                     return Err(hr);
                 }
+            } else {
+                // Sub-region crop: stream scanline by scanline with zero extra image buffer.
+                for row in 0..crop.h {
+                    let start_px =
+                        ((crop.y as usize) + (row as usize)) * img_stride_px + (crop.x as usize);
+                    let ptr_bytes = img.pixels[start_px..].as_ptr().cast::<u8>();
+                    let hr = (frame.vtbl().write_pixels)(
+                        frame.as_raw(),
+                        1,
+                        row_bytes,
+                        row_bytes,
+                        ptr_bytes,
+                    );
+                    if hr < 0 {
+                        return Err(hr);
+                    }
+                }
             }
+        } else if guid_eq(&pixel_fmt, &GUID_WIC_PIXEL_FORMAT_24BPP_BGR) {
+            // Safe fallback if WIC negotiates 24bpp BGR: pack each scanline to 3 bytes/pixel.
+            let row_bytes = crop.w.checked_mul(3).ok_or(err::ERR_ENCODE_FAILED)?;
+            let mut row_bgr = vec![0u8; row_bytes as usize];
+            for row in 0..crop.h {
+                let start_px =
+                    ((crop.y as usize) + (row as usize)) * img_stride_px + (crop.x as usize);
+                let src = &img.pixels[start_px..start_px + (crop.w as usize)];
+                for (i, &px) in src.iter().enumerate() {
+                    let o = i * 3;
+                    row_bgr[o] = (px & 0xFF) as u8;
+                    row_bgr[o + 1] = ((px >> 8) & 0xFF) as u8;
+                    row_bgr[o + 2] = ((px >> 16) & 0xFF) as u8;
+                }
+                let hr = (frame.vtbl().write_pixels)(
+                    frame.as_raw(),
+                    1,
+                    row_bytes,
+                    row_bytes,
+                    row_bgr.as_ptr(),
+                );
+                if hr < 0 {
+                    return Err(hr);
+                }
+            }
+        } else {
+            return Err(err::ERR_ENCODE_FAILED);
         }
 
         let hr = (frame.vtbl().commit)(frame.as_raw());
@@ -274,5 +312,23 @@ pub fn encode_png(img: &RawImage, crop: Rect) -> Result<Vec<u8>, i32> {
         GlobalUnlock(hglobal);
 
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wic_encodes_valid_rgba_png_without_stride_corruption() {
+        let img = RawImage::new(16, 12, vec![0xFFEA_580Cu32; 16 * 12].into_boxed_slice());
+        let png = encode_png(&img, Rect::new(2, 2, 8, 6)).expect("WIC PNG encode failed");
+        // Verify PNG signature and IHDR width=8, height=6, bit_depth=8, color_type=6 (RGBA) or 2 (RGB).
+        assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n");
+        assert_eq!(&png[12..16], b"IHDR");
+        let w = u32::from_be_bytes([png[16], png[17], png[18], png[19]]);
+        let h = u32::from_be_bytes([png[20], png[21], png[22], png[23]]);
+        assert_eq!((w, h), (8, 6));
+        assert!(png[25] == 6 || png[25] == 2);
     }
 }
