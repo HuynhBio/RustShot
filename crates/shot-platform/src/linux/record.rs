@@ -258,13 +258,15 @@ impl PipeWireFrameReader {
                 if let Ok(s) = core::str::from_utf8(format_u64(bottom, &mut nb)) { b_arg.push_str(s); }
                 b_arg.push('\0');
 
-                let mut argv: alloc::vec::Vec<*const c_char> = alloc::vec::Vec::with_capacity(28);
+                let mut argv: alloc::vec::Vec<*const c_char> = alloc::vec::Vec::with_capacity(30);
                 let mut push = |s: &[u8]| argv.push(s.as_ptr().cast::<c_char>());
                 push(b"gst-launch-1.0\0");
                 push(b"-q\0");
                 push(b"pipewiresrc\0");
                 push(path_arg.as_bytes());
                 push(b"do-timestamp=true\0");
+                push(b"always-copy=true\0");
+                push(b"keepalive-time=33\0");
                 // Force CPU-readable system-memory buffers (avoids black DMABuf frames on VMs/virtio-gpu).
                 push(b"!\0");
                 push(b"video/x-raw\0");
