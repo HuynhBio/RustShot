@@ -1215,17 +1215,45 @@ pub fn capture_area_silent(region: Rect) -> Result<RawImage, i32> {
     }
 }
 
-/// Captures a user-selected Wayland window silently:
+fn is_gnome_session() -> bool {
+    // SAFETY: NUL-terminated env var name.
+    unsafe {
+        let de = getenv(b"XDG_CURRENT_DESKTOP\0".as_ptr().cast::<c_char>());
+        if !de.is_null() {
+            let bytes = cstr_bytes(de);
+            if bytes.windows(5).any(|w| w.eq_ignore_ascii_case(b"gnome")) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Captures a user-selected Wayland window:
 /// - KDE Plasma Wayland: `spectacle -u -w -b -n` (click any window, 0 GUI/dialog).
-/// - Cinnamon Wayland: `org.cinnamon.Screenshot.SelectWindow` + `ScreenshotWindowById`.
-/// - Other Wayland DEs/WMs: returns `ERR_UNSUPPORTED` so `shot-app` opens RustShot's own overlay.
+/// - Cinnamon Wayland: `org.cinnamon.Screenshot.SelectWindow` + `ScreenshotWindowById` (0 dialog).
+/// - GNOME Wayland: `org.gnome.Shell.ScreenshotWindow` -> fallback `xdg-desktop-portal` interactive
+///   picker (GNOME Mutter blocks all non-portal window geometry queries).
+/// - Hyprland / Sway / other wlroots: returns `ERR_UNSUPPORTED` so `shot-app` opens RustShot's own
+///   1-click hover-to-snap overlay using `hyprctl` / `swaymsg`.
 pub fn capture_active_window_silent() -> Result<RawImage, i32> {
     match capture_kde_spectacle(true) {
         Ok(img) => return Ok(img),
         Err(code) if code == err::ERR_CANCELLED => return Err(err::ERR_CANCELLED),
         Err(_) => {}
     }
-    capture_cinnamon_select_window()
+    match capture_cinnamon_select_window() {
+        Ok(img) => return Ok(img),
+        Err(code) if code == err::ERR_CANCELLED => return Err(err::ERR_CANCELLED),
+        Err(_) => {}
+    }
+    if is_gnome_session() {
+        if let Ok(img) = capture_shell_dbus(true) {
+            return Ok(img);
+        }
+        return capture_portal_ex(true);
+    }
+    Err(err::ERR_UNSUPPORTED)
 }
 
 fn capture_portal_ex(interactive: bool) -> Result<RawImage, i32> {
