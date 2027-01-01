@@ -258,13 +258,18 @@ impl PipeWireFrameReader {
                 if let Ok(s) = core::str::from_utf8(format_u64(bottom, &mut nb)) { b_arg.push_str(s); }
                 b_arg.push('\0');
 
-                let mut argv: alloc::vec::Vec<*const c_char> = alloc::vec::Vec::with_capacity(24);
+                let mut argv: alloc::vec::Vec<*const c_char> = alloc::vec::Vec::with_capacity(28);
                 let mut push = |s: &[u8]| argv.push(s.as_ptr().cast::<c_char>());
                 push(b"gst-launch-1.0\0");
                 push(b"-q\0");
                 push(b"pipewiresrc\0");
                 push(path_arg.as_bytes());
                 push(b"do-timestamp=true\0");
+                // Force CPU-readable system-memory buffers (avoids black DMABuf frames on VMs/virtio-gpu).
+                push(b"!\0");
+                push(b"video/x-raw\0");
+                push(b"!\0");
+                push(b"videoconvert\0");
                 if !area_cropped && (left > 0 || top > 0 || right > 0 || bottom > 0) {
                     push(b"!\0");
                     push(b"videocrop\0");
@@ -273,8 +278,6 @@ impl PipeWireFrameReader {
                     push(r_arg.as_bytes());
                     push(b_arg.as_bytes());
                 }
-                push(b"!\0");
-                push(b"videoconvert\0");
                 push(b"!\0");
                 push(b"videoscale\0");
                 push(b"!\0");
@@ -330,6 +333,9 @@ impl PipeWireFrameReader {
                         self.latest.as_mut_ptr().cast::<u8>(),
                         self.frame_bytes,
                     );
+                    for px in self.latest.iter_mut() {
+                        *px |= 0xFF00_0000;
+                    }
                     self.acc.clear();
                     self.has_frame = true;
                     got = true;
