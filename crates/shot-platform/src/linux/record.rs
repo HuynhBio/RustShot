@@ -53,6 +53,7 @@ const SIG_IGN: usize = 1;
 const F_SETFD: c_int = 2;
 const F_GETFL: c_int = 3;
 const F_SETFL: c_int = 4;
+const F_SETPIPE_SZ: c_int = 1031;
 const O_NONBLOCK: c_int = 0x800;
 
 #[repr(C)]
@@ -311,6 +312,8 @@ impl PipeWireFrameReader {
             if fl >= 0 {
                 let _ = fcntl(fds[0], F_SETFL, fl | O_NONBLOCK);
             }
+            // Request a larger 1 MB pipe buffer (best-effort) to minimize syscalls per 1080p frame.
+            let _ = fcntl(fds[0], F_SETPIPE_SZ, 1024 * 1024);
             let frame_bytes = (region.w as usize) * (region.h as usize) * 4;
             Some(Self {
                 _session: session,
@@ -796,6 +799,13 @@ pub fn run_recording_session(
         } else {
             want_fmt.default_fps()
         };
+        // Open Wayland ScreenCast + PipeWire BEFORE starting the encoder & timer so any
+        // portal monitor-selection prompt does not eat into the recorded timeline.
+        *pw_reader = if on_wayland {
+            PipeWireFrameReader::try_open(region, desktop)
+        } else {
+            None
+        };
         let mut e = LinuxEncoder::open(
             output_base_no_ext,
             region,
@@ -808,11 +818,6 @@ pub fn run_recording_session(
         session.format = actual;
         session.start_recording(monotonic_micros(), if actual == want_fmt { use_fps } else { 0 });
         *last_frame_elapsed_us = 0;
-        *pw_reader = if on_wayland {
-            PipeWireFrameReader::try_open(region, desktop)
-        } else {
-            None
-        };
         if pw_reader.is_none() {
             if let Ok(first) = capture_record_frame(region, on_wayland) {
                 e.push_frame(&first.pixels, session.gif_delay_cs(), output_base_no_ext, region);
@@ -945,12 +950,22 @@ pub fn run_recording_session(
                 -1
             };
             if x_pending(dpy) == 0 {
-                let mut pfd = PollFd {
-                    fd,
-                    events: POLLIN,
-                    revents: 0,
-                };
-                let _ = poll(&mut pfd, 1, timeout_ms);
+                // Poll BOTH X11 display fd and PipeWire stdout fd so full multi-MB frames drain
+                // immediately at 30-60 FPS instead of stalling on the 64 KB Linux pipe buffer!
+                let mut pfds = [
+                    PollFd {
+                        fd,
+                        events: POLLIN,
+                        revents: 0,
+                    },
+                    PollFd {
+                        fd: pw_reader.as_ref().map_or(-1, |pw| pw.stdout_fd),
+                        events: POLLIN,
+                        revents: 0,
+                    },
+                ];
+                let nfds: c_ulong = if pfds[1].fd >= 0 { 2 } else { 1 };
+                let _ = poll(pfds.as_mut_ptr(), nfds, timeout_ms);
             }
 
             let now = monotonic_micros();
