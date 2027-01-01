@@ -58,6 +58,21 @@ pub struct Modifiers {
     pub ctrl: bool,
 }
 
+/// Platform-independent OS cursor shape derived from the active tool and pointer context.
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CursorKind {
+    Arrow,
+    Crosshair,
+    IBeam,
+    Hand,
+    Move,
+    SizeNwSe,
+    SizeNeSw,
+    SizeNs,
+    SizeEw,
+}
+
 /// Platform-independent key codes handled by the overlay.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum KeyCode {
@@ -165,6 +180,7 @@ pub struct AppState {
     pub config: OverlayConfig,
     pub dirty: DirtyRegion,
     pub hovered_button: Option<ToolbarButton>,
+    pub cursor_pos: Option<(i32, i32)>,
     drag: DragMode,
 }
 
@@ -192,6 +208,7 @@ impl Default for AppState {
             config: OverlayConfig::default(),
             dirty: DirtyRegion::new(),
             hovered_button: None,
+            cursor_pos: None,
             drag: DragMode::Idle,
         }
     }
@@ -220,6 +237,140 @@ impl AppState {
     #[inline]
     pub const fn is_editing_text(&self) -> bool {
         self.editing_text_id.is_some()
+    }
+
+    /// Returns true if `(x, y)` lies over any floating UI chrome (color picker, text pill, or toolbar).
+    fn is_over_ui(&self, x: i32, y: i32) -> bool {
+        if let Some((cx, cy)) = self.color_wheel_pos {
+            let r = toolbar::color_wheel_rect(cx, cy);
+            if x >= r.x && y >= r.y && x < r.x + r.w as i32 && y < r.y + r.h as i32 {
+                return true;
+            }
+        }
+        if let Some(tid) = self.editing_text_id {
+            if let Some(pill) = text_font_pill_rect(self, tid) {
+                if x >= pill.x
+                    && y >= pill.y
+                    && x < pill.x + pill.w as i32
+                    && y < pill.y + pill.h as i32
+                {
+                    return true;
+                }
+            }
+        }
+        self.hovered_button.is_some()
+    }
+
+    /// Returns the preview radius (in px) for brush/area tools (`Pencil`, `Marker`, `Line`,
+    /// `Arrow`, `Counter`, `Pixelate`, `Blur`, or active Eyedropper).
+    #[must_use]
+    pub fn brush_preview_radius(&self) -> Option<f32> {
+        let (x, y) = self.cursor_pos?;
+        if self.is_creating() || self.is_over_ui(x, y) {
+            return None;
+        }
+        if self.color_picker_active {
+            return Some(8.0);
+        }
+        if self.selection.is_none() {
+            return None;
+        }
+        match self.active_tool {
+            ToolKind::Pencil | ToolKind::Line | ToolKind::Arrow => {
+                Some(((self.thickness as f32) * 0.5).max(3.5))
+            }
+            ToolKind::Marker => Some(((self.thickness.saturating_mul(3)).max(12) as f32) * 0.5),
+            ToolKind::Counter => Some(((self.thickness as i32 * 2 + 12).max(16)) as f32),
+            ToolKind::Pixelate => Some((((self.thickness as u32 * 2 + 6).clamp(6, 32)) as f32) * 0.5),
+            ToolKind::Blur => Some(((self.thickness as u32 + 2).clamp(2, 16)) as f32),
+            _ => None,
+        }
+    }
+
+    /// Returns the dirty bounding rect of the brush preview indicator around `cursor_pos`.
+    #[must_use]
+    pub fn brush_preview_rect(&self) -> Option<Rect> {
+        let (x, y) = self.cursor_pos?;
+        let r = self.brush_preview_radius()?;
+        let pad = (r as i32) + 4;
+        Some(Rect::new(
+            x - pad,
+            y - pad,
+            (pad * 2 + 1) as u32,
+            (pad * 2 + 1) as u32,
+        ))
+    }
+
+    /// Computes the context-sensitive OS cursor shape for the current tool and pointer position.
+    #[must_use]
+    pub fn desired_cursor(&self) -> CursorKind {
+        if let Some((x, y)) = self.cursor_pos {
+            if let Some((cx, cy)) = self.color_wheel_pos {
+                match toolbar::color_picker_hit_test(cx, cy, x, y) {
+                    Some(ColorPickerHit::SvSquare { .. } | ColorPickerHit::HueSlider { .. }) => {
+                        return CursorKind::Crosshair;
+                    }
+                    Some(
+                        ColorPickerHit::Preset(_)
+                        | ColorPickerHit::Eyedropper
+                        | ColorPickerHit::Close,
+                    ) => {
+                        return CursorKind::Hand;
+                    }
+                    Some(ColorPickerHit::Inside) => return CursorKind::Arrow,
+                    None => {}
+                }
+            }
+            if let Some(tid) = self.editing_text_id {
+                if let Some(pill) = text_font_pill_rect(self, tid) {
+                    if x >= pill.x
+                        && y >= pill.y
+                        && x < pill.x + pill.w as i32
+                        && y < pill.y + pill.h as i32
+                    {
+                        return CursorKind::Hand;
+                    }
+                }
+            }
+        }
+
+        if self.hovered_button.is_some() {
+            return CursorKind::Hand;
+        }
+        if self.color_picker_active {
+            return CursorKind::Crosshair;
+        }
+
+        match self.active_tool {
+            ToolKind::Text => CursorKind::IBeam,
+            ToolKind::Select => {
+                if let Some((x, y)) = self.cursor_pos {
+                    if let Some(handle) = self.hit_test_handle(x, y) {
+                        return match handle {
+                            ResizeHandle::TopLeft | ResizeHandle::BottomRight => {
+                                CursorKind::SizeNwSe
+                            }
+                            ResizeHandle::TopRight | ResizeHandle::BottomLeft => {
+                                CursorKind::SizeNeSw
+                            }
+                            ResizeHandle::Top | ResizeHandle::Bottom => CursorKind::SizeNs,
+                            ResizeHandle::Left | ResizeHandle::Right => CursorKind::SizeEw,
+                        };
+                    }
+                    if let Some(sel) = self.selection {
+                        if x >= sel.x
+                            && y >= sel.y
+                            && x < sel.x + sel.w as i32
+                            && y < sel.y + sel.h as i32
+                        {
+                            return CursorKind::Move;
+                        }
+                    }
+                }
+                CursorKind::Crosshair
+            }
+            _ => CursorKind::Crosshair,
+        }
     }
 
     fn mark_selection_visuals(&mut self, sel: Option<Rect>, screen_w: u32, screen_h: u32) {
@@ -372,8 +523,15 @@ impl AppState {
             let next = (self.counter_next as i32 + step).clamp(1, 99) as u16;
             self.counter_next = next;
         } else {
+            let old_brush = self.brush_preview_rect();
             let next = (self.thickness as i32 + step).clamp(1, 24) as u8;
             self.thickness = next;
+            if let Some(r) = old_brush {
+                self.dirty.mark(r);
+            }
+            if let Some(r) = self.brush_preview_rect() {
+                self.dirty.mark(r);
+            }
         }
     }
 
@@ -682,6 +840,8 @@ impl AppState {
     ) {
         let x = x.clamp(0, (screen_w as i32 - 1).max(0));
         let y = y.clamp(0, (screen_h as i32 - 1).max(0));
+        let old_brush = self.brush_preview_rect();
+        self.cursor_pos = Some((x, y));
 
         match self.drag {
             DragMode::Idle => {
@@ -797,6 +957,16 @@ impl AppState {
                     let h = toolbar::color_picker_hue_from_pos(cy, y);
                     self.set_active_hsv(h, self.color_sat, self.color_val, screen_w, screen_h);
                 }
+            }
+        }
+
+        let new_brush = self.brush_preview_rect();
+        if old_brush != new_brush {
+            if let Some(r) = old_brush {
+                self.dirty.mark(r);
+            }
+            if let Some(r) = new_brush {
+                self.dirty.mark(r);
             }
         }
     }
@@ -1291,5 +1461,20 @@ mod tests {
         st.active_tool = ToolKind::Pencil;
         st.handle_mouse_down(140, 180, 1280, 720);
         assert_eq!(st.store.active().last().unwrap().color, WHEEL_COLORS[3]);
+
+        // Context-sensitive cursor and brush size preview ring.
+        st.handle_mouse_move(250, 250, 1280, 720);
+        assert_eq!(st.desired_cursor(), CursorKind::Crosshair);
+        assert!(st.brush_preview_radius().is_some());
+
+        st.active_tool = ToolKind::Marker;
+        assert!(st.brush_preview_radius().unwrap() >= 6.0);
+
+        st.active_tool = ToolKind::Text;
+        assert_eq!(st.desired_cursor(), CursorKind::IBeam);
+        assert!(st.brush_preview_radius().is_none());
+
+        st.active_tool = ToolKind::Select;
+        assert_eq!(st.desired_cursor(), CursorKind::Move);
     }
 }

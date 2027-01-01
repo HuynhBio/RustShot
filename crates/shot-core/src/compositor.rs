@@ -196,6 +196,76 @@ pub fn composite_band(bg: &RawImage, state: &AppState, band: Rect, scratch: &mut
             state.color_val,
         );
     }
+
+    // 5. Live brush/area size preview ring around the pointer (never baked into exported PNG).
+    draw_brush_preview(scratch, band, state);
+}
+
+/// Renders an anti-aliased size-preview ring/square around the cursor for area/brush tools.
+fn draw_brush_preview(scratch: &mut [u32], band: Rect, state: &AppState) {
+    let Some(preview_rect) = state.brush_preview_rect() else {
+        return;
+    };
+    if preview_rect.intersect(band).is_none() {
+        return;
+    }
+    let Some((x, y)) = state.cursor_pos else {
+        return;
+    };
+    let Some(r) = state.brush_preview_radius() else {
+        return;
+    };
+    let cx = x as f32 + 0.5;
+    let cy = y as f32 + 0.5;
+    let col = state.active_color | 0xFF00_0000;
+
+    if state.color_picker_active {
+        crate::raster::draw_circle_ring_aa(scratch, band, cx, cy, r + 1.0, 0.7, 0xAA00_0000);
+        crate::raster::draw_circle_ring_aa(scratch, band, cx, cy, r, 0.8, theme::WHITE);
+        return;
+    }
+
+    match state.active_tool {
+        crate::ToolKind::Marker => {
+            let tint = (col & 0x00FF_FFFF) | 0x3300_0000;
+            crate::raster::draw_circle_fill_aa(scratch, band, cx, cy, r, tint);
+            crate::raster::draw_circle_ring_aa(scratch, band, cx, cy, r + 0.9, 0.6, 0x8800_0000);
+            crate::raster::draw_circle_ring_aa(scratch, band, cx, cy, r, 0.75, col);
+        }
+        crate::ToolKind::Pixelate => {
+            let side = r * 2.0;
+            crate::raster::draw_rounded_rect_stroke_aa(
+                scratch,
+                band,
+                cx - r - 0.8,
+                cy - r - 0.8,
+                side + 1.6,
+                side + 1.6,
+                1.5,
+                0.6,
+                0x9900_0000,
+            );
+            crate::raster::draw_rounded_rect_stroke_aa(
+                scratch,
+                band,
+                cx - r,
+                cy - r,
+                side,
+                side,
+                1.0,
+                0.7,
+                theme::WHITE,
+            );
+        }
+        crate::ToolKind::Blur => {
+            crate::raster::draw_circle_ring_aa(scratch, band, cx, cy, r + 0.9, 0.6, 0x9900_0000);
+            crate::raster::draw_circle_ring_aa(scratch, band, cx, cy, r, 0.75, theme::WHITE);
+        }
+        _ => {
+            crate::raster::draw_circle_ring_aa(scratch, band, cx, cy, r + 0.9, 0.6, 0x9900_0000);
+            crate::raster::draw_circle_ring_aa(scratch, band, cx, cy, r, 0.75, col);
+        }
+    }
 }
 
 fn draw_selection_hairline(scratch: &mut [u32], band: Rect, s: Rect) {

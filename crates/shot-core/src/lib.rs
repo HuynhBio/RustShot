@@ -19,7 +19,7 @@ use alloc::boxed::Box;
 pub use annotation::{Annotation, AnnotationStore, FontFamily, TextGlyphEntry, ToolKind};
 pub use dirty::{DirtyRegion, SCRATCH_BUF_PIXELS};
 pub use ini::{AppConfig, Language};
-pub use state::{AppState, KeyCode, Modifiers, OverlayAction, OverlayConfig, ResizeHandle};
+pub use state::{AppState, CursorKind, KeyCode, Modifiers, OverlayAction, OverlayConfig, ResizeHandle};
 pub use toolbar::ToolbarButton;
 
 /// Platform-agnostic integer error codes (avoids `core::fmt` bloat in release builds).

@@ -14,7 +14,7 @@ use core::ptr;
 
 use shot_core::compositor::composite_band;
 use shot_core::{
-    err, AppState, DirtyRegion, KeyCode, Modifiers, OverlayAction, RawImage, Rect,
+    err, AppState, CursorKind, DirtyRegion, KeyCode, Modifiers, OverlayAction, RawImage, Rect,
     SCRATCH_BUF_PIXELS,
 };
 use windows_sys::Win32::Foundation::{FreeLibrary, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
@@ -29,11 +29,13 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
-    GetWindowLongPtrW, LoadCursorW, PostQuitMessage, RegisterClassW, SetForegroundWindow,
-    SetWindowLongPtrW, ShowWindow, TranslateMessage, UnregisterClassW, CREATESTRUCTW,
-    GWLP_USERDATA, IDC_CROSS, MSG, SW_SHOW, WM_CHAR, WM_CLOSE, WM_ERASEBKGND, WM_IME_COMPOSITION,
-    WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCREATE, WM_PAINT,
-    WM_RBUTTONDOWN, WNDCLASSW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
+    GetWindowLongPtrW, LoadCursorW, PostQuitMessage, RegisterClassW, SetCursor,
+    SetForegroundWindow, SetWindowLongPtrW, ShowWindow, TranslateMessage, UnregisterClassW,
+    CREATESTRUCTW, GWLP_USERDATA, IDC_ARROW, IDC_CROSS, IDC_HAND, IDC_IBEAM, IDC_SIZEALL,
+    IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, MSG, SW_SHOW, WM_CHAR, WM_CLOSE,
+    WM_ERASEBKGND, WM_IME_COMPOSITION, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
+    WM_MOUSEWHEEL, WM_NCCREATE, WM_PAINT, WM_RBUTTONDOWN, WM_SETCURSOR, WNDCLASSW,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
 };
 
 use super::text::rasterize_text_entry;
@@ -228,6 +230,24 @@ pub fn run_overlay(bg: &RawImage, state: &mut AppState) -> Result<OverlayAction,
     Ok(ctx.result.unwrap_or(OverlayAction::Cancel))
 }
 
+unsafe fn apply_cursor(kind: CursorKind) {
+    let idc = match kind {
+        CursorKind::Arrow => IDC_ARROW,
+        CursorKind::Crosshair => IDC_CROSS,
+        CursorKind::IBeam => IDC_IBEAM,
+        CursorKind::Hand => IDC_HAND,
+        CursorKind::Move => IDC_SIZEALL,
+        CursorKind::SizeNwSe => IDC_SIZENWSE,
+        CursorKind::SizeNeSw => IDC_SIZENESW,
+        CursorKind::SizeNs => IDC_SIZENS,
+        CursorKind::SizeEw => IDC_SIZEWE,
+    };
+    let hcur = LoadCursorW(ptr::null_mut(), idc);
+    if !hcur.is_null() {
+        SetCursor(hcur);
+    }
+}
+
 unsafe fn sync_text_and_invalidate(hwnd: HWND, ctx: &mut OverlayCtx<'_>) {
     if let Some(tid) = ctx.state.text_needs_raster.take() {
         ctx.state.mark_text_dirty(tid);
@@ -236,6 +256,7 @@ unsafe fn sync_text_and_invalidate(hwnd: HWND, ctx: &mut OverlayCtx<'_>) {
         }
         ctx.state.mark_text_dirty(tid);
     }
+    apply_cursor(ctx.state.desired_cursor());
     if let Some(r) = ctx.state.dirty.take_clamped(ctx.bg.width, ctx.bg.height) {
         let rc = RECT {
             left: r.x,
@@ -297,6 +318,10 @@ unsafe extern "system" fn overlay_wnd_proc(
 
     match msg {
         WM_ERASEBKGND => 1,
+        WM_SETCURSOR => {
+            apply_cursor(ctx.state.desired_cursor());
+            1
+        }
         WM_PAINT => {
             let mut ps: PAINTSTRUCT = core::mem::zeroed();
             let hdc = BeginPaint(hwnd, &mut ps);

@@ -12,7 +12,7 @@ use core::ptr;
 
 use shot_core::compositor::composite_band;
 use shot_core::{
-    err, AppState, DirtyRegion, KeyCode, Modifiers, OverlayAction, RawImage, Rect,
+    err, AppState, CursorKind, DirtyRegion, KeyCode, Modifiers, OverlayAction, RawImage, Rect,
     SCRATCH_BUF_PIXELS,
 };
 
@@ -243,6 +243,9 @@ type XShmPutImageFn = unsafe extern "C" fn(
     c_int,
 ) -> c_int;
 type XSyncFn = unsafe extern "C" fn(*mut c_void, c_int) -> c_int;
+type XCreateFontCursorFn = unsafe extern "C" fn(*mut c_void, c_uint) -> c_ulong;
+type XDefineCursorFn = unsafe extern "C" fn(*mut c_void, c_ulong, c_ulong) -> c_int;
+type XFreeCursorFn = unsafe extern "C" fn(*mut c_void, c_ulong) -> c_int;
 
 /// Fixed 512 KB MIT-SHM strip attached once to X11 for zero-socket-copy `XShmPutImage` blits.
 struct XShmStrip {
@@ -621,9 +624,49 @@ pub fn run_overlay(bg: &RawImage, state: &mut AppState) -> Result<OverlayAction,
 
         flush_dirty(state);
 
+        let x_create_font_cursor: Option<XCreateFontCursorFn> =
+            x11.symbol(b"XCreateFontCursor\0").ok();
+        let x_define_cursor: Option<XDefineCursorFn> = x11.symbol(b"XDefineCursor\0").ok();
+        let x_free_cursor: Option<XFreeCursorFn> = x11.symbol(b"XFreeCursor\0").ok();
+
         let fd = x_conn_fd(dpy);
         let mut result = OverlayAction::Cancel;
         let mut running = true;
+        let mut last_cursor: Option<CursorKind> = None;
+        let mut active_xcursor: c_ulong = 0;
+
+        let sync_xcursor = |desired: CursorKind,
+                            last: &mut Option<CursorKind>,
+                            cur_id: &mut c_ulong| {
+            if *last == Some(desired) {
+                return;
+            }
+            *last = Some(desired);
+            if let (Some(create_fn), Some(define_fn)) = (x_create_font_cursor, x_define_cursor) {
+                let shape: c_uint = match desired {
+                    CursorKind::Arrow => 68,     // XC_left_ptr
+                    CursorKind::Crosshair => 34, // XC_crosshair
+                    CursorKind::IBeam => 152,    // XC_xterm
+                    CursorKind::Hand => 60,      // XC_hand2
+                    CursorKind::Move => 52,      // XC_fleur
+                    CursorKind::SizeNwSe => 134, // XC_top_left_corner
+                    CursorKind::SizeNeSw => 136, // XC_top_right_corner
+                    CursorKind::SizeNs => 116,   // XC_sb_v_double_arrow
+                    CursorKind::SizeEw => 108,   // XC_sb_h_double_arrow
+                };
+                let new_c = create_fn(dpy, shape);
+                if new_c != 0 {
+                    let _ = define_fn(dpy, win, new_c);
+                    if *cur_id != 0 {
+                        if let Some(free_fn) = x_free_cursor {
+                            let _ = free_fn(dpy, *cur_id);
+                        }
+                    }
+                    *cur_id = new_c;
+                }
+            }
+        };
+        sync_xcursor(state.desired_cursor(), &mut last_cursor, &mut active_xcursor);
 
         while running {
             while x_pending(dpy) > 0 {
@@ -744,6 +787,7 @@ pub fn run_overlay(bg: &RawImage, state: &mut AppState) -> Result<OverlayAction,
                 break;
             }
 
+            sync_xcursor(state.desired_cursor(), &mut last_cursor, &mut active_xcursor);
             flush_dirty(state);
 
             // 100% Event-Driven: sleep indefinitely in `poll()` until X11 delivers input.
@@ -772,6 +816,11 @@ pub fn run_overlay(bg: &RawImage, state: &mut AppState) -> Result<OverlayAction,
         }
         if !gc.is_null() {
             let _ = x_free_gc(dpy, gc);
+        }
+        if active_xcursor != 0 {
+            if let Some(free_fn) = x_free_cursor {
+                let _ = free_fn(dpy, active_xcursor);
+            }
         }
         let _ = x_destroy_win(dpy, win);
         let _ = x_close(dpy);
