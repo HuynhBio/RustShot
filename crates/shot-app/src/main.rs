@@ -127,6 +127,15 @@ fn resolve_save_dir(cfg: &AppConfig) -> String {
         let _ = std::fs::create_dir_all(&cfg.save_dir);
         return cfg.save_dir.clone();
     }
+    if let Some(dir) = exe_dir() {
+        let out = join_path(&dir, "output");
+        if std::fs::create_dir_all(&out).is_ok() {
+            return out;
+        }
+    }
+    if std::fs::create_dir_all("output").is_ok() {
+        return String::from("output");
+    }
     #[cfg(windows)]
     {
         if let Ok(home) = std::env::var("USERPROFILE") {

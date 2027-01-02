@@ -715,13 +715,13 @@ impl SettingsBarState {
     }
 }
 
-/// Returns the last path segment of `save_dir` (e.g. `"Captures"`), or `"Default"` / `"Mặc định"`.
+/// Returns the last path segment of `save_dir` (e.g. `"Captures"`), or `"output (Default)"` / `"output (Mặc định)"`.
 fn short_dir_label(path: &str, lang: Language) -> &str {
     let trimmed = path.trim_end_matches(['\\', '/']);
     if trimmed.is_empty() {
         return match lang {
-            Language::En => "Default",
-            Language::Vi => "Mặc định",
+            Language::En => "output (Default)",
+            Language::Vi => "output (Mặc định)",
         };
     }
     match trimmed.rfind(['\\', '/']) {
