@@ -1,13 +1,28 @@
+<div align="center">
+
+<img src="assets/icons/128x128.png" alt="RustShot" width="128" />
+
 # RustShot
 
-> **Language:** [Tiếng Việt](README.md) | **English**
+An ultra-lightweight, native screenshot, annotation, and screen recording (MP4 / GIF + Audio) tool for Windows and Linux.<br />
+No heavy GUI frameworks, no background daemon (`0 MB` idle RAM, `0.0%` idle CPU), built purely in Rust under a strict Zero-Bloat architecture.
 
-**RustShot** is an ultra-lightweight, cross-platform (**Windows & Linux**) screenshot, visual annotation, and screen recording (MP4 / GIF with audio) tool written purely in **Rust** under a strict **Zero-Bloat** architecture (no heavy GUI framework, no background daemon, minimal binary size and memory footprint).
+<p>
+  <img src="https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20(Alpha)-0078D4?style=flat" alt="Platform: Windows | Linux (Alpha)" />
+  <img src="https://img.shields.io/badge/release-v0.1.0-0EA5E9?style=flat" alt="Release: v0.1.0" />
+  <img src="https://img.shields.io/badge/binary-434.5%20KB-EA580C?style=flat" alt="Binary size: 434.5 KB" />
+  <img src="https://img.shields.io/badge/built%20with-Rust-CE422B?style=flat" alt="Built with Rust" />
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPL--3.0-22C55E?style=flat" alt="License: GPL-3.0" /></a>
+</p>
 
-- **Version:** `0.1.0`
-- **Platform status:** **Windows** (Stable / Primary) · **Linux — X11 & Wayland** (**Alpha**, actively tested and refined across DEs/WMs)
-- **License:** `GPL-3.0-only` ([LICENSE](LICENSE))
-- **UI Languages:** English (`en`) & Vietnamese (`vi`)
+<p>
+  <a href="README.md">Tiếng Việt</a> ·
+  <strong>English</strong> ·
+  <a href="command.en.md">CLI &amp; 36 Shortcuts</a> ·
+  <a href="CHANGELOG.en.md">Changelog</a>
+</p>
+
+</div>
 
 > [!NOTE]
 > **Linux (Alpha) Notice:** The **Linux** build (Wayland & X11) is currently in **Alpha**. Core features (screenshots, annotations, PipeWire/X11 recording, pin windows, shortcuts) work, though behavior may vary across desktop environments/compositors (GNOME, KDE Plasma, Hyprland, Sway, Cinnamon, etc.). **Windows** is currently the most complete and battle-tested target.

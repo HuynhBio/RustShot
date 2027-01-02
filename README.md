@@ -1,13 +1,28 @@
+<div align="center">
+
+<img src="assets/icons/128x128.png" alt="RustShot" width="128" />
+
 # RustShot
 
-> **Ngôn ngữ / Language:** **Tiếng Việt** | [English](README.en.md)
+Công cụ chụp màn hình, chú thích trực quan và quay màn hình (MP4 / GIF + Âm thanh) siêu nhẹ cho Windows và Linux.<br />
+Không framework GUI nặng, không tiến trình nền (`0 MB` idle RAM, `0.0%` idle CPU), tối ưu tuyệt đối dung lượng với Rust.
 
-**RustShot** là công cụ chụp màn hình, chú thích trực quan và quay màn hình (MP4 / GIF kèm âm thanh) siêu nhẹ, đa nền tảng (**Windows & Linux**), được viết hoàn toàn bằng **Rust** theo triết lý **Zero-Bloat** (không dùng framework GUI nặng, không chạy tiến trình nền, tối ưu tuyệt đối dung lượng và tài nguyên hệ thống).
+<p>
+  <img src="https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20(Alpha)-0078D4?style=flat" alt="Platform: Windows | Linux (Alpha)" />
+  <img src="https://img.shields.io/badge/release-v0.1.0-0EA5E9?style=flat" alt="Release: v0.1.0" />
+  <img src="https://img.shields.io/badge/binary-434.5%20KB-EA580C?style=flat" alt="Binary size: 434.5 KB" />
+  <img src="https://img.shields.io/badge/built%20with-Rust-CE422B?style=flat" alt="Built with Rust" />
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPL--3.0-22C55E?style=flat" alt="License: GPL-3.0" /></a>
+</p>
 
-- **Phiên bản:** `0.1.0`
-- **Trạng thái nền tảng:** **Windows** (Ổn định / Chính) · **Linux — X11 & Wayland** (**Alpha**, đang tiếp tục kiểm thử & hoàn thiện trên nhiều DE/WM)
-- **Giấy phép:** `GPL-3.0-only` ([LICENSE](LICENSE))
-- **Ngôn ngữ giao diện:** Tiếng Việt (`vi`) & Tiếng Anh (`en`)
+<p>
+  <strong>Tiếng Việt</strong> ·
+  <a href="README.en.md">English</a> ·
+  <a href="command.md">Lệnh CLI &amp; 36 Phím tắt</a> ·
+  <a href="CHANGELOG.md">Nhật ký thay đổi</a>
+</p>
+
+</div>
 
 > [!NOTE]
 > **Lưu ý về bản Linux (Alpha):** Phiên bản **Linux** (Wayland & X11) hiện đang ở giai đoạn **Alpha**. Các tính năng cốt lõi (chụp màn hình, chú thích, quay màn hình PipeWire/X11, ghim ảnh, phím tắt) đã hoạt động nhưng một số hành vi có thể khác nhau tùy môi trường desktop/compositor (GNOME, KDE Plasma, Hyprland, Sway, Cinnamon...) và đang tiếp tục được hoàn thiện. Phiên bản **Windows** là bản hỗ trợ đầy đủ nhất hiện tại.
