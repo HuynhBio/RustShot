@@ -230,7 +230,7 @@ impl X11LiveOverlay {
         if !session.live_draw.store.is_empty() || session.live_draw.popup_color_pos.is_some() {
             session
                 .live_draw
-                .render_preview_on_overlay(&mut self.buf[..len], self.w, self.h);
+                .render_preview_on_argb_overlay(&mut self.buf[..len], self.w, self.h);
         }
         if session.mouse_fx.any_enabled() {
             let mut ovl_fx = session.mouse_fx;
@@ -2016,7 +2016,9 @@ pub fn run_recording_session(
                                         matches!(a.kind, shot_core::ToolKind::Pixelate | shot_core::ToolKind::Blur)
                                     });
                                     if has_blur {
-                                        session.live_draw.render_on_frame(&mut frame_scratch, region.w, region.h);
+                                        session
+                                            .live_draw
+                                            .render_filters_only_on_frame(&mut frame_scratch, region.w, region.h);
                                     }
                                     if session.mouse_fx.magnifier && fx_rt.ctrl_held {
                                         let mut mag_only = shot_core::mouse_fx::MouseFxConfig::default();

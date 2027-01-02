@@ -95,6 +95,21 @@ pub fn render_annotations_band(scratch: &mut [u32], band: Rect, store: &Annotati
     render_annotations_band_with_bg(scratch, band, store, None);
 }
 
+/// Renders active annotations in `store` matching `predicate` into `scratch`, clipped to `band`.
+pub fn render_annotations_band_if(
+    scratch: &mut [u32],
+    band: Rect,
+    store: &AnnotationStore,
+    mut predicate: impl FnMut(ToolKind) -> bool,
+) {
+    let mut blur_scratch = BlurScratch::default();
+    for ann in store.active() {
+        if predicate(ann.kind) {
+            render_one_band(scratch, band, ann, store, None, &mut blur_scratch);
+        }
+    }
+}
+
 /// Renders all active annotations in `store` into `scratch`, clipped strictly to `band`.
 ///
 /// When `bg` is provided (interactive dirty-rect compositing), freehand blur strokes sample a
