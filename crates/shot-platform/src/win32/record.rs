@@ -215,6 +215,184 @@ impl Drop for SystemCursorGuard {
     }
 }
 
+/// RAII cache for custom 32×32 SDF drawing-tool `HCURSOR`s on `hwnd_catcher` (Pencil, Marker,
+/// Blur Brush, Eraser), matching Screenshot mode's visual cursors and overriding Large Cursor FX.
+struct ToolCursorCache {
+    hcur: windows_sys::Win32::UI::WindowsAndMessaging::HCURSOR,
+    tool: ToolKind,
+    color: u32,
+}
+
+impl ToolCursorCache {
+    const fn new() -> Self {
+        Self {
+            hcur: ptr::null_mut(),
+            tool: ToolKind::Select,
+            color: 0,
+        }
+    }
+
+    unsafe fn get_or_build(
+        &mut self,
+        tool: ToolKind,
+        color: u32,
+    ) -> windows_sys::Win32::UI::WindowsAndMessaging::HCURSOR {
+        let needs_custom = matches!(
+            tool,
+            ToolKind::Pencil | ToolKind::Marker | ToolKind::Blur | ToolKind::Eraser
+        );
+        if !needs_custom {
+            return ptr::null_mut();
+        }
+        if !self.hcur.is_null() && self.tool == tool && self.color == color {
+            return self.hcur;
+        }
+        if !self.hcur.is_null() {
+            DestroyIcon(self.hcur);
+            self.hcur = ptr::null_mut();
+        }
+        const SZ: u32 = 32;
+        let mut pixels = [0u32; (SZ * SZ) as usize];
+        let band = Rect::new(0, 0, SZ, SZ);
+        let col = color | 0xFF00_0000;
+        let (hx, hy) = (4u32, 27u32);
+        let cx = hx as f32 + 0.5;
+        let cy = hy as f32 + 0.5;
+        let segs = |buf: &mut [u32], list: &[[i8; 4]], fg: u32| {
+            for &[x0, y0, x1, y1] in list {
+                shot_core::raster::draw_capsule_aa(
+                    buf,
+                    band,
+                    cx + x0 as f32,
+                    cy + y0 as f32,
+                    cx + x1 as f32,
+                    cy + y1 as f32,
+                    1.35,
+                    0xB000_0000,
+                );
+                shot_core::raster::draw_capsule_aa(
+                    buf,
+                    band,
+                    cx + x0 as f32,
+                    cy + y0 as f32,
+                    cx + x1 as f32,
+                    cy + y1 as f32,
+                    0.85,
+                    fg,
+                );
+            }
+        };
+        match tool {
+            ToolKind::Pencil => {
+                const BODY: [[i8; 4]; 4] = [
+                    [2, -6, 14, -18],
+                    [6, -2, 18, -14],
+                    [14, -18, 18, -14],
+                    [2, -6, 6, -2],
+                ];
+                const NIB: [[i8; 4]; 2] = [[0, 0, 2, -6], [0, 0, 6, -2]];
+                segs(&mut pixels, &BODY, 0xFFFF_FFFF);
+                segs(&mut pixels, &NIB, col);
+            }
+            ToolKind::Marker => {
+                shot_core::raster::draw_circle_fill_aa(
+                    &mut pixels,
+                    band,
+                    cx,
+                    cy,
+                    4.0,
+                    (col & 0x00FF_FFFF) | 0x6600_0000,
+                );
+                const BODY: [[i8; 4]; 4] = [
+                    [3, -8, 13, -18],
+                    [8, -3, 18, -13],
+                    [13, -18, 18, -13],
+                    [3, -8, 8, -3],
+                ];
+                const TIP: [[i8; 4]; 3] = [[3, -8, 0, -2], [0, -2, 4, 0], [4, 0, 8, -3]];
+                segs(&mut pixels, &BODY, 0xFFFF_FFFF);
+                segs(&mut pixels, &TIP, col);
+            }
+            ToolKind::Blur => {
+                shot_core::raster::draw_circle_fill_aa(&mut pixels, band, cx, cy, 4.2, 0x55FF_FFFF);
+                shot_core::raster::draw_circle_ring_aa(&mut pixels, band, cx, cy, 4.2, 0.8, 0xFFFF_FFFF);
+                const BODY: [[i8; 4]; 4] = [
+                    [3, -8, 13, -18],
+                    [8, -3, 18, -13],
+                    [13, -18, 18, -13],
+                    [3, -8, 8, -3],
+                ];
+                const TIP: [[i8; 4]; 3] = [[3, -8, 0, -2], [0, -2, 4, 0], [4, 0, 8, -3]];
+                segs(&mut pixels, &BODY, 0xFFFF_FFFF);
+                segs(&mut pixels, &TIP, 0xFF38_BDF8);
+            }
+            ToolKind::Eraser => {
+                shot_core::raster::draw_circle_ring_aa(&mut pixels, band, cx, cy, 4.2, 0.85, 0xFFEF_4444);
+                const SLEEVE: [[i8; 4]; 3] = [[5, -10, 11, -16], [11, -16, 17, -10], [17, -10, 11, -4]];
+                const TIP: [[i8; 4]; 4] = [
+                    [1, -6, 5, -10],
+                    [11, -4, 7, 0],
+                    [1, -6, 7, 0],
+                    [5, -10, 11, -4],
+                ];
+                segs(&mut pixels, &SLEEVE, 0xFFFF_FFFF);
+                segs(&mut pixels, &TIP, 0xFFF4_72B6);
+            }
+            _ => return ptr::null_mut(),
+        }
+
+        let bmi = super::top_down_bmi(SZ, SZ);
+        let mut bits: *mut c_void = ptr::null_mut();
+        let hbm_color = CreateDIBSection(
+            ptr::null_mut(),
+            &bmi,
+            DIB_RGB_COLORS,
+            &mut bits,
+            ptr::null_mut(),
+            0,
+        );
+        if hbm_color.is_null() || bits.is_null() {
+            if !hbm_color.is_null() {
+                DeleteObject(hbm_color);
+            }
+            return ptr::null_mut();
+        }
+        ptr::copy_nonoverlapping(pixels.as_ptr(), bits.cast::<u32>(), pixels.len());
+        let mask_zeros = [0u8; (SZ as usize / 8) * (SZ as usize)];
+        let hbm_mask = CreateBitmap(SZ as i32, SZ as i32, 1, 1, mask_zeros.as_ptr().cast::<c_void>());
+        if hbm_mask.is_null() {
+            DeleteObject(hbm_color);
+            return ptr::null_mut();
+        }
+        let ii = ICONINFO {
+            fIcon: 0,
+            xHotspot: hx,
+            yHotspot: hy,
+            hbmMask: hbm_mask,
+            hbmColor: hbm_color,
+        };
+        let hcur = CreateIconIndirect(&ii);
+        DeleteObject(hbm_mask);
+        DeleteObject(hbm_color);
+        self.hcur = hcur;
+        self.tool = tool;
+        self.color = color;
+        hcur
+    }
+}
+
+impl Drop for ToolCursorCache {
+    fn drop(&mut self) {
+        if !self.hcur.is_null() {
+            // SAFETY: Destroys cached custom HCURSOR on recording exit.
+            unsafe {
+                DestroyIcon(self.hcur);
+            }
+            self.hcur = ptr::null_mut();
+        }
+    }
+}
+
 /// Zero-bloat synthesized click sound player backed by `winmm.dll` `PlaySoundA`.
 struct ClickSoundPlayer {
     winmm: *mut c_void,
@@ -353,6 +531,7 @@ struct RecCtx {
     session: RecordSessionState,
     fx_rt: MouseFxRuntime,
     cursor_guard: SystemCursorGuard,
+    tool_cursor: ToolCursorCache,
     click_sound: ClickSoundPlayer,
     capturer: Option<GdiRegionCapturer>,
     encoder: Option<ActiveEncoder>,
@@ -694,18 +873,28 @@ unsafe extern "system" fn catcher_wnd_proc(
             0
         }
         WM_SETCURSOR => {
-            let idc = if ctx.session.live_draw.popup_color_pos.is_some() {
-                IDC_ARROW
-            } else {
-                match ctx.session.live_draw.tool {
-                    ToolKind::Select => IDC_ARROW,
-                    ToolKind::Text => IDC_IBEAM,
-                    _ => IDC_CROSS,
+            if ctx.session.live_draw.popup_color_pos.is_some() {
+                let hcur = LoadCursorW(ptr::null_mut(), IDC_ARROW);
+                if !hcur.is_null() {
+                    SetCursor(hcur);
                 }
-            };
-            let hcur = LoadCursorW(ptr::null_mut(), idc);
-            if !hcur.is_null() {
-                SetCursor(hcur);
+            } else {
+                let tool = ctx.session.live_draw.tool;
+                let col = ctx.session.live_draw.tool_styles.color(tool);
+                let custom = ctx.tool_cursor.get_or_build(tool, col);
+                if !custom.is_null() {
+                    SetCursor(custom);
+                } else {
+                    let idc = match tool {
+                        ToolKind::Select => IDC_ARROW,
+                        ToolKind::Text => IDC_IBEAM,
+                        _ => IDC_CROSS,
+                    };
+                    let hcur = LoadCursorW(ptr::null_mut(), idc);
+                    if !hcur.is_null() {
+                        SetCursor(hcur);
+                    }
+                }
             }
             1
         }
@@ -1244,6 +1433,7 @@ pub fn run_recording_session(
         session,
         fx_rt: MouseFxRuntime::new(),
         cursor_guard: SystemCursorGuard::new(),
+        tool_cursor: ToolCursorCache::new(),
         click_sound,
         capturer: GdiRegionCapturer::new(region).ok(),
         encoder: None,
