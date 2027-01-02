@@ -179,6 +179,10 @@ struct XImage {
 }
 
 const EINTR: c_int = 4;
+const EAGAIN: c_int = 11;
+const POLLOUT: c_short = 0x0004;
+const POLLERR: c_short = 0x0008;
+const POLLHUP: c_short = 0x0010;
 
 extern "C" {
     fn __errno_location() -> *mut c_int;
@@ -564,16 +568,96 @@ impl LinuxAudioMixer {
     }
 }
 
-unsafe fn write_all_retry(fd: c_int, ptr: *const u8, len: usize) -> bool {
-    let mut written = 0usize;
-    while written < len {
-        let n = write(fd, ptr.add(written).cast::<c_void>(), len - written);
-        if n > 0 {
-            written += n as usize;
-        } else if n < 0 && *__errno_location() == EINTR {
-            continue;
+/// Non-blocking `poll()` dual-pipe writer for FFmpeg `pipe:0` (video) and optional `pipe:3` (audio).
+///
+/// Interleaves writes whenever either pipe becomes writable and enforces a 3-second stall timeout
+/// so a stuck or dead `ffmpeg` process can NEVER freeze the X11/Wayland UI event loop.
+unsafe fn write_dual_pipes_nonblock(
+    video_fd: c_int,
+    v_ptr: *const u8,
+    v_len: usize,
+    audio_fd: c_int,
+    a_ptr: *const u8,
+    a_len: usize,
+) -> bool {
+    let mut v_off = 0usize;
+    let mut a_off = if audio_fd >= 0 { 0usize } else { a_len };
+    let deadline_us = monotonic_micros().saturating_add(3_000_000);
+
+    while v_off < v_len || a_off < a_len {
+        let mut pfds = [
+            PollFd { fd: -1, events: 0, revents: 0 },
+            PollFd { fd: -1, events: 0, revents: 0 },
+        ];
+        let mut nfds: c_ulong = 0;
+        let v_slot = if v_off < v_len {
+            let idx = nfds as usize;
+            pfds[idx] = PollFd { fd: video_fd, events: POLLOUT, revents: 0 };
+            nfds += 1;
+            Some(idx)
         } else {
+            None
+        };
+        let a_slot = if a_off < a_len && audio_fd >= 0 {
+            let idx = nfds as usize;
+            pfds[idx] = PollFd { fd: audio_fd, events: POLLOUT, revents: 0 };
+            nfds += 1;
+            Some(idx)
+        } else {
+            None
+        };
+
+        let now = monotonic_micros();
+        if now >= deadline_us {
             return false;
+        }
+        let rem_ms = (((deadline_us - now) / 1000).clamp(1, 500)) as c_int;
+        let rc = poll(pfds.as_mut_ptr(), nfds, rem_ms);
+        if rc < 0 {
+            if *__errno_location() == EINTR {
+                continue;
+            }
+            return false;
+        }
+        if rc == 0 {
+            continue;
+        }
+
+        if let Some(i) = a_slot {
+            let rev = pfds[i].revents;
+            if (rev & (POLLERR | POLLHUP)) != 0 {
+                a_off = a_len;
+            } else if (rev & POLLOUT) != 0 {
+                let n = write(audio_fd, a_ptr.add(a_off).cast::<c_void>(), a_len - a_off);
+                if n > 0 {
+                    a_off += n as usize;
+                } else if n < 0 {
+                    let e = *__errno_location();
+                    if e != EINTR && e != EAGAIN {
+                        a_off = a_len;
+                    }
+                }
+            }
+        }
+
+        if let Some(i) = v_slot {
+            let rev = pfds[i].revents;
+            if (rev & (POLLERR | POLLHUP)) != 0 {
+                return false;
+            }
+            if (rev & POLLOUT) != 0 {
+                let n = write(video_fd, v_ptr.add(v_off).cast::<c_void>(), v_len - v_off);
+                if n > 0 {
+                    v_off += n as usize;
+                } else if n < 0 {
+                    let e = *__errno_location();
+                    if e != EINTR && e != EAGAIN {
+                        return false;
+                    }
+                } else {
+                    return false;
+                }
+            }
         }
     }
     true
@@ -623,13 +707,18 @@ impl FfmpegPipe {
         out_arg.push_str(&path);
         out_arg.push('\0');
 
-        let mut argv: alloc::vec::Vec<*const c_char> = alloc::vec::Vec::with_capacity(52);
+        let with_audio = want_sys_audio || want_mic;
+        let mut argv: alloc::vec::Vec<*const c_char> = alloc::vec::Vec::with_capacity(60);
         let mut push = |s: &[u8]| argv.push(s.as_ptr().cast::<c_char>());
         push(b"ffmpeg\0");
         push(b"-y\0");
         push(b"-loglevel\0");
         push(b"error\0");
-        // Input 0: raw BGRA video frames
+        // Input 0: raw BGRA video frames (disable 5s probe so FFmpeg reads frame 1 immediately)
+        push(b"-probesize\0");
+        push(b"32\0");
+        push(b"-analyzeduration\0");
+        push(b"0\0");
         push(b"-thread_queue_size\0");
         push(b"64\0");
         push(b"-f\0");
@@ -642,22 +731,27 @@ impl FfmpegPipe {
         push(fps_arg.as_bytes());
         push(b"-i\0");
         push(b"pipe:0\0");
-        // Input 1: live-mixed 48 kHz stereo PCM audio (allows mid-recording mute/unmute!)
-        push(b"-thread_queue_size\0");
-        push(b"64\0");
-        push(b"-f\0");
-        push(b"s16le\0");
-        push(b"-ar\0");
-        push(b"48000\0");
-        push(b"-ac\0");
-        push(b"2\0");
-        push(b"-i\0");
-        push(b"pipe:3\0");
-
-        push(b"-map\0");
-        push(b"0:v\0");
-        push(b"-map\0");
-        push(b"1:a\0");
+        if with_audio {
+            // Input 1: live-mixed 48 kHz stereo PCM audio
+            push(b"-probesize\0");
+            push(b"32\0");
+            push(b"-analyzeduration\0");
+            push(b"0\0");
+            push(b"-thread_queue_size\0");
+            push(b"64\0");
+            push(b"-f\0");
+            push(b"s16le\0");
+            push(b"-ar\0");
+            push(b"48000\0");
+            push(b"-ac\0");
+            push(b"2\0");
+            push(b"-i\0");
+            push(b"pipe:3\0");
+            push(b"-map\0");
+            push(b"0:v\0");
+            push(b"-map\0");
+            push(b"1:a\0");
+        }
         push(b"-c:v\0");
         push(b"libx264\0");
         push(b"-preset\0");
@@ -666,26 +760,29 @@ impl FfmpegPipe {
         push(b"zerolatency\0");
         push(b"-pix_fmt\0");
         push(b"yuv420p\0");
-        push(b"-c:a\0");
-        push(b"aac\0");
-        push(b"-b:a\0");
-        push(b"128k\0");
+        if with_audio {
+            push(b"-c:a\0");
+            push(b"aac\0");
+            push(b"-b:a\0");
+            push(b"128k\0");
+            push(b"-shortest\0");
+        } else {
+            push(b"-an\0");
+        }
         push(b"-movflags\0");
         push(b"+faststart\0");
-        push(b"-shortest\0");
         push(out_arg.as_bytes());
         argv.push(ptr::null());
 
         let mut fds = [0 as c_int; 2];
-        let mut afds = [0 as c_int; 2];
-        // SAFETY: Dual POSIX pipes (video `pipe:0`, stereo 48kHz PCM `pipe:3`) to `ffmpeg`;
-        // strictly async-signal-safe syscalls between `fork()` and `execvp()`.
+        let mut afds = [-1 as c_int; 2];
+        // SAFETY: POSIX pipe(s) to `ffmpeg`; strictly async-signal-safe syscalls after `fork()`.
         unsafe {
             let _ = signal(SIGPIPE, SIG_IGN);
             if pipe(fds.as_mut_ptr()) != 0 {
                 return None;
             }
-            if pipe(afds.as_mut_ptr()) != 0 {
+            if with_audio && pipe(afds.as_mut_ptr()) != 0 {
                 let _ = close(fds[0]);
                 let _ = close(fds[1]);
                 return None;
@@ -694,29 +791,43 @@ impl FfmpegPipe {
             if pid < 0 {
                 let _ = close(fds[0]);
                 let _ = close(fds[1]);
-                let _ = close(afds[0]);
-                let _ = close(afds[1]);
+                if afds[0] >= 0 { let _ = close(afds[0]); }
+                if afds[1] >= 0 { let _ = close(afds[1]); }
                 return None;
             }
             if pid == 0 {
                 let _ = signal(SIGPIPE, SIG_DFL);
                 let _ = close(fds[1]);
-                let _ = close(afds[1]);
+                if afds[1] >= 0 { let _ = close(afds[1]); }
                 let _ = dup2(fds[0], 0);
                 let _ = close(fds[0]);
-                let _ = dup2(afds[0], 3);
-                if afds[0] != 3 {
-                    let _ = close(afds[0]);
+                if afds[0] >= 0 {
+                    let _ = dup2(afds[0], 3);
+                    if afds[0] != 3 {
+                        let _ = close(afds[0]);
+                    }
                 }
                 execvp(b"ffmpeg\0".as_ptr().cast::<c_char>(), argv.as_ptr());
                 _exit(127);
             }
             let _ = close(fds[0]);
-            let _ = close(afds[0]);
-            // Enlarge video pipe buffer to 1 MB (best-effort) to reduce blocking during raw BGRA writes.
+            if afds[0] >= 0 { let _ = close(afds[0]); }
+            // Enlarge video pipe buffer to 1 MB (best-effort) and switch write fds to O_NONBLOCK.
             let _ = fcntl(fds[1], F_SETPIPE_SZ, 1 << 20);
+            let fl = fcntl(fds[1], F_GETFL);
+            if fl >= 0 {
+                let _ = fcntl(fds[1], F_SETFL, fl | O_NONBLOCK);
+            }
+            if afds[1] >= 0 {
+                let afl = fcntl(afds[1], F_GETFL);
+                if afl >= 0 {
+                    let _ = fcntl(afds[1], F_SETFL, afl | O_NONBLOCK);
+                }
+            }
             let mut audio = LinuxAudioMixer::new();
-            audio.sync(want_sys_audio, want_mic);
+            if with_audio {
+                audio.sync(want_sys_audio, want_mic);
+            }
             Some(Self {
                 pid,
                 stdin_fd: fds[1],
@@ -732,7 +843,9 @@ impl FfmpegPipe {
     }
 
     fn sync_audio(&mut self, want_sys: bool, want_mic: bool) {
-        self.audio.sync(want_sys, want_mic);
+        if self.audio_fd >= 0 {
+            self.audio.sync(want_sys, want_mic);
+        }
     }
 
     fn push_frame(&mut self, pixels: &[u32]) -> bool {
@@ -743,20 +856,27 @@ impl FfmpegPipe {
         if byte_len != self.expected_bytes {
             return false;
         }
-        // SAFETY: Writes matching 48kHz stereo PCM (`pipe:3`) first (small ~6.4 KB chunk never
-        // blocks and keeps FFmpeg's dual-input probe fed), then full BGRA video frame (`pipe:0`),
-        // retrying `EINTR` so signals never truncate a frame mid-pipe at 65536 bytes.
-        unsafe {
-            if self.audio_fd >= 0 {
-                let stereo_frames = (48_000 / self.fps.max(1)) as usize;
-                let pcm = self.audio.next_chunk(stereo_frames);
-                let abytes = pcm.len() * 2;
-                let _ = write_all_retry(self.audio_fd, pcm.as_ptr().cast::<u8>(), abytes);
-            }
-            if !write_all_retry(self.stdin_fd, pixels.as_ptr().cast::<u8>(), byte_len) {
-                self.failed = true;
-                return false;
-            }
+        let (a_ptr, a_len) = if self.audio_fd >= 0 {
+            let stereo_frames = (48_000 / self.fps.max(1)) as usize;
+            let pcm = self.audio.next_chunk(stereo_frames);
+            (pcm.as_ptr().cast::<u8>(), pcm.len() * 2)
+        } else {
+            (ptr::null(), 0)
+        };
+        // SAFETY: Non-blocking `poll()` writer interleaves video & audio pipes with stall timeout.
+        let ok = unsafe {
+            write_dual_pipes_nonblock(
+                self.stdin_fd,
+                pixels.as_ptr().cast::<u8>(),
+                byte_len,
+                self.audio_fd,
+                a_ptr,
+                a_len,
+            )
+        };
+        if !ok {
+            self.failed = true;
+            return false;
         }
         self.frames += 1;
         true
