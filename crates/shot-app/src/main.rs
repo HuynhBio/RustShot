@@ -527,10 +527,27 @@ fn run() -> i32 {
         }
         Command::Ai(action) => ai_cmd::run_ai_command(&backend, action, &cfg),
         Command::Region
+        | Command::Window
         | Command::Gui
         | Command::Record
         | Command::Scroll
         | Command::Ocr(_) => {
+            let is_window_mode = effective_cmd == Command::Window;
+            if is_window_mode {
+                match backend.capture_window_direct() {
+                    Ok(Some(img)) => {
+                        let full = img.full_rect();
+                        return export_capture(&backend, img, full, &opts, &cfg, false, false);
+                    }
+                    Err(code) if code == shot_core::err::ERR_CANCELLED => return 0,
+                    Ok(None) | Err(_) => {}
+                }
+            }
+            let raw_windows = if is_window_mode {
+                backend.enumerate_windows()
+            } else {
+                Vec::new()
+            };
             let ocr_mode = match effective_cmd {
                 Command::Ocr(m) => Some(m),
                 _ => None,
@@ -547,14 +564,24 @@ fn run() -> i32 {
                 }
             };
 
-            let saved_last = if opts.last_region {
+            let saved_last = if !is_window_mode && opts.last_region {
                 load_last_region(&cfg).and_then(|r| r.intersect(bg.full_rect()))
             } else {
                 None
             };
 
+            let window_auto_accept = is_window_mode
+                && (opts.clipboard
+                    || opts.raw_stdout
+                    || opts.path.is_some()
+                    || opts.pin
+                    || opts.upload
+                    || opts.open_external);
             let ovl_cfg = OverlayConfig {
-                accept_on_select: direct_mode || opts.accept_on_select || cfg.accept_on_select,
+                accept_on_select: direct_mode
+                    || window_auto_accept
+                    || opts.accept_on_select
+                    || cfg.accept_on_select,
                 accept_as_copy: opts.clipboard,
                 last_region: saved_last,
                 dim_alpha: cfg.dim_alpha,
@@ -563,6 +590,20 @@ fn run() -> i32 {
                 language: active_lang,
             };
             let mut state = AppState::with_config(ovl_cfg, bg.width, bg.height);
+            if is_window_mode {
+                let full_local = bg.full_rect();
+                let mut local_windows: Vec<Rect> = raw_windows
+                    .into_iter()
+                    .filter_map(|r| {
+                        Rect::new(r.x - bg.origin_x, r.y - bg.origin_y, r.w, r.h)
+                            .intersect(full_local)
+                    })
+                    .collect();
+                if local_windows.is_empty() {
+                    local_windows = detect_window_rects(&bg);
+                }
+                state.set_window_rects(local_windows);
+            }
             state.shortcuts = cfg.shortcuts.clone();
             state.ai_config = cfg.ai.clone();
             state.active_color = cfg.default_color;
@@ -912,80 +953,6 @@ fn run() -> i32 {
                     0
                 }
             }
-        }
-        Command::Window => {
-            match backend.capture_window_direct() {
-                Ok(Some(img)) => {
-                    let full = img.full_rect();
-                    return export_capture(&backend, img, full, &opts, &cfg, false, false);
-                }
-                Err(code) if code == shot_core::err::ERR_CANCELLED => return 0,
-                Err(code) if code == shot_core::err::ERR_UNSUPPORTED => {
-                    // On Wayland DEs/WMs without a native click-to-pick window D-Bus call
-                    // (Hyprland, Sway, KDE, GNOME), open RustShot's own 1-click hover-to-snap
-                    // overlay so the user picks the target window directly (zero OS dialog).
-                    let raw_windows = backend.enumerate_windows();
-                    let bg = match backend.capture_screen(None) {
-                        Ok(i) => i,
-                        Err(c) => {
-                            write_err_code(b"error: capture failed: ", c);
-                            return 1;
-                        }
-                    };
-                    let full_local = bg.full_rect();
-                    let mut local_windows: Vec<Rect> = raw_windows
-                        .into_iter()
-                        .filter_map(|r| {
-                            Rect::new(r.x - bg.origin_x, r.y - bg.origin_y, r.w, r.h)
-                                .intersect(full_local)
-                        })
-                        .collect();
-                    if local_windows.is_empty() {
-                        local_windows = detect_window_rects(&bg);
-                    }
-                    let ovl_cfg = OverlayConfig {
-                        accept_on_select: true,
-                        accept_as_copy: opts.clipboard,
-                        last_region: None,
-                        dim_alpha: cfg.dim_alpha,
-                        hidden_buttons_mask: cfg.hidden_buttons_mask,
-                        enter_uploads: cfg.enter_uploads,
-                        language: active_lang,
-                    };
-                    let mut state = AppState::with_config(ovl_cfg, bg.width, bg.height);
-                    state.set_window_rects(local_windows);
-                    return match backend.run_overlay(&bg, &mut state) {
-                        Ok(OverlayAction::Save(r)) => {
-                            export_capture(&backend, bg, r, &opts, &cfg, false, false)
-                        }
-                        Ok(OverlayAction::Copy(r)) => {
-                            export_capture(&backend, bg, r, &opts, &cfg, true, false)
-                        }
-                        Ok(OverlayAction::Cancel) => 0,
-                        Ok(_) => 0,
-                        Err(c) => {
-                            write_err_code(b"error: overlay failed: ", c);
-                            1
-                        }
-                    };
-                }
-                Ok(None) | Err(_) => {}
-            }
-            let active = backend.active_window_rect();
-            let img = match backend.capture_screen(None) {
-                Ok(i) => i,
-                Err(code) => {
-                    write_err_code(b"error: capture failed: ", code);
-                    return 1;
-                }
-            };
-            let full = img.full_rect();
-            let crop = active
-                .and_then(|r| {
-                    Rect::new(r.x - img.origin_x, r.y - img.origin_y, r.w, r.h).intersect(full)
-                })
-                .unwrap_or(full);
-            export_capture(&backend, img, crop, &opts, &cfg, false, false)
         }
         Command::Full | Command::Screen { .. } => {
             let screen_index = match opts.command {
