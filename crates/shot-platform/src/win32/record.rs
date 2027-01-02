@@ -586,7 +586,20 @@ unsafe fn present_draw_overlay(ctx: &mut RecCtx, now_us: u64) {
     buf.fill(0x0000_0000);
 
     if has_strokes {
-        ctx.session.live_draw.render_preview_on_overlay(buf, w, h);
+        let bg_fallback;
+        let bg_slice: Option<&[u32]> = if ctx.session.live_draw.has_privacy_filters() {
+            if let Some(ref mut cap) = ctx.capturer {
+                cap.capture_slice(false, false).ok().map(|s| &*s)
+            } else {
+                bg_fallback = capture_bitblt_with_cursor(ctx.region, false).ok();
+                bg_fallback.as_ref().map(|f| &f.pixels[..])
+            }
+        } else {
+            None
+        };
+        ctx.session
+            .live_draw
+            .render_preview_on_overlay_with_bg(buf, w, h, bg_slice);
     }
     if has_fx {
         render_mouse_effects_overlay_premul(

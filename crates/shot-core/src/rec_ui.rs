@@ -15,7 +15,7 @@ use crate::mouse_fx::{CursorShape, MouseFxConfig, LARGE_CURSOR_COLORS};
 use crate::raster::{
     draw_capsule_aa, draw_circle_fill_aa, draw_circle_ring_aa, draw_oriented_selection_box,
     draw_rounded_rect_fill_aa, draw_rounded_rect_stroke_aa, render_annotations_band,
-    render_annotations_band_if,
+    render_annotations_band_if, render_filters_onto_transparent_overlay,
 };
 use crate::state::ResizeHandle;
 use crate::toolbar::{
@@ -1324,6 +1324,123 @@ impl LiveDrawState {
                 draw_oriented_selection_box(pixels, band, &obb, is_box, ann.kind.is_rotatable());
             }
         }
+        if let Some((cx, cy)) = self.popup_color_pos {
+            let tool = self.popup_tool;
+            let style = self.tool_styles.get(tool);
+            toolbar::render_color_popup_band(
+                pixels,
+                band,
+                cx,
+                cy,
+                tool,
+                style,
+                self.color_hue,
+                self.color_sat,
+                self.color_val,
+            );
+        }
+    }
+
+    /// Returns `true` if any active live annotation is a `Pixelate` or `Blur` filter.
+    #[inline]
+    #[must_use]
+    pub fn has_privacy_filters(&self) -> bool {
+        self.store
+            .active()
+            .iter()
+            .any(|a| matches!(a.kind, ToolKind::Pixelate | ToolKind::Blur))
+    }
+
+    /// Renders live preview onto a per-pixel alpha transparent overlay (`hwnd_draw` on Windows).
+    ///
+    /// When `bg_pixels` (`w × h` real desktop pixels) is provided, `Pixelate` and `Blur` render
+    /// **real live mosaic & smooth blur** directly on screen instead of dark placeholder shapes.
+    pub fn render_preview_on_overlay_with_bg(
+        &self,
+        pixels: &mut [u32],
+        w: u32,
+        h: u32,
+        bg_pixels: Option<&[u32]>,
+    ) {
+        if (self.store.is_empty() && self.popup_color_pos.is_none())
+            || w == 0
+            || h == 0
+            || pixels.len() < (w as usize) * (h as usize)
+        {
+            return;
+        }
+        let band = Rect::new(0, 0, w, h);
+        if !self.store.is_empty() {
+            if let Some(bg) = bg_pixels {
+                render_filters_onto_transparent_overlay(pixels, bg, w, h, &self.store);
+            }
+            render_annotations_band_if(pixels, band, &self.store, |k| {
+                !matches!(k, ToolKind::Pixelate | ToolKind::Blur)
+            });
+        }
+        if bg_pixels.is_none() {
+            for ann in self.store.active() {
+                if ann.kind == ToolKind::Pixelate {
+                    let x1 = (ann.p1.0 as i32).min(ann.p2.0 as i32);
+                    let y1 = (ann.p1.1 as i32).min(ann.p2.1 as i32);
+                    let x2 = (ann.p1.0 as i32).max(ann.p2.0 as i32);
+                    let y2 = (ann.p1.1 as i32).max(ann.p2.1 as i32);
+                    let rw = (x2 - x1).max(2) as f32;
+                    let rh = (y2 - y1).max(2) as f32;
+                    draw_rounded_rect_stroke_aa(
+                        pixels,
+                        band,
+                        x1 as f32,
+                        y1 as f32,
+                        rw,
+                        rh,
+                        2.0,
+                        1.0,
+                        theme::ACCENT_ORANGE,
+                    );
+                }
+            }
+        }
+        // Draw live orange caret when actively typing a Text annotation (never baked into video).
+        if let Some(tid) = self.editing_text_id {
+            if let Some(ann) = self
+                .store
+                .active()
+                .iter()
+                .rev()
+                .find(|a| a.kind == ToolKind::Text && a.extra_id == tid)
+            {
+                let (gw, gh) = self
+                    .store
+                    .text_entry(tid)
+                    .map_or((0, self.text_font_size as i32), |e| {
+                        (e.width as i32, (e.height as i32).max(e.font_size as i32))
+                    });
+                let cx = (ann.p1.0 as i32 + gw + 2) as f32;
+                let cy0 = ann.p1.1 as f32;
+                let cy1 = cy0 + (gh.max(16) as f32);
+                draw_capsule_aa(pixels, band, cx, cy0, cx, cy1, 1.0, theme::ACCENT_ORANGE);
+            }
+        }
+        // Draw oriented selection outline + grab handles + rotation knob (screen-only).
+        if let Some(sel_idx) = self.selected_ann {
+            if let Some(ann) = self.store.get(sel_idx) {
+                let obb = self.store.oriented_box(ann);
+                let is_box = matches!(
+                    ann.kind,
+                    ToolKind::Pencil
+                        | ToolKind::Marker
+                        | ToolKind::Blur
+                        | ToolKind::RectOutline
+                        | ToolKind::RectFilled
+                        | ToolKind::Circle
+                        | ToolKind::CircleFilled
+                        | ToolKind::Pixelate
+                );
+                draw_oriented_selection_box(pixels, band, &obb, is_box, ann.kind.is_rotatable());
+            }
+        }
+        // Draw floating right-click HSV Color Picker directly on the overlay when open.
         if let Some((cx, cy)) = self.popup_color_pos {
             let tool = self.popup_tool;
             let style = self.tool_styles.get(tool);

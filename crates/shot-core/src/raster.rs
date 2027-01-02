@@ -95,6 +95,170 @@ pub fn render_annotations_band(scratch: &mut [u32], band: Rect, store: &Annotati
     render_annotations_band_with_bg(scratch, band, store, None);
 }
 
+/// Renders ONLY `Pixelate` and `Blur` annotations onto a transparent `0x0000_0000` overlay
+/// buffer (`dst`) by sampling real screen pixels from `bg_pixels` (`w × h`), keeping all pixels
+/// outside the blurred/mosaic regions completely transparent (`0x0000_0000`).
+pub fn render_filters_onto_transparent_overlay(
+    dst: &mut [u32],
+    bg_pixels: &[u32],
+    w: u32,
+    h: u32,
+    store: &AnnotationStore,
+) {
+    let need = (w as usize).saturating_mul(h as usize);
+    if w == 0 || h == 0 || dst.len() < need || bg_pixels.len() < need {
+        return;
+    }
+    let band = Rect::new(0, 0, w, h);
+    let stride = w as usize;
+    let mut blur_scratch = BlurScratch::default();
+
+    for ann in store.active() {
+        match ann.kind {
+            ToolKind::Pixelate => {
+                let reg = rect_from_points(ann.p1, ann.p2);
+                if let Some(vis) = reg.intersect(band) {
+                    let vx = vis.x as usize;
+                    let vw = vis.w as usize;
+                    for ly in 0..vis.h as usize {
+                        let row = (vis.y as usize + ly) * stride + vx;
+                        for x in 0..vw {
+                            dst[row + x] = bg_pixels[row + x] | 0xFF00_0000;
+                        }
+                    }
+                    let blk = (ann.thickness as u32 * 2 + 6).clamp(6, 32);
+                    apply_pixelate_band_with_bg(dst, band, reg, blk, None);
+                }
+            }
+            ToolKind::Blur => {
+                let half_w = ((ann.thickness.saturating_mul(3)).max(12) as f32) * 0.5;
+                let rad = ((ann.thickness as u32) / 2 + 5).clamp(5, 14);
+                let pts = store.pencil_points(ann.extra_id);
+                let fallback = [ann.p1, ann.p2];
+                let slice = if pts.is_empty() { &fallback[..] } else { pts };
+                draw_blur_brush_onto_transparent(
+                    dst,
+                    bg_pixels,
+                    band,
+                    slice,
+                    half_w,
+                    rad,
+                    &mut blur_scratch,
+                );
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Renders a freehand Blur Brush stroke onto a transparent `0x0000_0000` premultiplied-alpha
+/// overlay buffer (`dst`) by blurring real pixels from `bg_pixels` inside a `±2*rad` halo.
+fn draw_blur_brush_onto_transparent(
+    dst: &mut [u32],
+    bg_pixels: &[u32],
+    band: Rect,
+    pts: &[(i16, i16)],
+    half_w: f32,
+    blur_radius: u32,
+    blur_scratch: &mut BlurScratch,
+) {
+    if pts.is_empty() {
+        return;
+    }
+    let pad = ceil_i32(half_w + 1.5);
+    let mut b_min_x = pts[0].0 as i32;
+    let mut b_max_x = b_min_x;
+    let mut b_min_y = pts[0].1 as i32;
+    let mut b_max_y = b_min_y;
+    for &(px, py) in pts.iter().skip(1) {
+        b_min_x = b_min_x.min(px as i32);
+        b_max_x = b_max_x.max(px as i32);
+        b_min_y = b_min_y.min(py as i32);
+        b_max_y = b_max_y.max(py as i32);
+    }
+    let vis_x0 = (b_min_x - pad).max(0);
+    let vis_x1 = (b_max_x + pad).min(band.w as i32 - 1);
+    let vis_y0 = (b_min_y - pad).max(0);
+    let vis_y1 = (b_max_y + pad).min(band.h as i32 - 1);
+    if vis_x0 > vis_x1 || vis_y0 > vis_y1 {
+        return;
+    }
+
+    let vw = (vis_x1 - vis_x0 + 1) as usize;
+    let vh = (vis_y1 - vis_y0 + 1) as usize;
+    let stride = band.w as usize;
+    let halo = (blur_radius * 2) as i32;
+    let sx0 = (vis_x0 - halo).max(0);
+    let sx1 = (vis_x1 + halo).min(band.w as i32 - 1);
+    let sw = (sx1 - sx0 + 1) as usize;
+    let max_ext_h = (crate::SCRATCH_BUF_PIXELS / sw.max(1)).max((halo * 2 + 1) as usize);
+    let max_strip_h = max_ext_h.saturating_sub((halo * 2) as usize).max(1).min(vh);
+
+    let mut y_off = 0usize;
+    while y_off < vh {
+        let sh = max_strip_h.min(vh - y_off);
+        let strip_y0 = vis_y0 + y_off as i32;
+        let strip_y1 = strip_y0 + sh as i32 - 1;
+        let sy0 = (strip_y0 - halo).max(0);
+        let sy1 = (strip_y1 + halo).min(band.h as i32 - 1);
+        let sh_ext = (sy1 - sy0 + 1) as usize;
+        let ext_count = sw * sh_ext;
+        if blur_scratch.halo_buf.len() < ext_count {
+            blur_scratch.halo_buf.resize(ext_count, 0);
+        }
+        for hy in 0..sh_ext {
+            let iy = (sy0 + hy as i32) as usize;
+            let dst_row = hy * sw;
+            let bg_row = iy * stride + sx0 as usize;
+            for hx in 0..sw {
+                blur_scratch.halo_buf[dst_row + hx] = bg_pixels[bg_row + hx] | 0xFF00_0000;
+            }
+        }
+        let count = vw * sh;
+        if blur_scratch.cov_mask.len() < count {
+            blur_scratch.cov_mask.resize(count, 0);
+        }
+        blur_scratch.cov_mask[..count].fill(0);
+        rasterize_polyline_cov_mask(
+            pts,
+            vis_x0,
+            strip_y0,
+            vw,
+            sh,
+            half_w,
+            &mut blur_scratch.cov_mask[..count],
+        );
+
+        let src_rect = Rect::new(sx0, sy0, sw as u32, sh_ext as u32);
+        let mut halo_buf = core::mem::take(&mut blur_scratch.halo_buf);
+        apply_box_blur_band_with_scratch(&mut halo_buf, src_rect, src_rect, blur_radius, blur_scratch);
+        apply_box_blur_band_with_scratch(&mut halo_buf, src_rect, src_rect, blur_radius, blur_scratch);
+
+        let inner_dx = (vis_x0 - sx0) as usize;
+        let inner_dy = (strip_y0 - sy0) as usize;
+        for ly in 0..sh {
+            let m_row = ly * vw;
+            let h_row = (inner_dy + ly) * sw + inner_dx;
+            let dst_row = (strip_y0 as usize + ly) * stride + vis_x0 as usize;
+            for lx in 0..vw {
+                let c = blur_scratch.cov_mask[m_row + lx] as u32;
+                if c == 255 {
+                    dst[dst_row + lx] = halo_buf[h_row + lx] | 0xFF00_0000;
+                } else if c > 0 {
+                    let bpx = halo_buf[h_row + lx];
+                    let br = (((bpx >> 16) & 0xFF) * c + 127) / 255;
+                    let bg = (((bpx >> 8) & 0xFF) * c + 127) / 255;
+                    let bb = ((bpx & 0xFF) * c + 127) / 255;
+                    // Premultiplied ARGB32 for `UpdateLayeredWindow(ULW_ALPHA)`.
+                    dst[dst_row + lx] = (c << 24) | (br << 16) | (bg << 8) | bb;
+                }
+            }
+        }
+        blur_scratch.halo_buf = halo_buf;
+        y_off += sh;
+    }
+}
+
 /// Renders active annotations in `store` matching `predicate` into `scratch`, clipped to `band`.
 pub fn render_annotations_band_if(
     scratch: &mut [u32],
