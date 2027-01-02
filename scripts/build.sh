@@ -3,6 +3,7 @@
 #
 # Usage:
 #   ./scripts/build.sh
+#   ./scripts/build.sh --fresh
 #   ./scripts/build.sh --profile release
 #   ./scripts/build.sh --check-only
 #   ./scripts/build.sh --skip-tests --max-size-kb 250
@@ -12,6 +13,7 @@ set -euo pipefail
 PROFILE="release-min"
 SKIP_TESTS=0
 CHECK_ONLY=0
+FRESH=0
 MAX_SIZE_KB=1024
 
 while [[ $# -gt 0 ]]; do
@@ -28,12 +30,16 @@ while [[ $# -gt 0 ]]; do
             CHECK_ONLY=1
             shift
             ;;
+        --fresh)
+            FRESH=1
+            shift
+            ;;
         --max-size-kb)
             MAX_SIZE_KB="${2:-1024}"
             shift 2
             ;;
         -h|--help)
-            echo "Usage: $0 [--profile release-min|release|dev] [--skip-tests] [--check-only] [--max-size-kb N]"
+            echo "Usage: $0 [--fresh] [--profile release-min|release|dev] [--skip-tests] [--check-only] [--max-size-kb N]"
             exit 0
             ;;
         *)
@@ -86,6 +92,30 @@ print_missing_deps_summary() {
         printf "%s============================================================%s\n" "$C_YELLOW" "$C_RESET"
     fi
 }
+
+if [[ "$FRESH" -eq 1 ]]; then
+    step "0. Checking & updating latest source code (--fresh)"
+    command -v git >/dev/null 2>&1 || fail "git not found. Install git to use --fresh."
+    git rev-parse --is-inside-work-tree >/dev/null 2>&1 || fail "Not a git repository."
+    BRANCH="$(git rev-parse --abbrev-ref HEAD)"
+    git fetch --prune || fail "git fetch failed (check network/remote)."
+    LOCAL_REV="$(git rev-parse HEAD)"
+    if REMOTE_REV="$(git rev-parse '@{u}' 2>/dev/null)"; then
+        if [[ "$LOCAL_REV" == "$REMOTE_REV" ]]; then
+            ok "Already up to date on '$BRANCH' ($(git rev-parse --short HEAD))"
+        else
+            if [[ -n "$(git status --porcelain --untracked-files=no)" ]]; then
+                fail "Tracked local changes detected; commit or stash them before running --fresh."
+            fi
+            OLD_SHORT="$(git rev-parse --short HEAD)"
+            git pull --ff-only || fail "git pull --ff-only failed (branch diverged from upstream)."
+            NEW_SHORT="$(git rev-parse --short HEAD)"
+            ok "Updated '$BRANCH': $OLD_SHORT -> $NEW_SHORT"
+        fi
+    else
+        warn "No upstream tracking branch set for '$BRANCH'; skipping pull."
+    fi
+fi
 
 step "1. Checking Rust toolchain & C linker"
 command -v rustc >/dev/null 2>&1 || fail "rustc not found. Install Rust via https://rustup.rs"

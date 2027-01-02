@@ -3,6 +3,7 @@
     RustShot Windows dependency checker, Zero-Bloat policy verifier, and builder.
 .EXAMPLE
     .\scripts\build.ps1
+    .\scripts\build.ps1 -Fresh
     .\scripts\build.ps1 -Profile release
     .\scripts\build.ps1 -CheckOnly
     .\scripts\build.ps1 -SkipTests -MaxSizeKB 250
@@ -13,6 +14,7 @@ param(
     [string]$Profile = "release-min",
     [switch]$SkipTests,
     [switch]$CheckOnly,
+    [switch]$Fresh,
     [int]$MaxSizeKB = 1024
 )
 
@@ -26,6 +28,40 @@ function Write-Warn([string]$Msg) { Write-Host "  [WARN] $Msg" -ForegroundColor 
 function Write-Fail([string]$Msg) { Write-Host "  [FAIL] $Msg" -ForegroundColor Red; exit 1 }
 
 try {
+    if ($Fresh) {
+        Write-Step "0. Checking & updating latest source code (-Fresh)"
+        if (-not (Get-Command git -ErrorAction SilentlyContinue)) {
+            Write-Fail "git not found. Install git to use -Fresh."
+        }
+        $inRepo = (& git rev-parse --is-inside-work-tree 2>$null)
+        if ($LASTEXITCODE -ne 0 -or $inRepo -ne "true") {
+            Write-Fail "Not a git repository."
+        }
+        $branch = (& git rev-parse --abbrev-ref HEAD)
+        & git fetch --prune
+        if ($LASTEXITCODE -ne 0) { Write-Fail "git fetch failed (check network/remote)." }
+        $localRev = (& git rev-parse HEAD)
+        $remoteRev = (& git rev-parse "@{u}" 2>$null)
+        if ($LASTEXITCODE -eq 0 -and $remoteRev) {
+            if ($localRev -eq $remoteRev) {
+                $shortRev = (& git rev-parse --short HEAD)
+                Write-Ok "Already up to date on '$branch' ($shortRev)"
+            } else {
+                $dirty = (& git status --porcelain --untracked-files=no)
+                if ($dirty) {
+                    Write-Fail "Tracked local changes detected; commit or stash them before running -Fresh."
+                }
+                $oldShort = (& git rev-parse --short HEAD)
+                & git pull --ff-only
+                if ($LASTEXITCODE -ne 0) { Write-Fail "git pull --ff-only failed (branch diverged from upstream)." }
+                $newShort = (& git rev-parse --short HEAD)
+                Write-Ok "Updated '$branch': $oldShort -> $newShort"
+            }
+        } else {
+            Write-Warn "No upstream tracking branch set for '$branch'; skipping pull."
+        }
+    }
+
     Write-Step "1. Checking Rust toolchain & Windows build tools"
 
     if (-not (Get-Command rustc -ErrorAction SilentlyContinue)) {
