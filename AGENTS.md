@@ -57,3 +57,9 @@ Every phase is incomplete until all of the following pass:
    - **Phase 4:** `< 450 KB`
    - **Final KPIs:** binary `< 1 MB` (`1024 KB`), idle RAM `0 MB`, 1080p RAM `< 14 MB`, idle CPU `0.0%`, cold start `< 15 ms`.
 
+## 8. Auto-Commit & Push Workflow
+
+- Whenever a task modifies tracked source code or documentation files and all verification gates in Section 7 pass (`cargo test --workspace`, `cargo clippy --workspace --all-targets -- -W clippy::perf -D warnings`, `cargo check-linux`, and `release-min` KPI build), automatically stage only the intended project files, create a concise conventional commit, and push to `origin main` without asking for confirmation.
+- Never stage untracked local/agent artifacts (such as `.agents/`, `graphify-out/`, `Screenshots/desktop.ini`, or temporary scratch files).
+- Skip commit/push for pure Q&A or read-only tasks with no source/doc changes.
+
