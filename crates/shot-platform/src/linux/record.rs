@@ -249,10 +249,8 @@ impl X11LiveOverlay {
             let mut ovl_fx = session.mouse_fx;
             // Magnifier requires opaque background pixels; render it directly on captured video frames.
             ovl_fx.magnifier = false;
-            // Active drawing tool cursor has higher priority than large-cursor shape FX.
-            if session.live_draw.enabled {
-                ovl_fx.large_cursor = false;
-            }
+            // Active drawing tools override Large Cursor FX; Select has lower priority than FX.
+            ovl_fx.large_cursor = session.effective_large_cursor();
             render_mouse_effects_on_frame(
                 &mut self.buf[..len],
                 self.w,
@@ -2130,9 +2128,7 @@ pub fn run_recording_session(
                                 } else {
                                     session.live_draw.render_on_frame(&mut frame_scratch, region.w, region.h);
                                     let mut eff_fx = session.mouse_fx;
-                                    if session.live_draw.enabled {
-                                        eff_fx.large_cursor = false;
-                                    }
+                                    eff_fx.large_cursor = session.effective_large_cursor();
                                     render_mouse_effects_on_frame(
                                         &mut frame_scratch,
                                         region.w,

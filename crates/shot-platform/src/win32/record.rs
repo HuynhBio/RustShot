@@ -783,7 +783,7 @@ unsafe fn begin_recording(hwnd: HWND, ctx: &mut RecCtx) {
     let now = monotonic_micros();
     ctx.session.start_recording(now, if actual_fmt == want_fmt { fps } else { 0 });
     sync_bar_window_height(hwnd, ctx);
-    let eff_large = ctx.session.mouse_fx.large_cursor && !ctx.session.live_draw.enabled;
+    let eff_large = ctx.session.effective_large_cursor();
     ctx.cursor_guard.sync(
         eff_large,
         ctx.session.mouse_fx.cursor_shape,
@@ -1108,6 +1108,15 @@ unsafe extern "system" fn catcher_wnd_proc(
                         .apply_tool_shortcut(kc, Modifiers { shift, ctrl })
                 })
             {
+                if ctx.session.phase == RecordPhase::Recording
+                    || ctx.session.phase == RecordPhase::Paused
+                {
+                    ctx.cursor_guard.sync(
+                        ctx.session.effective_large_cursor(),
+                        ctx.session.mouse_fx.cursor_shape,
+                        ctx.session.mouse_fx.cursor_color(),
+                    );
+                }
                 if !ctx.hwnd_bar.is_null() {
                     InvalidateRect(ctx.hwnd_bar, ptr::null(), 0);
                 }
@@ -1119,6 +1128,15 @@ unsafe extern "system" fn catcher_wnd_proc(
                     present_draw_overlay(ctx, monotonic_micros());
                 } else if ctx.session.live_draw.tool != ToolKind::Select {
                     ctx.session.live_draw.set_tool(ToolKind::Select);
+                    if ctx.session.phase == RecordPhase::Recording
+                        || ctx.session.phase == RecordPhase::Paused
+                    {
+                        ctx.cursor_guard.sync(
+                            ctx.session.effective_large_cursor(),
+                            ctx.session.mouse_fx.cursor_shape,
+                            ctx.session.mouse_fx.cursor_color(),
+                        );
+                    }
                     if !ctx.hwnd_bar.is_null() {
                         InvalidateRect(ctx.hwnd_bar, ptr::null(), 0);
                     }
@@ -1316,8 +1334,7 @@ unsafe extern "system" fn bar_wnd_proc(
                 if ctx.session.phase == RecordPhase::Recording
                     || ctx.session.phase == RecordPhase::Paused
                 {
-                    let eff_large =
-                        ctx.session.mouse_fx.large_cursor && !ctx.session.live_draw.enabled;
+                    let eff_large = ctx.session.effective_large_cursor();
                     ctx.cursor_guard.sync(
                         eff_large,
                         ctx.session.mouse_fx.cursor_shape,
@@ -1409,8 +1426,7 @@ unsafe extern "system" fn bar_wnd_proc(
             poll_mouse_state(ctx, now);
             present_draw_overlay(ctx, now);
             if ctx.session.tick(now) {
-                let eff_large =
-                    ctx.session.mouse_fx.large_cursor && !ctx.session.live_draw.enabled;
+                let eff_large = ctx.session.effective_large_cursor();
                 let want_cursor = !eff_large;
                 let need_alpha = !ctx.session.live_draw.store.is_empty()
                     || ctx.session.mouse_fx.any_enabled();

@@ -948,6 +948,20 @@ impl RecordSessionState {
         }
     }
 
+    /// Returns `true` when the Large Cursor mouse FX should be displayed.
+    ///
+    /// Priority order:
+    /// 1. Active drawing tools (`live_draw.enabled && tool != ToolKind::Select`) — highest priority
+    /// 2. Large Cursor FX (`mouse_fx.large_cursor`)
+    /// 3. `Select` pointer mode (`ToolKind::Select`) — lower priority than Large Cursor FX
+    #[inline]
+    #[must_use]
+    pub const fn effective_large_cursor(&self) -> bool {
+        self.mouse_fx.large_cursor
+            && !(self.live_draw.enabled
+                && !matches!(self.live_draw.canvas.tool, ToolKind::Select))
+    }
+
     /// Top Y coordinate of the Live Draw sub-row when `live_draw.enabled` is true.
     #[inline]
     #[must_use]
@@ -1753,7 +1767,25 @@ pub fn render_rec_bar(buf: &mut [u32], state: &RecordSessionState) {
             let cy = by + 11.0;
             let active = state.live_draw.tool == tool;
             let hit = RecBarHit::SelectDrawTool(i as u8);
-            let (bg, fg, border_col) = if tool.has_color() {
+            let (bg, fg, border_col) = if tool == ToolKind::Select {
+                const COL_SELECT_ACCENT: u32 = 0xFF38_BDF8;
+                const COL_SELECT_TINT: u32 = 0x3838_BDF8;
+                let bg = if active {
+                    COL_SELECT_TINT
+                } else if state.hovered == Some(hit) {
+                    COL_PILL_HOVER
+                } else {
+                    COL_PILL_BG
+                };
+                let fg = if active {
+                    COL_SELECT_ACCENT
+                } else if state.hovered == Some(hit) {
+                    theme::WHITE
+                } else {
+                    0xFFD1_D5DB
+                };
+                (bg, fg, COL_SELECT_ACCENT)
+            } else if tool.has_color() {
                 let tcol = state.live_draw.tool_styles.color(tool) | 0xFF00_0000;
                 let is_dark = toolbar::color_luminance(tcol) < 52;
                 let bg = if active {
@@ -1786,15 +1818,21 @@ pub fn render_rec_bar(buf: &mut [u32], state: &RecordSessionState) {
             };
             draw_rounded_rect_fill_aa(buf, band, bx, by, 19.0, 22.0, 5.0, bg);
             if active {
-                draw_rounded_rect_stroke_aa(buf, band, bx, by, 19.0, 22.0, 5.0, 0.6, border_col);
+                draw_rounded_rect_stroke_aa(buf, band, bx, by, 19.0, 22.0, 5.0, 0.85, border_col);
+            }
+            if i == 0 {
+                // Visual separator isolating the explicit Select mode button from drawing tools.
+                draw_capsule_aa(buf, band, bx + 20.0, by + 3.0, bx + 20.0, by + 19.0, 0.45, theme::SURFACE_BORDER);
             }
             match tool {
                 ToolKind::Select => {
-                    draw_capsule_aa(buf, band, cx - 3.5, cy - 5.5, cx - 3.5, cy + 4.5, 0.85, fg);
-                    draw_capsule_aa(buf, band, cx - 3.5, cy - 5.5, cx + 4.5, cy + 1.2, 0.85, fg);
-                    draw_capsule_aa(buf, band, cx - 3.5, cy + 4.5, cx - 0.3, cy + 1.8, 0.85, fg);
-                    draw_capsule_aa(buf, band, cx - 0.3, cy + 1.8, cx + 4.5, cy + 1.2, 0.85, fg);
-                    draw_capsule_aa(buf, band, cx + 0.5, cy + 2.0, cx + 2.8, cy + 5.8, 0.85, fg);
+                    // Crisp, bold pointer-arrow icon (explicit Select mode indicator).
+                    draw_capsule_aa(buf, band, cx - 3.6, cy - 6.0, cx - 3.6, cy + 4.8, 1.0, fg);
+                    draw_capsule_aa(buf, band, cx - 3.6, cy - 6.0, cx + 4.8, cy + 1.0, 1.0, fg);
+                    draw_capsule_aa(buf, band, cx - 3.6, cy + 4.8, cx - 0.4, cy + 1.8, 0.95, fg);
+                    draw_capsule_aa(buf, band, cx - 0.4, cy + 1.8, cx + 4.8, cy + 1.0, 0.95, fg);
+                    draw_capsule_aa(buf, band, cx - 1.5, cy - 2.0, cx + 0.5, cy + 0.5, 1.35, fg);
+                    draw_capsule_aa(buf, band, cx + 0.4, cy + 2.0, cx + 3.0, cy + 6.0, 1.05, fg);
                 }
                 ToolKind::Pencil => {
                     draw_capsule_aa(buf, band, cx - 4.5, cy + 4.5, cx + 4.5, cy - 4.5, 1.0, fg);
@@ -1869,10 +1907,13 @@ pub fn render_rec_bar(buf: &mut [u32], state: &RecordSessionState) {
             }
         }
 
-        // Row B: Color Swatch pill (toggles full HSV Color Picker) + UNDO / REDO / CLR
+        // Row B: Active Select badge or Color Swatch pill + UNDO / REDO / CLR
         let row_b = dy + 28.0;
         let cp_open = state.live_draw.color_picker_open;
-        let cp_bg = if cp_open {
+        let plain_select = state.live_draw.active_style_tool().is_none();
+        let cp_bg = if plain_select {
+            0x2838_BDF8
+        } else if cp_open {
             theme::ACTIVE_TINT
         } else if state.hovered == Some(RecBarHit::ToggleDrawColorPicker) {
             COL_PILL_HOVER
@@ -1880,19 +1921,25 @@ pub fn render_rec_bar(buf: &mut [u32], state: &RecordSessionState) {
             COL_PILL_BG
         };
         draw_rounded_rect_fill_aa(buf, band, 11.0, row_b, 105.0, 20.0, 5.0, cp_bg);
-        if cp_open {
-            draw_rounded_rect_stroke_aa(buf, band, 11.0, row_b, 105.0, 20.0, 5.0, 0.65, theme::ACCENT_ORANGE);
+        if plain_select {
+            draw_rounded_rect_stroke_aa(buf, band, 11.0, row_b, 105.0, 20.0, 5.0, 0.65, 0xFF38_BDF8);
+            draw_circle_fill_aa(buf, band, 23.0, row_b + 10.0, 3.8, 0xFF38_BDF8);
+            draw_ascii_5x7(buf, band, 34, (row_b as i32) + 7, b"SELECT", 0xFF38_BDF8);
+        } else {
+            if cp_open {
+                draw_rounded_rect_stroke_aa(buf, band, 11.0, row_b, 105.0, 20.0, 5.0, 0.65, theme::ACCENT_ORANGE);
+            }
+            draw_circle_fill_aa(buf, band, 24.0, row_b + 10.0, 6.2, state.live_draw.color());
+            draw_circle_ring_aa(buf, band, 24.0, row_b + 10.0, 7.0, 0.9, theme::WHITE);
+            draw_ascii_5x7(
+                buf,
+                band,
+                38,
+                (row_b as i32) + 7,
+                b"COLOR",
+                if cp_open { theme::ACCENT_ORANGE } else { theme::WHITE },
+            );
         }
-        draw_circle_fill_aa(buf, band, 24.0, row_b + 10.0, 6.2, state.live_draw.color());
-        draw_circle_ring_aa(buf, band, 24.0, row_b + 10.0, 7.0, 0.9, theme::WHITE);
-        draw_ascii_5x7(
-            buf,
-            band,
-            38,
-            (row_b as i32) + 7,
-            b"COLOR",
-            if cp_open { theme::ACCENT_ORANGE } else { theme::WHITE },
-        );
 
         let u_bg = if state.hovered == Some(RecBarHit::DrawUndo) { COL_PILL_HOVER } else { COL_PILL_BG };
         draw_rounded_rect_fill_aa(buf, band, 124.0, row_b, 58.0, 20.0, 5.0, u_bg);
