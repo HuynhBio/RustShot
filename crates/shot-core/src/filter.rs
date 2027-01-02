@@ -25,6 +25,20 @@ pub fn apply_pixelate_band_with_bg(
     block_size: u32,
     bg: Option<&RawImage>,
 ) {
+    let bg_slice = bg.map(|img| (&img.pixels[..], img.width, img.height));
+    apply_pixelate_band_from_slice(scratch, band, region, block_size, bg_slice);
+}
+
+/// Applies deterministic integer pixelation (mosaic) clipped to `band`, optionally sampling
+/// source pixels from a raw `(pixels, width, height)` background slice so both Screenshot
+/// dirty-rect repaints and Record transparent overlays execute the exact same algorithm.
+pub fn apply_pixelate_band_from_slice(
+    scratch: &mut [u32],
+    band: Rect,
+    region: Rect,
+    block_size: u32,
+    bg: Option<(&[u32], u32, u32)>,
+) {
     let Some(vis) = region.intersect(band) else {
         return;
     };
@@ -53,16 +67,16 @@ pub fn apply_pixelate_band_with_bg(
             let mut sum_b: u32 = 0;
             let mut count: u32 = 0;
 
-            if let Some(bg_img) = bg {
+            if let Some((bg_pixels, bg_w, bg_h)) = bg {
                 let fy0 = by.max(region.y).max(0);
-                let fy1 = (by + blk).min(reg_y2).min(bg_img.height as i32);
+                let fy1 = (by + blk).min(reg_y2).min(bg_h as i32);
                 let fx0 = bx.max(region.x).max(0);
-                let fx1 = (bx + blk).min(reg_x2).min(bg_img.width as i32);
-                let bg_stride = bg_img.width as usize;
+                let fx1 = (bx + blk).min(reg_x2).min(bg_w as i32);
+                let bg_stride = bg_w as usize;
                 for y in fy0..fy1 {
                     let row_off = (y as usize) * bg_stride;
                     for x in fx0..fx1 {
-                        let px = bg_img.pixels[row_off + x as usize];
+                        let px = bg_pixels[row_off + x as usize];
                         sum_b += px & 0xFF;
                         sum_g += (px >> 8) & 0xFF;
                         sum_r += (px >> 16) & 0xFF;

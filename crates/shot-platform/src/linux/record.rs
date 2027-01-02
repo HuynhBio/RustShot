@@ -1351,6 +1351,7 @@ type XPutImageFn = unsafe extern "C" fn(
 type XPendingFn = unsafe extern "C" fn(*mut c_void) -> c_int;
 type XNextEventFn = unsafe extern "C" fn(*mut c_void, *mut XEvent) -> c_int;
 type XFlushFn = unsafe extern "C" fn(*mut c_void) -> c_int;
+type XSyncFn = unsafe extern "C" fn(*mut c_void, c_int) -> c_int;
 type XLookupKeysymFn = unsafe extern "C" fn(*mut XKeyEvent, c_int) -> c_ulong;
 
 /// Non-blocking synthesized click sound player for Linux (`paplay` / `aplay` via double-fork).
@@ -1670,6 +1671,7 @@ pub fn run_recording_session(
         let x_pending: XPendingFn = x11.symbol(b"XPending\0")?;
         let x_next_ev: XNextEventFn = x11.symbol(b"XNextEvent\0")?;
         let x_flush: XFlushFn = x11.symbol(b"XFlush\0")?;
+        let x_sync: Option<XSyncFn> = x11.symbol(b"XSync\0").ok();
         let x_lookup_ks: XLookupKeysymFn = x11.symbol(b"XLookupKeysym\0")?;
         let x_create_cur: Option<XCreateFontCursorFn> = x11.symbol(b"XCreateFontCursor\0").ok();
         let x_free_cur: Option<XFreeCursorFn> = x11.symbol(b"XFreeCursor\0").ok();
@@ -1802,16 +1804,60 @@ pub fn run_recording_session(
         let fd = x_fd(dpy);
 
         while session.phase != RecordPhase::Finalizing {
-            // Capture a clean desktop snapshot when entering Live Draw mode (or when privacy
-            // filters are cleared) so `X11LiveOverlay` renders real live Blur & Mosaic on screen.
-            if !session.live_draw.has_privacy_filters() {
+            // Keep a clean desktop snapshot (captured with `live_ovl` hidden, identical to
+            // Screenshot mode) for the entire Live Draw / privacy-filter lifetime so `Blur` and
+            // `Pixelate` execute the exact Screenshot algorithm on pure desktop pixels.
+            if !session.live_draw.enabled && !session.live_draw.has_privacy_filters() {
                 if !blur_bg_snap.is_empty() {
                     blur_bg_snap.clear();
                 }
             }
-            if session.live_draw.enabled && !prev_draw_enabled {
+            let need_fresh_bg = (session.live_draw.enabled && !prev_draw_enabled)
+                || (session.live_draw.has_privacy_filters() && blur_bg_snap.is_empty());
+            if need_fresh_bg {
                 if let Some(ref mut cap) = x11_cap {
+                    let was_mapped = live_ovl.as_ref().is_some_and(|o| o.mapped);
+                    if was_mapped {
+                        if let Some(ref ovl) = live_ovl {
+                            let _ = x_unmap_win(dpy, ovl.win);
+                            if let Some(sync_fn) = x_sync {
+                                let _ = sync_fn(dpy, 0);
+                            } else {
+                                let _ = x_flush(dpy);
+                            }
+                        }
+                    }
                     let _ = cap.capture_into(&mut blur_bg_snap);
+                    // Resample if XWayland logical `ui_region` differs from capture `region`.
+                    let need_len = (ui_region.w as usize).saturating_mul(ui_region.h as usize);
+                    if blur_bg_snap.len() == (region.w as usize).saturating_mul(region.h as usize)
+                        && blur_bg_snap.len() != need_len
+                        && ui_region.w > 0
+                        && ui_region.h > 0
+                    {
+                        let mut resampled = vec![0xFF00_0000u32; need_len];
+                        let rw = region.w as usize;
+                        let rh = region.h as usize;
+                        let uw = ui_region.w as usize;
+                        let uh = ui_region.h as usize;
+                        for dy in 0..uh {
+                            let sy = (dy * rh) / uh;
+                            let srow = sy * rw;
+                            let drow = dy * uw;
+                            for dx in 0..uw {
+                                let sx = (dx * rw) / uw;
+                                resampled[drow + dx] = blur_bg_snap[srow + sx];
+                            }
+                        }
+                        blur_bg_snap = resampled;
+                    }
+                    if was_mapped {
+                        if let Some(ref ovl) = live_ovl {
+                            let _ = x_map_raised(dpy, ovl.win);
+                            let _ = x_map_raised(dpy, bar_win);
+                            ovl_dirty = true;
+                        }
+                    }
                 }
             }
             prev_draw_enabled = session.live_draw.enabled;
@@ -1977,11 +2023,6 @@ pub fn run_recording_session(
             }
             if let Some(ref mut ovl) = live_ovl {
                 if ovl.mapped && (ovl_dirty || needs_redraw) {
-                    if session.live_draw.has_privacy_filters() && blur_bg_snap.is_empty() {
-                        if let Some(ref mut cap) = x11_cap {
-                            let _ = cap.capture_into(&mut blur_bg_snap);
-                        }
-                    }
                     let bg_opt = if !blur_bg_snap.is_empty() {
                         Some(blur_bg_snap.as_slice())
                     } else {

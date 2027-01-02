@@ -600,6 +600,19 @@ unsafe fn present_draw_overlay(ctx: &mut RecCtx, now_us: u64) {
         ctx.session
             .live_draw
             .render_preview_on_overlay_with_bg(buf, w, h, bg_slice);
+        // Convert straight-ARGB annotations & blur edges to premultiplied ARGB for `ULW_ALPHA`.
+        for px in buf.iter_mut() {
+            let p = *px;
+            let a = p >> 24;
+            if a == 0 {
+                *px = 0;
+            } else if a < 255 {
+                let r = (((p >> 16) & 0xFF) * a + 127) / 255;
+                let g = (((p >> 8) & 0xFF) * a + 127) / 255;
+                let b = ((p & 0xFF) * a + 127) / 255;
+                *px = (a << 24) | (r << 16) | (g << 8) | b;
+            }
+        }
     }
     if has_fx {
         render_mouse_effects_overlay_premul(
