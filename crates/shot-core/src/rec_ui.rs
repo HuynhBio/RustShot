@@ -280,6 +280,10 @@ impl LiveDrawState {
                 self.set_tool_text_pos(tool, pos);
                 true
             }
+            Some(ColorPickerHit::DoubleArrow(dbl)) => {
+                self.canvas.set_arrow_double_head(dbl);
+                true
+            }
             Some(ColorPickerHit::FontFamily(fam)) => {
                 self.canvas.set_text_font_family(fam);
                 true

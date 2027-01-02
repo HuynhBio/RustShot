@@ -550,6 +550,7 @@ impl AppState {
                         | ColorPickerHit::SizeStep(_)
                         | ColorPickerHit::StrokeStyle(_)
                         | ColorPickerHit::TextPosition(_)
+                        | ColorPickerHit::DoubleArrow(_)
                         | ColorPickerHit::FontFamily(_)
                         | ColorPickerHit::ToggleBold
                         | ColorPickerHit::ToggleItalic,
@@ -1405,6 +1406,25 @@ impl AppState {
                 Some(ColorPickerHit::TextPosition(pos)) => {
                     self.set_tool_text_pos(ptool, pos, screen_w, screen_h);
                 }
+                Some(ColorPickerHit::DoubleArrow(dbl)) => {
+                    self.tool_styles.get_mut(ToolKind::Arrow).double_arrow = dbl;
+                    if let Some(sel_idx) = self.selected_ann {
+                        if let Some(old_ann) = self.store.get(sel_idx).copied() {
+                            if old_ann.kind == ToolKind::Arrow {
+                                self.mark_ann_dirty(&old_ann);
+                                if let Some(ann) = self.store.get_mut(sel_idx) {
+                                    ann.extra_id = u16::from(dbl);
+                                    let copy = *ann;
+                                    self.mark_ann_dirty(&copy);
+                                }
+                            }
+                        }
+                    }
+                    if let Some((cx, cy)) = self.color_wheel_pos {
+                        self.dirty
+                            .mark(toolbar::color_popup_rect(cx, cy, self.color_wheel_tool));
+                    }
+                }
                 Some(ColorPickerHit::FontFamily(fam)) => {
                     self.set_text_font_family(fam);
                 }
@@ -1652,7 +1672,11 @@ impl AppState {
                         },
                         p1: pt,
                         p2: pt,
-                        extra_id: 0,
+                        extra_id: if tool == ToolKind::Arrow {
+                            u16::from(self.tool_styles.get(ToolKind::Arrow).double_arrow)
+                        } else {
+                            0
+                        },
                         rot_deg: 0,
                     };
                     self.store.push(ann);

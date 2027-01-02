@@ -271,6 +271,18 @@ impl DrawCanvas {
         }
     }
 
+    /// Toggles double-headed arrow (`<--- --->`) mode for `ToolKind::Arrow` and any selected Arrow.
+    pub fn set_arrow_double_head(&mut self, double_head: bool) {
+        self.tool_styles.get_mut(ToolKind::Arrow).double_arrow = double_head;
+        if let Some(sel_idx) = self.selected_ann {
+            if let Some(ann) = self.store.get_mut(sel_idx) {
+                if ann.kind == ToolKind::Arrow {
+                    ann.extra_id = u16::from(double_head);
+                }
+            }
+        }
+    }
+
     /// Sets stroke pattern (`Solid` / `Dashed` / `Dotted` / `DashDot`) for `target` and selected shape.
     pub fn set_stroke_style_for(&mut self, target: ToolKind, style: StrokeStyle) {
         self.stroke_style = style;
@@ -804,6 +816,11 @@ impl DrawCanvas {
                 self.drawing = true;
                 self.drag = CanvasDragMode::Drawing;
                 self.active_pencil_id = None;
+                let extra_id = if tool == ToolKind::Arrow {
+                    u16::from(self.tool_styles.get(ToolKind::Arrow).double_arrow)
+                } else {
+                    0
+                };
                 self.store.push(Annotation {
                     kind: tool,
                     color: self.color(),
@@ -815,7 +832,7 @@ impl DrawCanvas {
                     },
                     p1: p,
                     p2: p,
-                    extra_id: 0,
+                    extra_id,
                     rot_deg: 0,
                 });
             }

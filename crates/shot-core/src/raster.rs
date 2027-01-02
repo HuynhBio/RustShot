@@ -298,9 +298,9 @@ pub fn render_annotations_band_if(
     mut predicate: impl FnMut(ToolKind) -> bool,
 ) {
     let mut blur_scratch = BlurScratch::default();
-    for ann in store.active() {
+    for (ann_idx, ann) in store.active().iter().enumerate() {
         if predicate(ann.kind) {
-            render_one_band(scratch, band, ann, store, None, &mut blur_scratch);
+            render_one_band(scratch, band, ann_idx, ann, store, None, &mut blur_scratch);
         }
     }
 }
@@ -317,8 +317,8 @@ pub fn render_annotations_band_with_bg(
     bg: Option<&RawImage>,
 ) {
     let mut blur_scratch = BlurScratch::default();
-    for ann in store.active() {
-        render_one_band(scratch, band, ann, store, bg, &mut blur_scratch);
+    for (ann_idx, ann) in store.active().iter().enumerate() {
+        render_one_band(scratch, band, ann_idx, ann, store, bg, &mut blur_scratch);
     }
 }
 
@@ -670,6 +670,62 @@ fn draw_styled_oriented_ellipse(
     }
 }
 
+/// Draws a linear shaft from `(x1, y1)` to `(x2, y2)`, optionally splitting cleanly around a
+/// center caption gap `(g0, g1)` in pixel distance along the shaft (`--- text ---` / `<--- text --->`).
+#[allow(clippy::too_many_arguments)]
+fn draw_shaft_with_gap(
+    scratch: &mut [u32],
+    band: Rect,
+    x1: i32,
+    y1: i32,
+    x2: i32,
+    y2: i32,
+    thickness: u8,
+    style: StrokeStyle,
+    color: u32,
+    gap: Option<(f32, f32)>,
+) {
+    let mut draw_sub = |ax: f32, ay: f32, bx: f32, by: f32| {
+        if style == StrokeStyle::Solid {
+            draw_capsule_aa(
+                scratch,
+                band,
+                ax,
+                ay,
+                bx,
+                by,
+                (thickness.max(1) as f32) * 0.5,
+                color,
+            );
+        } else {
+            let mut phase = 0.0f32;
+            draw_styled_segment(scratch, band, ax, ay, bx, by, thickness, style, color, &mut phase);
+        }
+    };
+    let fx1 = x1 as f32 + 0.5;
+    let fy1 = y1 as f32 + 0.5;
+    let fx2 = x2 as f32 + 0.5;
+    let fy2 = y2 as f32 + 0.5;
+    if let Some((g0, g1)) = gap {
+        let dx = fx2 - fx1;
+        let dy = fy2 - fy1;
+        let len = sqrt_f32(dx * dx + dy * dy);
+        if len >= 4.0 {
+            let ux = dx / len;
+            let uy = dy / len;
+            if g0 > 2.0 {
+                draw_sub(fx1, fy1, fx1 + ux * g0, fy1 + uy * g0);
+            }
+            if len - g1 > 2.0 {
+                draw_sub(fx1 + ux * g1, fy1 + uy * g1, fx2, fy2);
+            }
+            return;
+        }
+    }
+    draw_sub(fx1, fy1, fx2, fy2);
+}
+
+#[allow(clippy::too_many_arguments)]
 fn draw_arrow(
     scratch: &mut [u32],
     band: Rect,
@@ -678,29 +734,15 @@ fn draw_arrow(
     thickness: u8,
     style: StrokeStyle,
     color: u32,
+    double_head: bool,
+    gap: Option<(f32, f32)>,
 ) {
     let x1 = p1.0 as i32;
     let y1 = p1.1 as i32;
     let x2 = p2.0 as i32;
     let y2 = p2.1 as i32;
 
-    if style == StrokeStyle::Solid {
-        draw_thick_line(scratch, band, x1, y1, x2, y2, thickness, color);
-    } else {
-        let mut phase = 0.0f32;
-        draw_styled_segment(
-            scratch,
-            band,
-            x1 as f32 + 0.5,
-            y1 as f32 + 0.5,
-            x2 as f32 + 0.5,
-            y2 as f32 + 0.5,
-            thickness,
-            style,
-            color,
-            &mut phase,
-        );
-    }
+    draw_shaft_with_gap(scratch, band, x1, y1, x2, y2, thickness, style, color, gap);
 
     let dx = (x2 - x1) as i64;
     let dy = (y2 - y1) as i64;
@@ -708,27 +750,31 @@ fn draw_arrow(
     if len < 2 {
         return;
     }
-    let head_len = ((thickness as i64) * 3 + 10).min(len);
+    let head_len = ((thickness as i64) * 3 + 10).min(if double_head { len / 2 } else { len });
     let head_w = head_len / 2 + 2;
 
-    // Base of arrowhead along shaft.
-    let bx = x2 as i64 - (dx * head_len) / len;
-    let by = y2 as i64 - (dy * head_len) / len;
     // Perpendicular vector (-dy, dx).
     let px = (-dy * head_w) / len;
     let py = (dx * head_w) / len;
 
-    let lx = (bx + px) as i32;
-    let ly = (by + py) as i32;
-    let rx = (bx - px) as i32;
-    let ry = (by - py) as i32;
+    // Arrowhead at p2 (`--->`)
+    let bx = x2 as i64 - (dx * head_len) / len;
+    let by = y2 as i64 - (dy * head_len) / len;
+    draw_thick_line(scratch, band, x2, y2, (bx + px) as i32, (by + py) as i32, thickness, color);
+    draw_thick_line(scratch, band, x2, y2, (bx - px) as i32, (by - py) as i32, thickness, color);
 
-    draw_thick_line(scratch, band, x2, y2, lx, ly, thickness, color);
-    draw_thick_line(scratch, band, x2, y2, rx, ry, thickness, color);
+    // Optional arrowhead at p1 (`<---`)
+    if double_head && len >= 4 {
+        let b1x = x1 as i64 + (dx * head_len) / len;
+        let b1y = y1 as i64 + (dy * head_len) / len;
+        draw_thick_line(scratch, band, x1, y1, (b1x + px) as i32, (b1y + py) as i32, thickness, color);
+        draw_thick_line(scratch, band, x1, y1, (b1x - px) as i32, (b1y - py) as i32, thickness, color);
+    }
 }
 
 /// Draws a CAD/diagram dimension arrow (`|<--- ... --->|`) with arrowheads and perpendicular
 /// extension ticks at both endpoints.
+#[allow(clippy::too_many_arguments)]
 fn draw_dimension(
     scratch: &mut [u32],
     band: Rect,
@@ -737,29 +783,14 @@ fn draw_dimension(
     thickness: u8,
     style: StrokeStyle,
     color: u32,
+    gap: Option<(f32, f32)>,
 ) {
     let x1 = p1.0 as i32;
     let y1 = p1.1 as i32;
     let x2 = p2.0 as i32;
     let y2 = p2.1 as i32;
 
-    if style == StrokeStyle::Solid {
-        draw_thick_line(scratch, band, x1, y1, x2, y2, thickness, color);
-    } else {
-        let mut phase = 0.0f32;
-        draw_styled_segment(
-            scratch,
-            band,
-            x1 as f32 + 0.5,
-            y1 as f32 + 0.5,
-            x2 as f32 + 0.5,
-            y2 as f32 + 0.5,
-            thickness,
-            style,
-            color,
-            &mut phase,
-        );
-    }
+    draw_shaft_with_gap(scratch, band, x1, y1, x2, y2, thickness, style, color, gap);
 
     let dx = (x2 - x1) as i64;
     let dy = (y2 - y1) as i64;
@@ -1067,6 +1098,7 @@ fn rect_from_points(p1: (i16, i16), p2: (i16, i16)) -> Rect {
 fn render_one_band(
     scratch: &mut [u32],
     band: Rect,
+    ann_idx: usize,
     ann: &Annotation,
     store: &AnnotationStore,
     bg: Option<&RawImage>,
@@ -1121,35 +1153,22 @@ fn render_one_band(
             }
         }
         ToolKind::Line => {
-            let col = ann.color | 0xFF00_0000;
-            if ann.stroke_style == StrokeStyle::Solid {
-                draw_thick_line(
-                    scratch,
-                    band,
-                    ann.p1.0 as i32,
-                    ann.p1.1 as i32,
-                    ann.p2.0 as i32,
-                    ann.p2.1 as i32,
-                    ann.thickness,
-                    col,
-                );
-            } else {
-                let mut phase = 0.0f32;
-                draw_styled_segment(
-                    scratch,
-                    band,
-                    ann.p1.0 as f32 + 0.5,
-                    ann.p1.1 as f32 + 0.5,
-                    ann.p2.0 as f32 + 0.5,
-                    ann.p2.1 as f32 + 0.5,
-                    ann.thickness,
-                    ann.stroke_style,
-                    col,
-                    &mut phase,
-                );
-            }
+            let gap = store.center_caption_gap_for_linear(ann_idx);
+            draw_shaft_with_gap(
+                scratch,
+                band,
+                ann.p1.0 as i32,
+                ann.p1.1 as i32,
+                ann.p2.0 as i32,
+                ann.p2.1 as i32,
+                ann.thickness,
+                ann.stroke_style,
+                ann.color | 0xFF00_0000,
+                gap,
+            );
         }
         ToolKind::Arrow => {
+            let gap = store.center_caption_gap_for_linear(ann_idx);
             draw_arrow(
                 scratch,
                 band,
@@ -1158,9 +1177,12 @@ fn render_one_band(
                 ann.thickness,
                 ann.stroke_style,
                 ann.color | 0xFF00_0000,
+                ann.extra_id != 0,
+                gap,
             );
         }
         ToolKind::Dimension => {
+            let gap = store.center_caption_gap_for_linear(ann_idx);
             draw_dimension(
                 scratch,
                 band,
@@ -1169,6 +1191,7 @@ fn render_one_band(
                 ann.thickness,
                 ann.stroke_style,
                 ann.color | 0xFF00_0000,
+                gap,
             );
         }
         ToolKind::Marker => {
@@ -2498,6 +2521,58 @@ mod tests {
                 assert_eq!(got, exp, "overlapping blur/pixelate dirty-rect mismatch at ({lx}, {ly})");
             }
         }
+    }
+
+    #[test]
+    fn double_arrow_with_center_caption_splits_shaft_around_text() {
+        let mut store = AnnotationStore::new();
+        // Double-headed arrow (`extra_id == 1`) from (20, 50) to (180, 50).
+        let arrow_idx = store.push(Annotation {
+            kind: ToolKind::Arrow,
+            color: 0xFFFF_0000,
+            thickness: 3,
+            stroke_style: StrokeStyle::Solid,
+            p1: (20, 50),
+            p2: (180, 50),
+            extra_id: 1, // double-headed `<--- --->`
+            rot_deg: 0,
+        });
+        // Attach a centered caption at (100, 50) with width=40, height=16.
+        let tid = store.alloc_text(16, crate::FontFamily::Sans, false, false);
+        if let Some(e) = store.text_entry_mut(tid) {
+            e.text.push_str("100px");
+            e.parent_idx = Some(arrow_idx);
+            e.caption_pos = crate::TextPosition::Center;
+            e.centered = true;
+            e.width = 40;
+            e.height = 16;
+            // Leave alpha empty so we can verify the shaft itself left a pure background gap!
+        }
+        store.push(Annotation {
+            kind: ToolKind::Text,
+            color: 0xFFFF_0000,
+            thickness: 2,
+            stroke_style: StrokeStyle::Solid,
+            p1: (100, 50),
+            p2: (100, 50),
+            extra_id: tid,
+            rot_deg: 0,
+        });
+
+        let band = Rect::new(0, 0, 200, 100);
+        let mut buf = vec![0xFF00_0000u32; 200 * 100];
+        render_annotations_band(&mut buf, band, &store);
+
+        // Left shaft (x=45, y=50) and right shaft (x=155, y=50) MUST be painted red.
+        assert_eq!(buf[50 * 200 + 45], 0xFFFF_0000);
+        assert_eq!(buf[50 * 200 + 155], 0xFFFF_0000);
+        // Center caption gap (x=100, y=50) MUST remain untouched black background (`<--- text --->`).
+        assert_eq!(buf[50 * 200 + 100], 0xFF00_0000);
+        // Both left (`<`) and right (`>`) arrowheads must paint off-axis wing pixels!
+        let left_wing_lit = (21..38).any(|x| (42..48).any(|y| buf[y * 200 + x] != 0xFF00_0000));
+        let right_wing_lit = (162..179).any(|x| (42..48).any(|y| buf[y * 200 + x] != 0xFF00_0000));
+        assert!(left_wing_lit, "double-headed arrow must render left `<` arrowhead");
+        assert!(right_wing_lit, "double-headed arrow must render right `>` arrowhead");
     }
 }
 

@@ -232,6 +232,8 @@ pub struct ToolStyle {
     pub font_family: FontFamily,
     pub bold: bool,
     pub italic: bool,
+    /// When `true` on `ToolKind::Arrow`, draws arrowheads on both ends (`<--- --->`).
+    pub double_arrow: bool,
 }
 
 impl ToolStyle {
@@ -267,6 +269,7 @@ impl ToolStyle {
             font_family: default_font,
             bold: false,
             italic: false,
+            double_arrow: false,
         }
     }
 }
@@ -1030,6 +1033,63 @@ impl AnnotationStore {
             }
         }
         out
+    }
+
+    /// Returns the shaft-gap interval `(g0, g1)` (in pixels along `p1 -> p2`) when a linear
+    /// annotation (`Line`, `Arrow`, `Dimension`) at `parent_idx` has a non-empty attached caption
+    /// sitting on the shaft (e.g. `TextPosition::Center` -> `--- text ---` / `<--- text --->`).
+    #[must_use]
+    pub fn center_caption_gap_for_linear(&self, parent_idx: usize) -> Option<(f32, f32)> {
+        let parent = self.items.get(parent_idx)?;
+        if !matches!(
+            parent.kind,
+            ToolKind::Line | ToolKind::Arrow | ToolKind::Dimension
+        ) {
+            return None;
+        }
+        let x1 = parent.p1.0 as f32;
+        let y1 = parent.p1.1 as f32;
+        let dx = parent.p2.0 as f32 - x1;
+        let dy = parent.p2.1 as f32 - y1;
+        let len = crate::math::sqrt_f32(dx * dx + dy * dy);
+        if len < 4.0 {
+            return None;
+        }
+        let ux = dx / len;
+        let uy = dy / len;
+
+        for (i, ann) in self.items[..self.active_len].iter().enumerate() {
+            if i == parent_idx || ann.kind != ToolKind::Text {
+                continue;
+            }
+            let Some(entry) = self.texts.get(ann.extra_id as usize) else {
+                continue;
+            };
+            if entry.parent_idx != Some(parent_idx) || entry.text.is_empty() {
+                continue;
+            }
+            let cx = ann.p1.0 as f32;
+            let cy = ann.p1.1 as f32;
+            let rx = cx - x1;
+            let ry = cy - y1;
+            let t_center = rx * ux + ry * uy;
+            let perp = (-(rx * uy) + ry * ux).abs();
+            let half_h = (entry.height.max(entry.font_size as u32) as f32) * 0.5 + 4.0;
+            if perp <= half_h {
+                let text_w = if entry.width > 0 {
+                    entry.width as f32
+                } else {
+                    (entry.text.chars().count() as f32) * (entry.font_size as f32) * 0.55
+                };
+                let half_gap = text_w * 0.5 + 8.0;
+                let g0 = (t_center - half_gap).clamp(0.0, len);
+                let g1 = (t_center + half_gap).clamp(0.0, len);
+                if g1 > g0 + 2.0 {
+                    return Some((g0, g1));
+                }
+            }
+        }
+        None
     }
 
     /// Recomputes screen position & rotation angle of every active caption attached to `parent_idx`

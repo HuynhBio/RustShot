@@ -332,6 +332,7 @@ pub enum ColorPickerHit {
     SizeStep(i8),
     StrokeStyle(StrokeStyle),
     TextPosition(TextPosition),
+    DoubleArrow(bool),
     FontFamily(FontFamily),
     ToggleBold,
     ToggleItalic,
@@ -355,6 +356,9 @@ pub const fn color_popup_height(tool: ToolKind) -> i32 {
     if tool.supports_caption() {
         h += 28; // Caption Text Position row (TOP/MID/BOT/STA-LFT/END-RGT)
     }
+    if matches!(tool, ToolKind::Arrow) {
+        h += 28; // Arrow head style row (`--->` vs `<--->`)
+    }
     h
 }
 
@@ -375,6 +379,11 @@ const fn pos_row_y_off(tool: ToolKind) -> i32 {
     } else {
         extra_row_y_off(tool)
     }
+}
+
+#[inline]
+const fn arrow_row_y_off(tool: ToolKind) -> i32 {
+    pos_row_y_off(tool) + 28
 }
 
 /// Pure integer HSV (`h: 0..360`, `s: 0..=255`, `v: 0..=255`) to opaque ARGB8888 conversion.
@@ -819,6 +828,19 @@ pub fn color_picker_hit_test_for_tool(
         }
     }
 
+    // 8. Arrow head style row (`--->` single-head vs `<--->` double-head)
+    if tool == ToolKind::Arrow {
+        let ay = by + arrow_row_y_off(tool);
+        if y >= ay && y < ay + STYLE_ROW_H {
+            if x >= bx + 10 && x < bx + 104 {
+                return Some(ColorPickerHit::DoubleArrow(false));
+            }
+            if x >= bx + 110 && x < bx + 204 {
+                return Some(ColorPickerHit::DoubleArrow(true));
+            }
+        }
+    }
+
     Some(ColorPickerHit::Inside)
 }
 
@@ -1236,6 +1258,47 @@ pub fn render_color_popup_band(
                 lbl,
                 if active { theme::ACCENT_ORANGE } else { theme::WHITE },
             );
+        }
+    }
+
+    // 8. Arrow head style row (`--->` vs `<--->`)
+    if tool == ToolKind::Arrow {
+        let ay = by + arrow_row_y_off(tool);
+        let preview_col = if color_luminance(active_color) >= 52 {
+            active_color
+        } else {
+            theme::WHITE
+        };
+        let pills = [(false, bx + 10), (true, bx + 110)];
+        for (is_dbl, px) in pills {
+            let pr = Rect::new(px, ay, 94, STYLE_ROW_H as u32);
+            let active = style.double_arrow == is_dbl;
+            fill_rounded_rect_clipped(
+                scratch,
+                band,
+                pr,
+                5,
+                if active { theme::ACTIVE_TINT } else { theme::BTN_HOVER_BG },
+            );
+            stroke_rounded_rect_clipped(
+                scratch,
+                band,
+                pr,
+                5,
+                if active { theme::ACCENT_ORANGE } else { theme::SURFACE_BORDER },
+            );
+            let cy_line = (ay + STYLE_ROW_H / 2) as f32;
+            let x0 = (px + 18) as f32;
+            let x1 = (px + 76) as f32;
+            draw_capsule_aa(scratch, band, x0, cy_line, x1, cy_line, 1.2, preview_col);
+            // Right arrowhead `>`
+            draw_capsule_aa(scratch, band, x1 - 6.0, cy_line - 4.0, x1, cy_line, 1.1, preview_col);
+            draw_capsule_aa(scratch, band, x1 - 6.0, cy_line + 4.0, x1, cy_line, 1.1, preview_col);
+            if is_dbl {
+                // Left arrowhead `<`
+                draw_capsule_aa(scratch, band, x0 + 6.0, cy_line - 4.0, x0, cy_line, 1.1, preview_col);
+                draw_capsule_aa(scratch, band, x0 + 6.0, cy_line + 4.0, x0, cy_line, 1.1, preview_col);
+            }
         }
     }
 }
