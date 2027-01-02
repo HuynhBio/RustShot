@@ -1357,6 +1357,11 @@ type XNextEventFn = unsafe extern "C" fn(*mut c_void, *mut XEvent) -> c_int;
 type XFlushFn = unsafe extern "C" fn(*mut c_void) -> c_int;
 type XSyncFn = unsafe extern "C" fn(*mut c_void, c_int) -> c_int;
 type XLookupKeysymFn = unsafe extern "C" fn(*mut XKeyEvent, c_int) -> c_ulong;
+type XLookupStringFn =
+    unsafe extern "C" fn(*mut XKeyEvent, *mut c_char, c_int, *mut c_ulong, *mut c_void) -> c_int;
+type XGrabKeyboardFn =
+    unsafe extern "C" fn(*mut c_void, c_ulong, c_int, c_int, c_int, c_ulong) -> c_int;
+type XUngrabKeyboardFn = unsafe extern "C" fn(*mut c_void, c_ulong) -> c_int;
 
 /// Non-blocking synthesized click sound player for Linux (`paplay` / `aplay` via double-fork).
 pub(super) struct LinuxClickSound {
@@ -1677,6 +1682,9 @@ pub fn run_recording_session(
         let x_flush: XFlushFn = x11.symbol(b"XFlush\0")?;
         let x_sync: Option<XSyncFn> = x11.symbol(b"XSync\0").ok();
         let x_lookup_ks: XLookupKeysymFn = x11.symbol(b"XLookupKeysym\0")?;
+        let x_lookup_str: Option<XLookupStringFn> = x11.symbol(b"XLookupString\0").ok();
+        let x_grab_kb: Option<XGrabKeyboardFn> = x11.symbol(b"XGrabKeyboard\0").ok();
+        let x_ungrab_kb: Option<XUngrabKeyboardFn> = x11.symbol(b"XUngrabKeyboard\0").ok();
         let x_create_cur: Option<XCreateFontCursorFn> = x11.symbol(b"XCreateFontCursor\0").ok();
         let x_free_cur: Option<XFreeCursorFn> = x11.symbol(b"XFreeCursor\0").ok();
         let x_define_cur: Option<XDefineCursorFn> = x11.symbol(b"XDefineCursor\0").ok();
@@ -1793,6 +1801,7 @@ pub fn run_recording_session(
             )
         };
         let mut draw_mapped = false;
+        let mut kb_grabbed = false;
         let mut active_xcur: c_ulong = 0;
         let mut active_xcur_glyph: c_uint = 0;
         let mut hover_draw_pos: (i32, i32) = (-1, -1);
@@ -1825,6 +1834,7 @@ pub fn run_recording_session(
                     if was_mapped {
                         if let Some(ref ovl) = live_ovl {
                             let _ = x_unmap_win(dpy, ovl.win);
+                            kb_grabbed = false;
                             if let Some(sync_fn) = x_sync {
                                 let _ = sync_fn(dpy, 0);
                             } else {
@@ -1897,6 +1907,25 @@ pub fn run_recording_session(
                 }
                 let _ = x_flush(dpy);
                 draw_mapped = session.live_draw.enabled;
+            }
+            // `override_redirect` X11 windows do not receive WM focus automatically; grab the
+            // keyboard while Live Draw is active so caption typing & tool shortcuts never leak
+            // into the launching terminal, and release immediately when Live Draw turns off.
+            let want_kb_grab = session.live_draw.enabled && draw_win != 0;
+            if want_kb_grab != kb_grabbed {
+                if want_kb_grab {
+                    if let Some(grab) = x_grab_kb {
+                        if grab(dpy, draw_win, 1, 1, 1, 0) == 0 {
+                            kb_grabbed = true;
+                        }
+                    }
+                } else {
+                    if let Some(ungrab) = x_ungrab_kb {
+                        let _ = ungrab(dpy, 0);
+                    }
+                    kb_grabbed = false;
+                }
+                let _ = x_flush(dpy);
             }
             if session.live_draw.enabled && draw_win != 0 {
                 let want_glyph = if session.live_draw.popup_color_pos.is_some() {
@@ -2387,10 +2416,31 @@ pub fn run_recording_session(
                                     .live_draw
                                     .canvas
                                     .nudge_editing_text(dx, dy, region.w, region.h);
-                            } else if !ctrl && (0x20..=0x7e).contains(&sym) {
-                                let ch = [sym as u8];
-                                if let Ok(s) = core::str::from_utf8(&ch) {
-                                    session.live_draw.handle_text_input(s);
+                            } else if !ctrl {
+                                let mut buf = [0u8; 32];
+                                let mut ks_out: c_ulong = 0;
+                                let n = if let Some(lookup) = x_lookup_str {
+                                    lookup(
+                                        &mut k,
+                                        buf.as_mut_ptr().cast::<c_char>(),
+                                        buf.len() as c_int,
+                                        &mut ks_out,
+                                        ptr::null_mut(),
+                                    )
+                                } else {
+                                    0
+                                };
+                                if n > 0 {
+                                    if let Ok(s) = core::str::from_utf8(&buf[..n as usize]) {
+                                        if s.chars().all(|c| !c.is_control()) {
+                                            session.live_draw.handle_text_input(s);
+                                        }
+                                    }
+                                } else if (0x20..=0x7e).contains(&sym) {
+                                    let ch = [sym as u8];
+                                    if let Ok(s) = core::str::from_utf8(&ch) {
+                                        session.live_draw.handle_text_input(s);
+                                    }
                                 }
                             }
                             if let Some(tid) = session.live_draw.text_needs_raster.take() {
@@ -2434,8 +2484,26 @@ pub fn run_recording_session(
                             needs_redraw = true;
                             ovl_dirty = true;
                         } else if sym == XK_ESCAPE {
-                            session.request_stop();
-                            break;
+                            if session.live_draw.enabled {
+                                if session.live_draw.close_popup_color()
+                                    || session.live_draw.selected_ann.take().is_some()
+                                {
+                                    ovl_dirty = true;
+                                } else if session.live_draw.tool != shot_core::ToolKind::Select {
+                                    session.live_draw.set_tool(shot_core::ToolKind::Select);
+                                    needs_redraw = true;
+                                    ovl_dirty = true;
+                                } else {
+                                    session.live_draw.enabled = false;
+                                    session.live_draw.end_stroke();
+                                    session.live_draw.finish_text_edit();
+                                    needs_redraw = true;
+                                    ovl_dirty = true;
+                                }
+                            } else {
+                                session.request_stop();
+                                break;
+                            }
                         } else if session.phase == RecordPhase::Idle
                             && (sym == XK_RETURN || sym == XK_SPACE)
                         {
@@ -2454,6 +2522,11 @@ pub fn run_recording_session(
             }
         }
 
+        if kb_grabbed {
+            if let Some(ungrab) = x_ungrab_kb {
+                let _ = ungrab(dpy, 0);
+            }
+        }
         if !gc.is_null() {
             let _ = x_free_gc(dpy, gc);
         }
