@@ -30,7 +30,7 @@ use windows_sys::Win32::Graphics::Gdi::{
     BeginPaint, CreateBitmap, CreateCompatibleDC, CreateDIBSection, CreateEllipticRgn,
     CreateRoundRectRgn, CreateSolidBrush, DeleteDC, DeleteObject, EndPaint, FillRect, GetDC,
     InvalidateRect, ReleaseDC, SelectObject, SetDIBitsToDevice, SetWindowRgn, AC_SRC_ALPHA,
-    AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, DIB_RGB_COLORS, HBITMAP,
+    AC_SRC_OVER, BLENDFUNCTION, DIB_RGB_COLORS, HBITMAP,
     HDC, HGDIOBJ, PAINTSTRUCT,
 };
 use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryA};
@@ -56,7 +56,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 
 use super::audio::{WasapiAudioCapture, AUDIO_SAMPLE_RATE};
-use super::capture::capture_bitblt_with_cursor;
+use super::capture::{capture_bitblt_with_cursor, GdiRegionCapturer};
 use super::io::{monotonic_micros, write_file_bytes};
 use super::mp4::MfMp4Writer;
 
@@ -96,10 +96,8 @@ const CATCHER_CLASS_W: &[u16] = &[
     b'c' as u16, 0,
 ];
 
-const BORDER_PX: i32 = 2;
+use super::{border_wnd_proc, BORDER_PX, KEY_MAGENTA};
 const MAG_SIZE: u32 = 144;
-const KEY_MAGENTA: u32 = 0x00FF_00FF;
-const COL_ORANGE_REF: u32 = 0x000C_58EA; // #EA580C in COLORREF (0x00BBGGRR)
 const TIMER_ID: usize = 1;
 const HTCLIENT: LRESULT = 1;
 const HTCAPTION: LRESULT = 2;
@@ -135,23 +133,10 @@ impl SystemCursorGuard {
             return;
         }
         const CUR_SZ: u32 = 48;
-        let mut pixels = vec![0u32; (CUR_SZ * CUR_SZ) as usize];
+        let mut pixels = [0u32; (CUR_SZ * CUR_SZ) as usize];
         render_large_cursor_rgba(&mut pixels, CUR_SZ, shape, color);
 
-        let mut bmi: BITMAPINFO = core::mem::zeroed();
-        bmi.bmiHeader = BITMAPINFOHEADER {
-            biSize: core::mem::size_of::<BITMAPINFOHEADER>() as u32,
-            biWidth: CUR_SZ as i32,
-            biHeight: -(CUR_SZ as i32),
-            biPlanes: 1,
-            biBitCount: 32,
-            biCompression: BI_RGB,
-            biSizeImage: 0,
-            biXPelsPerMeter: 0,
-            biYPelsPerMeter: 0,
-            biClrUsed: 0,
-            biClrImportant: 0,
-        };
+        let bmi = super::top_down_bmi(CUR_SZ, CUR_SZ);
         let mut bits: *mut c_void = ptr::null_mut();
         let hbm_color = CreateDIBSection(
             ptr::null_mut(),
@@ -369,6 +354,7 @@ struct RecCtx {
     fx_rt: MouseFxRuntime,
     cursor_guard: SystemCursorGuard,
     click_sound: ClickSoundPlayer,
+    capturer: Option<GdiRegionCapturer>,
     encoder: Option<ActiveEncoder>,
     audio: Option<WasapiAudioCapture>,
     audio_mix_buf: Vec<i16>,
@@ -775,29 +761,13 @@ unsafe extern "system" fn catcher_wnd_proc(
         WM_CHAR => {
             if ctx.session.live_draw.can_accept_text_input() {
                 let code = wparam as u16;
-                if (0xD800..=0xDBFF).contains(&code) {
-                    ctx.pending_high_surrogate = Some(code);
-                    return 0;
-                }
-                let ch_opt = if (0xDC00..=0xDFFF).contains(&code) {
-                    ctx.pending_high_surrogate.take().and_then(|hi| {
-                        let cp = 0x10000
-                            + (((hi as u32 - 0xD800) << 10) | (code as u32 - 0xDC00));
-                        char::from_u32(cp)
-                    })
-                } else {
-                    ctx.pending_high_surrogate = None;
-                    if code >= 0x20 {
-                        char::from_u32(code as u32)
-                    } else {
-                        None
+                if let Some(ch) = super::decode_utf16_char(code, &mut ctx.pending_high_surrogate) {
+                    if ch >= '\u{20}' {
+                        let mut utf8 = [0u8; 4];
+                        let s = ch.encode_utf8(&mut utf8);
+                        ctx.session.live_draw.handle_text_input(s);
+                        present_draw_overlay(ctx, monotonic_micros());
                     }
-                };
-                if let Some(ch) = ch_opt {
-                    let mut utf8 = [0u8; 4];
-                    let s = ch.encode_utf8(&mut utf8);
-                    ctx.session.live_draw.handle_text_input(s);
-                    present_draw_overlay(ctx, monotonic_micros());
                 }
             }
             0
@@ -930,20 +900,7 @@ unsafe extern "system" fn mag_wnd_proc(
             let mut ps: PAINTSTRUCT = core::mem::zeroed();
             let hdc = BeginPaint(hwnd, &mut ps);
             if !hdc.is_null() {
-                let mut bmi: BITMAPINFO = core::mem::zeroed();
-                bmi.bmiHeader = BITMAPINFOHEADER {
-                    biSize: core::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                    biWidth: MAG_SIZE as i32,
-                    biHeight: -(MAG_SIZE as i32),
-                    biPlanes: 1,
-                    biBitCount: 32,
-                    biCompression: BI_RGB,
-                    biSizeImage: 0,
-                    biXPelsPerMeter: 0,
-                    biYPelsPerMeter: 0,
-                    biClrUsed: 0,
-                    biClrImportant: 0,
-                };
+                let bmi = super::top_down_bmi(MAG_SIZE, MAG_SIZE);
                 SetDIBitsToDevice(
                     hdc,
                     0,
@@ -958,48 +915,6 @@ unsafe extern "system" fn mag_wnd_proc(
                     &bmi,
                     DIB_RGB_COLORS,
                 );
-                EndPaint(hwnd, &ps);
-            }
-            0
-        }
-        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
-    }
-}
-
-unsafe extern "system" fn border_wnd_proc(
-    hwnd: HWND,
-    msg: u32,
-    wparam: WPARAM,
-    lparam: LPARAM,
-) -> LRESULT {
-    match msg {
-        WM_ERASEBKGND => 1,
-        WM_PAINT => {
-            let mut ps: PAINTSTRUCT = core::mem::zeroed();
-            let hdc = BeginPaint(hwnd, &mut ps);
-            if !hdc.is_null() {
-                let mut rc: RECT = core::mem::zeroed();
-                GetWindowRect(hwnd, &mut rc);
-                let w = (rc.right - rc.left).max(0);
-                let h = (rc.bottom - rc.top).max(0);
-                let br_orange = CreateSolidBrush(COL_ORANGE_REF);
-                let br_key = CreateSolidBrush(KEY_MAGENTA);
-                let outer = RECT {
-                    left: 0,
-                    top: 0,
-                    right: w,
-                    bottom: h,
-                };
-                let inner = RECT {
-                    left: BORDER_PX,
-                    top: BORDER_PX,
-                    right: (w - BORDER_PX).max(BORDER_PX),
-                    bottom: (h - BORDER_PX).max(BORDER_PX),
-                };
-                FillRect(hdc, &outer, br_orange);
-                FillRect(hdc, &inner, br_key);
-                DeleteObject(br_orange);
-                DeleteObject(br_key);
                 EndPaint(hwnd, &ps);
             }
             0
@@ -1034,20 +949,7 @@ unsafe extern "system" fn bar_wnd_proc(
             let mut ps: PAINTSTRUCT = core::mem::zeroed();
             let hdc = BeginPaint(hwnd, &mut ps);
             if !hdc.is_null() {
-                let mut bmi: BITMAPINFO = core::mem::zeroed();
-                bmi.bmiHeader = BITMAPINFOHEADER {
-                    biSize: core::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                    biWidth: REC_BAR_W as i32,
-                    biHeight: -(cur_h as i32),
-                    biPlanes: 1,
-                    biBitCount: 32,
-                    biCompression: BI_RGB,
-                    biSizeImage: 0,
-                    biXPelsPerMeter: 0,
-                    biYPelsPerMeter: 0,
-                    biClrUsed: 0,
-                    biClrImportant: 0,
-                };
+                let bmi = super::top_down_bmi(REC_BAR_W, cur_h);
                 SetDIBitsToDevice(
                     hdc,
                     0,
@@ -1231,17 +1133,26 @@ unsafe extern "system" fn bar_wnd_proc(
             poll_mouse_state(ctx, now);
             present_draw_overlay(ctx, now);
             if ctx.session.tick(now) {
-                if let Ok(mut frame) =
-                    capture_bitblt_with_cursor(ctx.region, !ctx.session.mouse_fx.large_cursor)
-                {
-                    update_live_magnifier(ctx, &frame.pixels, frame.width, frame.height);
-                    ctx.session
-                        .live_draw
-                        .render_on_frame(&mut frame.pixels, frame.width, frame.height);
+                let want_cursor = !ctx.session.mouse_fx.large_cursor;
+                let need_alpha = !ctx.session.live_draw.store.is_empty()
+                    || ctx.session.mouse_fx.any_enabled();
+                let mut cap_opt = ctx.capturer.take();
+                let mut fallback_frame;
+                let pixels_opt: Option<&mut [u32]> = if let Some(ref mut cap) = cap_opt {
+                    cap.capture_slice(want_cursor, need_alpha).ok()
+                } else {
+                    fallback_frame = capture_bitblt_with_cursor(ctx.region, want_cursor).ok();
+                    fallback_frame.as_mut().map(|f| &mut f.pixels[..])
+                };
+                if let Some(pixels) = pixels_opt {
+                    let rw = ctx.region.w;
+                    let rh = ctx.region.h;
+                    update_live_magnifier(ctx, pixels, rw, rh);
+                    ctx.session.live_draw.render_on_frame(pixels, rw, rh);
                     render_mouse_effects_on_frame(
-                        &mut frame.pixels,
-                        frame.width,
-                        frame.height,
+                        pixels,
+                        rw,
+                        rh,
                         ctx.region.x,
                         ctx.region.y,
                         &ctx.session.mouse_fx,
@@ -1252,9 +1163,10 @@ unsafe extern "system" fn bar_wnd_proc(
                     let delay_cs = ctx.session.gif_delay_cs();
                     let elapsed_us = ctx.session.elapsed_us;
                     if let Some(ref mut enc) = ctx.encoder {
-                        enc.push_frame(&frame.pixels, elapsed_us, delay_cs);
+                        enc.push_frame(pixels, elapsed_us, delay_cs);
                     }
                 }
+                ctx.capturer = cap_opt;
                 // Drain & mix WASAPI loopback + mic audio on the exact same monotonic timeline,
                 // or emit matching silence frames while muted so the AAC track stays gapless.
                 if let Some(ref mut audio) = ctx.audio {
@@ -1326,6 +1238,7 @@ pub fn run_recording_session(
         fx_rt: MouseFxRuntime::new(),
         cursor_guard: SystemCursorGuard::new(),
         click_sound,
+        capturer: GdiRegionCapturer::new(region).ok(),
         encoder: None,
         audio: None,
         audio_mix_buf: Vec::with_capacity(9600),
@@ -1482,20 +1395,7 @@ pub fn run_recording_session(
             if !screen_dc.is_null() {
                 let ddc = CreateCompatibleDC(screen_dc);
                 if !ddc.is_null() {
-                    let mut bmi: BITMAPINFO = core::mem::zeroed();
-                    bmi.bmiHeader = BITMAPINFOHEADER {
-                        biSize: core::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                        biWidth: region.w as i32,
-                        biHeight: -(region.h as i32),
-                        biPlanes: 1,
-                        biBitCount: 32,
-                        biCompression: BI_RGB,
-                        biSizeImage: 0,
-                        biXPelsPerMeter: 0,
-                        biYPelsPerMeter: 0,
-                        biClrUsed: 0,
-                        biClrImportant: 0,
-                    };
+                    let bmi = super::top_down_bmi(region.w, region.h);
                     let mut bits: *mut c_void = ptr::null_mut();
                     let dbmp = CreateDIBSection(
                         ddc,

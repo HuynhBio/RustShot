@@ -5,11 +5,13 @@
 
 use alloc::vec;
 
-use crate::annotation::{Annotation, AnnotationStore, ToolKind};
+use crate::annotation::{cos_sin_deg, Annotation, AnnotationStore, OrientedBox, StrokeStyle, ToolKind};
 use crate::filter::{
-    apply_bg_remove_at, apply_box_blur_band, apply_pixelate_band, compute_bg_remove_mask_with_algo,
-    BgRemoveMode, NonAiBgAlgo, BG_REMOVE_DEFAULT_TOLERANCE,
+    apply_bg_remove_at, apply_box_blur_band_with_scratch, apply_pixelate_band,
+    compute_bg_remove_mask_with_algo, BgRemoveMode, BlurScratch, NonAiBgAlgo,
+    BG_REMOVE_DEFAULT_TOLERANCE,
 };
+use crate::math::{ceil_i32, floor_i32, sin_cos_deg, sqrt_f32};
 use crate::{RawImage, Rect};
 
 /// 5×7 monochrome bitmap digits `0`..=`9` (70 bytes total) for Circle Counter labels.
@@ -90,8 +92,9 @@ pub fn snap_angle_45(p1: (i16, i16), p2: (i16, i16)) -> (i16, i16) {
 
 /// Renders all active annotations in `store` into `scratch`, clipped strictly to `band`.
 pub fn render_annotations_band(scratch: &mut [u32], band: Rect, store: &AnnotationStore) {
+    let mut blur_scratch = BlurScratch::default();
     for ann in store.active() {
-        render_one_band(scratch, band, ann, store);
+        render_one_band(scratch, band, ann, store, &mut blur_scratch);
     }
 }
 
@@ -186,7 +189,7 @@ pub fn bake_export_with_mask_algo(
 }
 
 #[inline]
-fn put_blend(scratch: &mut [u32], band: Rect, x: i32, y: i32, color: u32) {
+pub(crate) fn put_blend(scratch: &mut [u32], band: Rect, x: i32, y: i32, color: u32) {
     if x < band.x || y < band.y {
         return;
     }
@@ -198,7 +201,14 @@ fn put_blend(scratch: &mut [u32], band: Rect, x: i32, y: i32, color: u32) {
     }
 }
 
-fn fill_disc(scratch: &mut [u32], band: Rect, cx: i32, cy: i32, radius: i32, color: u32) {
+pub(crate) fn fill_disc(
+    scratch: &mut [u32],
+    band: Rect,
+    cx: i32,
+    cy: i32,
+    radius: i32,
+    color: u32,
+) {
     if radius <= 0 {
         put_blend(scratch, band, cx, cy, color);
         return;
@@ -208,12 +218,19 @@ fn fill_disc(scratch: &mut [u32], band: Rect, cx: i32, cy: i32, radius: i32, col
     let y1 = (cy + radius).min(band.y + band.h as i32 - 1);
     let x0 = (cx - radius).max(band.x);
     let x1 = (cx + radius).min(band.x + band.w as i32 - 1);
+    if x0 > x1 || y0 > y1 {
+        return;
+    }
+    let stride = band.w as usize;
     for y in y0..=y1 {
         let dy = y - cy;
+        let dy2 = dy * dy;
+        let row_off = ((y - band.y) as usize) * stride;
         for x in x0..=x1 {
             let dx = x - cx;
-            if dx * dx + dy * dy <= r2 {
-                put_blend(scratch, band, x, y, color);
+            if dx * dx + dy2 <= r2 {
+                let idx = row_off + (x - band.x) as usize;
+                scratch[idx] = blend_pixel(scratch[idx], color);
             }
         }
     }
@@ -258,12 +275,184 @@ fn isqrt_i64(n: i64) -> i64 {
     x
 }
 
+/// Draws a straight segment with `Solid`, `Dashed`, or `Dotted` stroke pattern, advancing
+/// `phase` by the segment length so multi-segment polylines/polygons stay pattern-continuous.
+#[allow(clippy::too_many_arguments)]
+fn draw_styled_segment(
+    scratch: &mut [u32],
+    band: Rect,
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+    thickness: u8,
+    style: StrokeStyle,
+    color: u32,
+    phase: &mut f32,
+) {
+    let radius = ((thickness as f32) * 0.5).max(0.55);
+    if style == StrokeStyle::Solid {
+        draw_capsule_aa(scratch, band, x0, y0, x1, y1, radius, color);
+        return;
+    }
+    let dx = x1 - x0;
+    let dy = y1 - y0;
+    let seg_len = sqrt_f32(dx * dx + dy * dy);
+    if seg_len < 1e-4 {
+        return;
+    }
+    let ux = dx / seg_len;
+    let uy = dy / seg_len;
+
+    match style {
+        StrokeStyle::Solid => unreachable!(),
+        StrokeStyle::Dashed => {
+            let dash = (radius * 5.0).max(8.0);
+            let gap = (radius * 3.5).max(5.5);
+            let period = dash + gap;
+            let mut pos = 0.0f32;
+            let mut ph = *phase % period;
+            if ph < 0.0 {
+                ph += period;
+            }
+            while pos < seg_len {
+                let rem = seg_len - pos;
+                if ph < dash {
+                    let run = (dash - ph).min(rem);
+                    let ax = x0 + ux * pos;
+                    let ay = y0 + uy * pos;
+                    let bx = x0 + ux * (pos + run);
+                    let by = y0 + uy * (pos + run);
+                    draw_capsule_aa(scratch, band, ax, ay, bx, by, radius, color);
+                    pos += run;
+                    ph += run;
+                } else {
+                    let skip = (period - ph).min(rem);
+                    pos += skip;
+                    ph += skip;
+                }
+                if ph >= period - 1e-4 {
+                    ph = 0.0;
+                }
+            }
+            *phase = (*phase + seg_len) % period;
+        }
+        StrokeStyle::Dotted => {
+            let period = (radius * 3.8).max(5.5);
+            let mut rem_to_dot = if *phase <= 1e-4 {
+                0.0
+            } else {
+                period - (*phase % period)
+            };
+            let mut pos = rem_to_dot;
+            while pos <= seg_len {
+                let px = x0 + ux * pos;
+                let py = y0 + uy * pos;
+                draw_circle_fill_aa(scratch, band, px, py, radius.max(1.0), color);
+                pos += period;
+            }
+            rem_to_dot = (*phase + seg_len) % period;
+            *phase = rem_to_dot;
+        }
+        StrokeStyle::DashDot => {
+            // Alternating dash-dot pattern: `[dash] [gap] [dot] [gap]`.
+            let dash = (radius * 5.0).max(8.0);
+            let gap = (radius * 3.0).max(4.5);
+            let dot_w = (radius * 1.4).max(1.5);
+            let dot_start = dash + gap;
+            let dot_end = dot_start + dot_w;
+            let period = dot_end + gap;
+            let mut pos = 0.0f32;
+            let mut ph = *phase % period;
+            if ph < 0.0 {
+                ph += period;
+            }
+            while pos < seg_len {
+                let rem = seg_len - pos;
+                if ph < dash {
+                    let run = (dash - ph).min(rem);
+                    let ax = x0 + ux * pos;
+                    let ay = y0 + uy * pos;
+                    let bx = x0 + ux * (pos + run);
+                    let by = y0 + uy * (pos + run);
+                    draw_capsule_aa(scratch, band, ax, ay, bx, by, radius, color);
+                    pos += run;
+                    ph += run;
+                } else if ph < dot_start {
+                    let skip = (dot_start - ph).min(rem);
+                    pos += skip;
+                    ph += skip;
+                } else if ph < dot_end {
+                    // Emit a crisp single dot at the midpoint of the dot slot.
+                    let run = (dot_end - ph).min(rem);
+                    let mid = pos + run * 0.5;
+                    draw_circle_fill_aa(
+                        scratch,
+                        band,
+                        x0 + ux * mid,
+                        y0 + uy * mid,
+                        radius.max(1.0),
+                        color,
+                    );
+                    pos += run;
+                    ph += run;
+                } else {
+                    let skip = (period - ph).min(rem);
+                    pos += skip;
+                    ph += skip;
+                }
+                if ph >= period - 1e-4 {
+                    ph = 0.0;
+                }
+            }
+            *phase = (*phase + seg_len) % period;
+        }
+    }
+}
+
+/// Draws a dashed or dotted ellipse perimeter matching `obb` (supports arbitrary rotation).
+fn draw_styled_oriented_ellipse(
+    scratch: &mut [u32],
+    band: Rect,
+    obb: &OrientedBox,
+    thickness: u8,
+    style: StrokeStyle,
+    color: u32,
+) {
+    let rx = (obb.local_rect.w as f32) * 0.5;
+    let ry = (obb.local_rect.h as f32) * 0.5;
+    if rx < 0.5 || ry < 0.5 {
+        return;
+    }
+    let (cos_a, sin_a) = cos_sin_deg(obb.rot_deg as i32);
+    // Ramanujan perimeter approximation -> 1 step every ~3 px, clamped to 28..=360.
+    let approx_perim = core::f32::consts::PI * (rx + ry);
+    let steps = ((approx_perim / 3.0) as usize).clamp(28, 360);
+    let step_deg = 360.0 / (steps as f32);
+    let mut phase = 0.0f32;
+    let mut prev_x = obb.cx + rx * cos_a;
+    let mut prev_y = obb.cy + rx * sin_a;
+    for i in 1..=steps {
+        let (st, ct) = sin_cos_deg((i as f32) * step_deg);
+        let lx = rx * ct;
+        let ly = ry * st;
+        let wx = obb.cx + lx * cos_a - ly * sin_a;
+        let wy = obb.cy + lx * sin_a + ly * cos_a;
+        draw_styled_segment(
+            scratch, band, prev_x, prev_y, wx, wy, thickness, style, color, &mut phase,
+        );
+        prev_x = wx;
+        prev_y = wy;
+    }
+}
+
 fn draw_arrow(
     scratch: &mut [u32],
     band: Rect,
     p1: (i16, i16),
     p2: (i16, i16),
     thickness: u8,
+    style: StrokeStyle,
     color: u32,
 ) {
     let x1 = p1.0 as i32;
@@ -271,7 +460,23 @@ fn draw_arrow(
     let x2 = p2.0 as i32;
     let y2 = p2.1 as i32;
 
-    draw_thick_line(scratch, band, x1, y1, x2, y2, thickness, color);
+    if style == StrokeStyle::Solid {
+        draw_thick_line(scratch, band, x1, y1, x2, y2, thickness, color);
+    } else {
+        let mut phase = 0.0f32;
+        draw_styled_segment(
+            scratch,
+            band,
+            x1 as f32 + 0.5,
+            y1 as f32 + 0.5,
+            x2 as f32 + 0.5,
+            y2 as f32 + 0.5,
+            thickness,
+            style,
+            color,
+            &mut phase,
+        );
+    }
 
     let dx = (x2 - x1) as i64;
     let dy = (y2 - y1) as i64;
@@ -306,6 +511,7 @@ fn draw_dimension(
     p1: (i16, i16),
     p2: (i16, i16),
     thickness: u8,
+    style: StrokeStyle,
     color: u32,
 ) {
     let x1 = p1.0 as i32;
@@ -313,7 +519,23 @@ fn draw_dimension(
     let x2 = p2.0 as i32;
     let y2 = p2.1 as i32;
 
-    draw_thick_line(scratch, band, x1, y1, x2, y2, thickness, color);
+    if style == StrokeStyle::Solid {
+        draw_thick_line(scratch, band, x1, y1, x2, y2, thickness, color);
+    } else {
+        let mut phase = 0.0f32;
+        draw_styled_segment(
+            scratch,
+            band,
+            x1 as f32 + 0.5,
+            y1 as f32 + 0.5,
+            x2 as f32 + 0.5,
+            y2 as f32 + 0.5,
+            thickness,
+            style,
+            color,
+            &mut phase,
+        );
+    }
 
     let dx = (x2 - x1) as i64;
     let dy = (y2 - y1) as i64;
@@ -407,63 +629,6 @@ fn draw_rect_outline(scratch: &mut [u32], band: Rect, rect: Rect, thickness: u8,
         draw_rect_filled(scratch, band, left, color);
         if rect.w > t {
             draw_rect_filled(scratch, band, right, color);
-        }
-    }
-}
-
-fn draw_ellipse_outline(scratch: &mut [u32], band: Rect, rect: Rect, thickness: u8, color: u32) {
-    if rect.w < 2 || rect.h < 2 {
-        return;
-    }
-    let rx = (rect.w as i64) / 2;
-    let ry = (rect.h as i64) / 2;
-    if rx == 0 || ry == 0 {
-        return;
-    }
-    let cx = rect.x as i64 + rx;
-    let cy = rect.y as i64 + ry;
-    let rad = (thickness as i32 / 2).max(0);
-
-    // Midpoint ellipse algorithm (100% integer).
-    let mut x = 0i64;
-    let mut y = ry;
-    let rx2 = rx * rx;
-    let ry2 = ry * ry;
-    let mut px = 0i64;
-    let mut py = 2 * rx2 * y;
-
-    let mut plot4 = |dx: i64, dy: i64| {
-        fill_disc(scratch, band, (cx + dx) as i32, (cy + dy) as i32, rad, color);
-        fill_disc(scratch, band, (cx - dx) as i32, (cy + dy) as i32, rad, color);
-        fill_disc(scratch, band, (cx + dx) as i32, (cy - dy) as i32, rad, color);
-        fill_disc(scratch, band, (cx - dx) as i32, (cy - dy) as i32, rad, color);
-    };
-
-    let mut p = ry2 - (rx2 * ry) + (rx2 / 4);
-    while px < py {
-        plot4(x, y);
-        x += 1;
-        px += 2 * ry2;
-        if p < 0 {
-            p += ry2 + px;
-        } else {
-            y -= 1;
-            py -= 2 * rx2;
-            p += ry2 + px - py;
-        }
-    }
-
-    p = (ry2 * (2 * x + 1) * (2 * x + 1)) / 4 + rx2 * (y - 1) * (y - 1) - rx2 * ry2;
-    while y >= 0 {
-        plot4(x, y);
-        y -= 1;
-        py -= 2 * rx2;
-        if p > 0 {
-            p += rx2 - py;
-        } else {
-            x += 1;
-            px += 2 * ry2;
-            p += rx2 - py + px;
         }
     }
 }
@@ -675,14 +840,21 @@ fn rect_from_points(p1: (i16, i16), p2: (i16, i16)) -> Rect {
     Rect::new(x1, y1, (x2 - x1 + 1) as u32, (y2 - y1 + 1) as u32)
 }
 
-fn render_one_band(scratch: &mut [u32], band: Rect, ann: &Annotation, store: &AnnotationStore) {
+fn render_one_band(
+    scratch: &mut [u32],
+    band: Rect,
+    ann: &Annotation,
+    store: &AnnotationStore,
+    blur_scratch: &mut BlurScratch,
+) {
     if store.bounds(ann).intersect(band).is_none() {
         return;
     }
     match ann.kind {
-        ToolKind::Select => {}
+        ToolKind::Select | ToolKind::Eraser => {}
         ToolKind::Pencil => {
             let pts = store.pencil_points(ann.extra_id);
+            let col = ann.color | 0xFF00_0000;
             if pts.len() == 1 {
                 fill_disc(
                     scratch,
@@ -690,9 +862,9 @@ fn render_one_band(scratch: &mut [u32], band: Rect, ann: &Annotation, store: &An
                     pts[0].0 as i32,
                     pts[0].1 as i32,
                     (ann.thickness as i32 / 2).max(0),
-                    ann.color | 0xFF00_0000,
+                    col,
                 );
-            } else {
+            } else if ann.stroke_style == StrokeStyle::Solid {
                 for w in pts.windows(2) {
                     draw_thick_line(
                         scratch,
@@ -702,28 +874,77 @@ fn render_one_band(scratch: &mut [u32], band: Rect, ann: &Annotation, store: &An
                         w[1].0 as i32,
                         w[1].1 as i32,
                         ann.thickness,
-                        ann.color | 0xFF00_0000,
+                        col,
+                    );
+                }
+            } else {
+                let mut phase = 0.0f32;
+                for w in pts.windows(2) {
+                    draw_styled_segment(
+                        scratch,
+                        band,
+                        w[0].0 as f32 + 0.5,
+                        w[0].1 as f32 + 0.5,
+                        w[1].0 as f32 + 0.5,
+                        w[1].1 as f32 + 0.5,
+                        ann.thickness,
+                        ann.stroke_style,
+                        col,
+                        &mut phase,
                     );
                 }
             }
         }
         ToolKind::Line => {
-            draw_thick_line(
+            let col = ann.color | 0xFF00_0000;
+            if ann.stroke_style == StrokeStyle::Solid {
+                draw_thick_line(
+                    scratch,
+                    band,
+                    ann.p1.0 as i32,
+                    ann.p1.1 as i32,
+                    ann.p2.0 as i32,
+                    ann.p2.1 as i32,
+                    ann.thickness,
+                    col,
+                );
+            } else {
+                let mut phase = 0.0f32;
+                draw_styled_segment(
+                    scratch,
+                    band,
+                    ann.p1.0 as f32 + 0.5,
+                    ann.p1.1 as f32 + 0.5,
+                    ann.p2.0 as f32 + 0.5,
+                    ann.p2.1 as f32 + 0.5,
+                    ann.thickness,
+                    ann.stroke_style,
+                    col,
+                    &mut phase,
+                );
+            }
+        }
+        ToolKind::Arrow => {
+            draw_arrow(
                 scratch,
                 band,
-                ann.p1.0 as i32,
-                ann.p1.1 as i32,
-                ann.p2.0 as i32,
-                ann.p2.1 as i32,
+                ann.p1,
+                ann.p2,
                 ann.thickness,
+                ann.stroke_style,
                 ann.color | 0xFF00_0000,
             );
         }
-        ToolKind::Arrow => {
-            draw_arrow(scratch, band, ann.p1, ann.p2, ann.thickness, ann.color | 0xFF00_0000);
-        }
         ToolKind::Dimension => {
-            draw_dimension(scratch, band, ann.p1, ann.p2, ann.thickness, ann.color | 0xFF00_0000);
+            draw_dimension(
+                scratch,
+                band,
+                ann.p1,
+                ann.p2,
+                ann.thickness,
+                ann.stroke_style,
+                ann.color | 0xFF00_0000,
+            );
         }
         ToolKind::Marker => {
             // Single-pass max-coverage polyline blend (~35% alpha) so freehand highlighter
@@ -747,38 +968,81 @@ fn render_one_band(scratch: &mut [u32], band: Rect, ann: &Annotation, store: &An
             }
         }
         ToolKind::RectOutline => {
-            draw_rect_outline(
-                scratch,
-                band,
-                rect_from_points(ann.p1, ann.p2),
-                ann.thickness,
-                ann.color | 0xFF00_0000,
-            );
+            let col = ann.color | 0xFF00_0000;
+            if ann.stroke_style != StrokeStyle::Solid {
+                let obb = store.oriented_box(ann);
+                let c = obb.corners;
+                let mut phase = 0.0f32;
+                for i in 0..4 {
+                    let a = c[i];
+                    let b = c[(i + 1) & 3];
+                    draw_styled_segment(
+                        scratch,
+                        band,
+                        a.0,
+                        a.1,
+                        b.0,
+                        b.1,
+                        ann.thickness,
+                        ann.stroke_style,
+                        col,
+                        &mut phase,
+                    );
+                }
+            } else if ann.rot_deg % 360 != 0 {
+                let obb = store.oriented_box(ann);
+                draw_oriented_rect_aa(scratch, band, &obb, ann.thickness, false, col);
+            } else {
+                draw_rect_outline(
+                    scratch,
+                    band,
+                    rect_from_points(ann.p1, ann.p2),
+                    ann.thickness,
+                    col,
+                );
+            }
         }
         ToolKind::RectFilled => {
-            draw_rect_filled(
-                scratch,
-                band,
-                rect_from_points(ann.p1, ann.p2),
-                ann.color | 0xFF00_0000,
-            );
+            if ann.rot_deg % 360 != 0 {
+                let obb = store.oriented_box(ann);
+                draw_oriented_rect_aa(scratch, band, &obb, ann.thickness, true, ann.color | 0xFF00_0000);
+            } else {
+                draw_rect_filled(
+                    scratch,
+                    band,
+                    rect_from_points(ann.p1, ann.p2),
+                    ann.color | 0xFF00_0000,
+                );
+            }
         }
         ToolKind::Circle => {
-            draw_ellipse_outline(
-                scratch,
-                band,
-                rect_from_points(ann.p1, ann.p2),
-                ann.thickness,
-                ann.color | 0xFF00_0000,
-            );
+            let obb = store.oriented_box(ann);
+            let col = ann.color | 0xFF00_0000;
+            if ann.stroke_style != StrokeStyle::Solid {
+                draw_styled_oriented_ellipse(
+                    scratch,
+                    band,
+                    &obb,
+                    ann.thickness,
+                    ann.stroke_style,
+                    col,
+                );
+            } else {
+                draw_oriented_ellipse_aa(scratch, band, &obb, ann.thickness, false, col);
+            }
         }
         ToolKind::CircleFilled => {
-            draw_ellipse_filled(
-                scratch,
-                band,
-                rect_from_points(ann.p1, ann.p2),
-                ann.color | 0xFF00_0000,
-            );
+            if ann.rot_deg % 360 != 0 {
+                let obb = store.oriented_box(ann);
+                draw_oriented_ellipse_aa(scratch, band, &obb, ann.thickness, true, ann.color | 0xFF00_0000);
+            } else {
+                draw_ellipse_filled(
+                    scratch,
+                    band,
+                    rect_from_points(ann.p1, ann.p2),
+                    ann.color | 0xFF00_0000,
+                );
+            }
         }
         ToolKind::Pixelate => {
             let blk = (ann.thickness as u32 * 2 + 6).clamp(6, 32);
@@ -786,7 +1050,13 @@ fn render_one_band(scratch: &mut [u32], band: Rect, ann: &Annotation, store: &An
         }
         ToolKind::Blur => {
             let rad = (ann.thickness as u32 + 2).clamp(2, 16);
-            apply_box_blur_band(scratch, band, rect_from_points(ann.p1, ann.p2), rad);
+            apply_box_blur_band_with_scratch(
+                scratch,
+                band,
+                rect_from_points(ann.p1, ann.p2),
+                rad,
+                blur_scratch,
+            );
         }
         ToolKind::Counter => {
             draw_counter(scratch, band, ann);
@@ -802,75 +1072,15 @@ fn render_one_band(scratch: &mut [u32], band: Rect, ann: &Annotation, store: &An
 // ---------------------------------------------------------------------------
 
 #[inline]
-fn sqrt_f32(x: f32) -> f32 {
-    if x <= 0.0 {
-        return 0.0;
-    }
-    let mut y = f32::from_bits((x.to_bits() >> 1) + 0x1FC0_0000);
-    y = 0.5 * (y + x / y);
-    y = 0.5 * (y + x / y);
-    y = 0.5 * (y + x / y);
-    y
-}
-
-#[inline]
-fn floor_i32(v: f32) -> i32 {
-    let i = v as i32;
-    if (i as f32) > v {
-        i - 1
-    } else {
-        i
-    }
-}
-
-#[inline]
-fn ceil_i32(v: f32) -> i32 {
-    let i = v as i32;
-    if (i as f32) < v {
-        i + 1
-    } else {
-        i
-    }
-}
-
-#[inline]
-fn sin_cos_deg(deg: f32) -> (f32, f32) {
-    let mut d = deg % 360.0;
-    if d < -180.0 {
-        d += 360.0;
-    } else if d > 180.0 {
-        d -= 360.0;
-    }
-    let cos_sign = if d > 90.0 {
-        d = 180.0 - d;
-        -1.0
-    } else if d < -90.0 {
-        d = -180.0 - d;
-        -1.0
-    } else {
-        1.0
-    };
-    let r = d * (core::f32::consts::PI / 180.0);
-    let r2 = r * r;
-    let s = r * (1.0 - r2 * (1.0 / 6.0 - r2 * (1.0 / 120.0 - r2 * (1.0 / 5040.0))));
-    let c = cos_sign * (1.0 - r2 * (0.5 - r2 * (1.0 / 24.0 - r2 * (1.0 / 720.0))));
-    (s, c)
-}
-
-fn blend_cov(scratch: &mut [u32], band: Rect, x: i32, y: i32, color: u32, cov: f32) {
-    if cov <= 0.0 {
-        return;
-    }
-    let base_a = (color >> 24) & 0xFF;
+fn blend_cov_slot(slot: &mut u32, base_a: u32, rgb: u32, cov: f32) {
     let a = if cov >= 1.0 {
         base_a
     } else {
         ((base_a as f32 * cov + 0.5) as u32).min(255)
     };
-    if a == 0 {
-        return;
+    if a > 0 {
+        *slot = blend_pixel(*slot, (a << 24) | rgb);
     }
-    put_blend(scratch, band, x, y, (a << 24) | (color & 0x00FF_FFFF));
 }
 
 /// Renders a freehand translucent highlighter polyline with uniform opacity (zero joint
@@ -1005,26 +1215,34 @@ pub fn draw_capsule_aa(
         return;
     }
 
+    let stride = band.w as usize;
+    if scratch.len() < stride.saturating_mul(band.h as usize) {
+        return;
+    }
+    let base_a = (color >> 24) & 0xFF;
+    if base_a == 0 {
+        return;
+    }
+    let rgb = color & 0x00FF_FFFF;
+
     let abx = x1 - x0;
     let aby = y1 - y0;
     let len2 = abx * abx + aby * aby;
+    let inv_len2 = if len2 > 1e-6 { 1.0 / len2 } else { 0.0 };
     let edge = half_w + 0.5;
 
     for y in min_y..=max_y {
         let py = y as f32 + 0.5 - y0;
+        let row_off = ((y - band.y) as usize) * stride;
         for x in min_x..=max_x {
             let px = x as f32 + 0.5 - x0;
-            let t = if len2 > 1e-6 {
-                ((px * abx + py * aby) / len2).clamp(0.0, 1.0)
-            } else {
-                0.0
-            };
+            let t = ((px * abx + py * aby) * inv_len2).clamp(0.0, 1.0);
             let dx = px - abx * t;
             let dy = py - aby * t;
             let dist = sqrt_f32(dx * dx + dy * dy);
             let cov = (edge - dist).clamp(0.0, 1.0);
             if cov > 0.0 {
-                blend_cov(scratch, band, x, y, color, cov);
+                blend_cov_slot(&mut scratch[row_off + (x - band.x) as usize], base_a, rgb, cov);
             }
         }
     }
@@ -1048,16 +1266,27 @@ pub fn draw_circle_ring_aa(
     if min_x > max_x || min_y > max_y {
         return;
     }
+    let stride = band.w as usize;
+    if scratch.len() < stride.saturating_mul(band.h as usize) {
+        return;
+    }
+    let base_a = (color >> 24) & 0xFF;
+    if base_a == 0 {
+        return;
+    }
+    let rgb = color & 0x00FF_FFFF;
 
     let edge = half_w + 0.5;
     for y in min_y..=max_y {
         let dy = y as f32 + 0.5 - cy;
+        let dy2 = dy * dy;
+        let row_off = ((y - band.y) as usize) * stride;
         for x in min_x..=max_x {
             let dx = x as f32 + 0.5 - cx;
-            let dist = (sqrt_f32(dx * dx + dy * dy) - r).abs();
+            let dist = (sqrt_f32(dx * dx + dy2) - r).abs();
             let cov = (edge - dist).clamp(0.0, 1.0);
             if cov > 0.0 {
-                blend_cov(scratch, band, x, y, color, cov);
+                blend_cov_slot(&mut scratch[row_off + (x - band.x) as usize], base_a, rgb, cov);
             }
         }
     }
@@ -1080,14 +1309,25 @@ pub fn draw_circle_fill_aa(
     if min_x > max_x || min_y > max_y {
         return;
     }
+    let stride = band.w as usize;
+    if scratch.len() < stride.saturating_mul(band.h as usize) {
+        return;
+    }
+    let base_a = (color >> 24) & 0xFF;
+    if base_a == 0 {
+        return;
+    }
+    let rgb = color & 0x00FF_FFFF;
 
     for y in min_y..=max_y {
         let dy = y as f32 + 0.5 - cy;
+        let dy2 = dy * dy;
+        let row_off = ((y - band.y) as usize) * stride;
         for x in min_x..=max_x {
             let dx = x as f32 + 0.5 - cx;
-            let cov = (r + 0.5 - sqrt_f32(dx * dx + dy * dy)).clamp(0.0, 1.0);
+            let cov = (r + 0.5 - sqrt_f32(dx * dx + dy2)).clamp(0.0, 1.0);
             if cov > 0.0 {
-                blend_cov(scratch, band, x, y, color, cov);
+                blend_cov_slot(&mut scratch[row_off + (x - band.x) as usize], base_a, rgb, cov);
             }
         }
     }
@@ -1124,6 +1364,15 @@ pub fn draw_arc_aa(
     if min_x > max_x || min_y > max_y {
         return;
     }
+    let stride = band.w as usize;
+    if scratch.len() < stride.saturating_mul(band.h as usize) {
+        return;
+    }
+    let base_a = (color >> 24) & 0xFF;
+    if base_a == 0 {
+        return;
+    }
+    let rgb = color & 0x00FF_FFFF;
 
     let (ss, sc) = sin_cos_deg(start_deg);
     let (es, ec) = sin_cos_deg(end_deg);
@@ -1138,9 +1387,11 @@ pub fn draw_arc_aa(
 
     for y in min_y..=max_y {
         let py = y as f32 + 0.5 - cy;
+        let py2 = py * py;
+        let row_off = ((y - band.y) as usize) * stride;
         for x in min_x..=max_x {
             let px = x as f32 + 0.5 - cx;
-            let len = sqrt_f32(px * px + py * py);
+            let len = sqrt_f32(px * px + py2);
             let dist = if px * mc + py * ms >= len * cos_half {
                 (len - r).abs()
             } else {
@@ -1150,7 +1401,7 @@ pub fn draw_arc_aa(
             };
             let cov = (edge - dist).clamp(0.0, 1.0);
             if cov > 0.0 {
-                blend_cov(scratch, band, x, y, color, cov);
+                blend_cov_slot(&mut scratch[row_off + (x - band.x) as usize], base_a, rgb, cov);
             }
         }
     }
@@ -1181,6 +1432,15 @@ fn draw_rounded_rect_aa_inner(
     if min_x > max_x || min_y > max_y {
         return;
     }
+    let stride = band.w as usize;
+    if scratch.len() < stride.saturating_mul(band.h as usize) {
+        return;
+    }
+    let base_a = (color >> 24) & 0xFF;
+    if base_a == 0 {
+        return;
+    }
+    let rgb = color & 0x00FF_FFFF;
 
     let cx = x + 0.5 * w;
     let cy = y + 0.5 * h;
@@ -1191,17 +1451,19 @@ fn draw_rounded_rect_aa_inner(
     for py_i in min_y..=max_y {
         let qy = (py_i as f32 + 0.5 - cy).abs() - by;
         let qy_pos = qy.max(0.0);
+        let qy_pos2 = qy_pos * qy_pos;
+        let row_off = ((py_i - band.y) as usize) * stride;
         for px_i in min_x..=max_x {
             let qx = (px_i as f32 + 0.5 - cx).abs() - bx;
             let qx_pos = qx.max(0.0);
-            let sdf = sqrt_f32(qx_pos * qx_pos + qy_pos * qy_pos) + qx.max(qy).min(0.0) - r;
+            let sdf = sqrt_f32(qx_pos * qx_pos + qy_pos2) + qx.max(qy).min(0.0) - r;
             let cov = if is_stroke {
                 (edge - sdf.abs()).clamp(0.0, 1.0)
             } else {
                 (0.5 - sdf).clamp(0.0, 1.0)
             };
             if cov > 0.0 {
-                blend_cov(scratch, band, px_i, py_i, color, cov);
+                blend_cov_slot(&mut scratch[row_off + (px_i - band.x) as usize], base_a, rgb, cov);
             }
         }
     }
@@ -1236,6 +1498,247 @@ pub fn draw_rounded_rect_fill_aa(
     color: u32,
 ) {
     draw_rounded_rect_aa_inner(scratch, band, x, y, w, h, radius, 0.0, color);
+}
+
+/// Draws an anti-aliased rotated rectangle (filled or outlined) using analytical box SDF.
+fn draw_oriented_rect_aa(
+    scratch: &mut [u32],
+    band: Rect,
+    obb: &OrientedBox,
+    thickness: u8,
+    filled: bool,
+    color: u32,
+) {
+    let w = obb.local_rect.w as f32;
+    let h = obb.local_rect.h as f32;
+    if w < 1.0 || h < 1.0 {
+        return;
+    }
+    let t = (thickness as f32).max(1.0);
+    let is_filled = filled || w <= t || h <= t;
+    let pad = if is_filled { 2 } else { (thickness as i32) + 2 };
+    let Some(vis) = obb.aabb(pad).intersect(band) else {
+        return;
+    };
+    let stride = band.w as usize;
+    if scratch.len() < stride.saturating_mul(band.h as usize) {
+        return;
+    }
+    let base_a = (color >> 24) & 0xFF;
+    if base_a == 0 {
+        return;
+    }
+    let rgb = color & 0x00FF_FFFF;
+    let (c, s) = cos_sin_deg(obb.rot_deg as i32);
+    let bx = if is_filled { w * 0.5 } else { (w - t) * 0.5 };
+    let by = if is_filled { h * 0.5 } else { (h - t) * 0.5 };
+    let edge = t * 0.5 + 0.5;
+
+    for py in vis.y..vis.y + vis.h as i32 {
+        let dy = py as f32 + 0.5 - obb.cy;
+        let row_off = ((py - band.y) as usize) * stride;
+        for px in vis.x..vis.x + vis.w as i32 {
+            let dx = px as f32 + 0.5 - obb.cx;
+            let lx = (dx * c + dy * s).abs();
+            let ly = (-dx * s + dy * c).abs();
+            let qx = lx - bx;
+            let qy = ly - by;
+            let qx_pos = qx.max(0.0);
+            let qy_pos = qy.max(0.0);
+            let sdf = sqrt_f32(qx_pos * qx_pos + qy_pos * qy_pos) + qx.max(qy).min(0.0);
+            let cov = if is_filled {
+                (0.5 - sdf).clamp(0.0, 1.0)
+            } else {
+                (edge - sdf.abs()).clamp(0.0, 1.0)
+            };
+            if cov > 0.0 {
+                blend_cov_slot(&mut scratch[row_off + (px - band.x) as usize], base_a, rgb, cov);
+            }
+        }
+    }
+}
+
+/// Draws an anti-aliased ellipse (axis-aligned or rotated; filled or outlined) using
+/// gradient-normalized SDF for uniform stroke thickness even on eccentric ellipses.
+fn draw_oriented_ellipse_aa(
+    scratch: &mut [u32],
+    band: Rect,
+    obb: &OrientedBox,
+    thickness: u8,
+    filled: bool,
+    color: u32,
+) {
+    let rx = (obb.local_rect.w as f32) * 0.5;
+    let ry = (obb.local_rect.h as f32) * 0.5;
+    if rx < 0.5 || ry < 0.5 {
+        return;
+    }
+    let half_w = ((thickness as f32) * 0.5).max(0.55);
+    let pad = if filled { 2 } else { (thickness as i32) + 3 };
+    let Some(vis) = obb.aabb(pad).intersect(band) else {
+        return;
+    };
+    let stride = band.w as usize;
+    if scratch.len() < stride.saturating_mul(band.h as usize) {
+        return;
+    }
+    let base_a = (color >> 24) & 0xFF;
+    if base_a == 0 {
+        return;
+    }
+    let rgb = color & 0x00FF_FFFF;
+    let aligned = obb.is_axis_aligned();
+    let (c, s) = if aligned {
+        (1.0, 0.0)
+    } else {
+        cos_sin_deg(obb.rot_deg as i32)
+    };
+    let inv_rx = 1.0 / rx;
+    let inv_ry = 1.0 / ry;
+    let inv_rx2 = inv_rx * inv_rx;
+    let inv_ry2 = inv_ry * inv_ry;
+    let edge = half_w + 0.5;
+
+    for py in vis.y..vis.y + vis.h as i32 {
+        let dy = py as f32 + 0.5 - obb.cy;
+        let row_off = ((py - band.y) as usize) * stride;
+        for px in vis.x..vis.x + vis.w as i32 {
+            let dx = px as f32 + 0.5 - obb.cx;
+            let (lx, ly) = if aligned {
+                (dx, dy)
+            } else {
+                (dx * c + dy * s, -dx * s + dy * c)
+            };
+            let nx = lx * inv_rx;
+            let ny = ly * inv_ry;
+            let d = sqrt_f32(nx * nx + ny * ny);
+            let sdf = if d < 1e-4 {
+                -rx.min(ry)
+            } else {
+                let gx = lx * inv_rx2;
+                let gy = ly * inv_ry2;
+                let grad = sqrt_f32(gx * gx + gy * gy).max(1e-5);
+                (d - 1.0) * d / grad
+            };
+            let cov = if filled {
+                (0.5 - sdf).clamp(0.0, 1.0)
+            } else {
+                (edge - sdf.abs()).clamp(0.0, 1.0)
+            };
+            if cov > 0.0 {
+                blend_cov_slot(&mut scratch[row_off + (px - band.x) as usize], base_a, rgb, cov);
+            }
+        }
+    }
+}
+
+/// Draws the cyan selection frame rotated along `obb`, optional 8 resize handles,
+/// and an optional top-center mouse rotation handle (stem + circular arrow knob).
+pub fn draw_oriented_selection_box(
+    scratch: &mut [u32],
+    band: Rect,
+    obb: &OrientedBox,
+    draw_handles: bool,
+    draw_rotate_handle: bool,
+) {
+    if obb.is_axis_aligned() {
+        let r = obb.local_rect;
+        draw_rounded_rect_stroke_aa(
+            scratch,
+            band,
+            r.x as f32 - 2.0,
+            r.y as f32 - 2.0,
+            r.w as f32 + 4.0,
+            r.h as f32 + 4.0,
+            3.0,
+            0.8,
+            0xCC38_BDF8,
+        );
+    } else {
+        let [tl, tr, br, bl] = obb.corners;
+        let (c, s) = cos_sin_deg(obb.rot_deg as i32);
+        let ux_raw = tr.0 - tl.0;
+        let uy_raw = tr.1 - tl.1;
+        let ulen = sqrt_f32(ux_raw * ux_raw + uy_raw * uy_raw);
+        let (ux, uy) = if ulen > 1e-3 {
+            (ux_raw / ulen, uy_raw / ulen)
+        } else {
+            (c, s)
+        };
+        let vx_raw = bl.0 - tl.0;
+        let vy_raw = bl.1 - tl.1;
+        let vlen = sqrt_f32(vx_raw * vx_raw + vy_raw * vy_raw);
+        let (vx, vy) = if vlen > 1e-3 {
+            (vx_raw / vlen, vy_raw / vlen)
+        } else {
+            (-uy, ux)
+        };
+        let pad = 2.0;
+        let c0 = (tl.0 - ux * pad - vx * pad, tl.1 - uy * pad - vy * pad);
+        let c1 = (tr.0 + ux * pad - vx * pad, tr.1 + uy * pad - vy * pad);
+        let c2 = (br.0 + ux * pad + vx * pad, br.1 + uy * pad + vy * pad);
+        let c3 = (bl.0 - ux * pad + vx * pad, bl.1 - uy * pad + vy * pad);
+        let edges = [(c0, c1), (c1, c2), (c2, c3), (c3, c0)];
+        for (a, b) in edges {
+            draw_capsule_aa(scratch, band, a.0, a.1, b.0, b.1, 0.8, 0xCC38_BDF8);
+        }
+    }
+
+    if draw_rotate_handle {
+        let ((bx, by), (kx, ky)) = obb.rotate_handle_geometry();
+        draw_capsule_aa(scratch, band, bx, by, kx, ky, 0.85, 0xCC38_BDF8);
+        draw_circle_fill_aa(scratch, band, kx, ky, 8.2, 0x5500_0000);
+        draw_circle_fill_aa(scratch, band, kx, ky, 7.0, crate::theme::WHITE);
+        draw_circle_ring_aa(scratch, band, kx, ky, 7.0, 1.15, crate::theme::ACCENT_ORANGE);
+        // Circular rotation arrow icon inside the knob.
+        draw_arc_aa(
+            scratch,
+            band,
+            kx,
+            ky,
+            3.3,
+            -45.0,
+            235.0,
+            0.75,
+            crate::theme::ACCENT_ORANGE,
+        );
+        // Tiny arrowhead tip at `-45°` (upper-right of the arc).
+        draw_capsule_aa(
+            scratch,
+            band,
+            kx + 2.3,
+            ky - 2.3,
+            kx + 2.6,
+            ky - 4.4,
+            0.6,
+            crate::theme::ACCENT_ORANGE,
+        );
+        draw_capsule_aa(
+            scratch,
+            band,
+            kx + 2.3,
+            ky - 2.3,
+            kx + 0.3,
+            ky - 2.6,
+            0.6,
+            crate::theme::ACCENT_ORANGE,
+        );
+    }
+
+    if draw_handles {
+        for (hx, hy) in obb.handles() {
+            draw_circle_fill_aa(scratch, band, hx as f32, hy as f32, 4.5, crate::theme::WHITE);
+            draw_circle_ring_aa(
+                scratch,
+                band,
+                hx as f32,
+                hy as f32,
+                4.5,
+                1.1,
+                crate::theme::ACCENT_ORANGE,
+            );
+        }
+    }
 }
 
 /// Applies an analytical SDF rounded-corner alpha mask to a floating window buffer
@@ -1329,18 +1832,22 @@ mod tests {
             kind: ToolKind::Marker,
             color: 0xFFFF_FF00,
             thickness: 4,
+            stroke_style: StrokeStyle::Solid,
             p1: (10, 10),
             p2: (40, 10),
             extra_id: 0,
+            rot_deg: 0,
         });
         // Circle counter #12.
         store.push(Annotation {
             kind: ToolKind::Counter,
             color: 0xFFFF_0000,
             thickness: 4,
+            stroke_style: StrokeStyle::Solid,
             p1: (60, 60),
             p2: (60, 60),
             extra_id: 12,
+            rot_deg: 0,
         });
         // Text glyph bitmap.
         let tid = store.alloc_text(16, crate::FontFamily::Sans, false, false);
@@ -1353,9 +1860,11 @@ mod tests {
             kind: ToolKind::Text,
             color: 0xFF00_00FF,
             thickness: 2,
+            stroke_style: StrokeStyle::Solid,
             p1: (5, 80),
             p2: (5, 80),
             extra_id: tid,
+            rot_deg: 0,
         });
 
         let band = Rect::new(0, 0, 100, 100);
@@ -1409,9 +1918,11 @@ mod tests {
             kind: ToolKind::Marker,
             color: 0xFFFF_FF00,
             thickness: 4,
+            stroke_style: StrokeStyle::Solid,
             p1: (10, 20),
             p2: (70, 60),
             extra_id: pid,
+            rot_deg: 0,
         });
 
         let band = Rect::new(0, 0, 100, 100);
@@ -1428,6 +1939,68 @@ mod tests {
         assert_eq!(mid_px, vertical_px, "vertical stroke must match horizontal opacity");
         // Hit-testing works along the vertical bend too.
         assert_eq!(store.hit_test(40, 45), Some(0));
+    }
+
+    #[test]
+    fn rotated_rect_and_oriented_selection_box_render_at_rotated_angle() {
+        let mut store = AnnotationStore::new();
+        let idx = store.push(Annotation {
+            kind: ToolKind::RectFilled,
+            color: 0xFFFF_0000,
+            thickness: 3,
+            stroke_style: StrokeStyle::Solid,
+            p1: (20, 42),
+            p2: (80, 58),
+            extra_id: 0,
+            rot_deg: 90, // 90° clockwise: 61×17 horizontal bar becomes 17×61 vertical bar!
+        });
+
+        let band = Rect::new(0, 0, 100, 100);
+        let mut buf = vec![0xFF00_0000u32; 100 * 100];
+        render_annotations_band(&mut buf, band, &store);
+
+        // Top of rotated bar (50, 25) must be red; old unrotated left end (25, 50) must remain black.
+        assert_eq!(buf[25 * 100 + 50], 0xFFFF_0000);
+        assert_eq!(buf[50 * 100 + 25], 0xFF00_0000);
+
+        // Drawing the OBB selection frame + rotation handle at 45° paints rotated pixels cleanly.
+        if let Some(a) = store.get_mut(idx) {
+            a.rot_deg = 45;
+        }
+        let obb = store.oriented_box(store.get(idx).unwrap());
+        let mut sel_buf = vec![0xFF00_0000u32; 100 * 100];
+        draw_oriented_selection_box(&mut sel_buf, band, &obb, true, true);
+        let (rkx, rky) = obb.rotate_handle();
+        assert_ne!(sel_buf[(rky as usize) * 100 + (rkx as usize)], 0xFF00_0000);
+    }
+
+    #[test]
+    fn dashed_and_dotted_strokes_render_distinct_gaps() {
+        let band = Rect::new(0, 0, 120, 60);
+        let render_line = |style: StrokeStyle| -> usize {
+            let mut store = AnnotationStore::new();
+            store.push(Annotation {
+                kind: ToolKind::Line,
+                color: 0xFFFF_0000,
+                thickness: 3,
+                stroke_style: style,
+                p1: (10, 30),
+                p2: (110, 30),
+                extra_id: 0,
+                rot_deg: 0,
+            });
+            let mut buf = vec![0xFF00_0000u32; 120 * 60];
+            render_annotations_band(&mut buf, band, &store);
+            (10..=110).filter(|&x| buf[30 * 120 + x] != 0xFF00_0000).count()
+        };
+        let solid_px = render_line(StrokeStyle::Solid);
+        let dashed_px = render_line(StrokeStyle::Dashed);
+        let dotted_px = render_line(StrokeStyle::Dotted);
+        let dash_dot_px = render_line(StrokeStyle::DashDot);
+        assert_eq!(solid_px, 101);
+        assert!(dashed_px > 20 && dashed_px < solid_px, "dashed must have gaps ({dashed_px})");
+        assert!(dotted_px > 10 && dotted_px < dashed_px, "dotted must have fewer lit pixels ({dotted_px})");
+        assert!(dash_dot_px > 20 && dash_dot_px < solid_px, "dash-dot must have gaps ({dash_dot_px})");
     }
 }
 

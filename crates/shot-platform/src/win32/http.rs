@@ -36,11 +36,7 @@ type WinHttpReceiveResponseFn = unsafe extern "system" fn(*mut c_void, *mut c_vo
 type WinHttpReadDataFn = unsafe extern "system" fn(*mut c_void, *mut c_void, u32, *mut u32) -> i32;
 type WinHttpCloseHandleFn = unsafe extern "system" fn(*mut c_void) -> i32;
 
-fn to_wide_nul(s: &str) -> Vec<u16> {
-    let mut w: Vec<u16> = s.encode_utf16().collect();
-    w.push(0);
-    w
-}
+use super::to_wide_nul;
 
 /// Uploads `png_bytes` to Imgur (`https://api.imgur.com/3/image`) using `winhttp.dll`.
 pub fn upload_imgur(png_bytes: &[u8], client_id: &str) -> Result<String, i32> {
@@ -86,13 +82,23 @@ pub fn upload_imgur(png_bytes: &[u8], client_id: &str) -> Result<String, i32> {
                     .ok_or(err::ERR_LIBRARY_LOAD)?,
             );
 
-            let agent = to_wide_nul("RustShot/0.1");
-            let host = to_wide_nul("api.imgur.com");
-            let verb = to_wide_nul("POST");
-            let path = to_wide_nul("/3/image");
+            const AGENT_W: [u16; 13] = [
+                b'R' as u16, b'u' as u16, b's' as u16, b't' as u16, b'S' as u16, b'h' as u16,
+                b'o' as u16, b't' as u16, b'/' as u16, b'0' as u16, b'.' as u16, b'1' as u16, 0,
+            ];
+            const HOST_W: [u16; 14] = [
+                b'a' as u16, b'p' as u16, b'i' as u16, b'.' as u16, b'i' as u16, b'm' as u16,
+                b'g' as u16, b'u' as u16, b'r' as u16, b'.' as u16, b'c' as u16, b'o' as u16,
+                b'm' as u16, 0,
+            ];
+            const VERB_W: [u16; 5] = [b'P' as u16, b'O' as u16, b'S' as u16, b'T' as u16, 0];
+            const PATH_W: [u16; 9] = [
+                b'/' as u16, b'3' as u16, b'/' as u16, b'i' as u16, b'm' as u16, b'a' as u16,
+                b'g' as u16, b'e' as u16, 0,
+            ];
 
             let h_sess = open(
-                agent.as_ptr(),
+                AGENT_W.as_ptr(),
                 WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
                 ptr::null(),
                 ptr::null(),
@@ -102,7 +108,7 @@ pub fn upload_imgur(png_bytes: &[u8], client_id: &str) -> Result<String, i32> {
                 return Err(err::ERR_IO_FAILED);
             }
 
-            let h_conn = connect(h_sess, host.as_ptr(), INTERNET_DEFAULT_HTTPS_PORT, 0);
+            let h_conn = connect(h_sess, HOST_W.as_ptr(), INTERNET_DEFAULT_HTTPS_PORT, 0);
             if h_conn.is_null() {
                 let _ = close(h_sess);
                 return Err(err::ERR_IO_FAILED);
@@ -110,8 +116,8 @@ pub fn upload_imgur(png_bytes: &[u8], client_id: &str) -> Result<String, i32> {
 
             let h_req = open_req(
                 h_conn,
-                verb.as_ptr(),
-                path.as_ptr(),
+                VERB_W.as_ptr(),
+                PATH_W.as_ptr(),
                 ptr::null(),
                 ptr::null(),
                 ptr::null(),

@@ -144,12 +144,12 @@ impl AppConfig {
 
     /// Keeps `shortcuts` capture entries synchronized when edited from the Settings Bar.
     pub fn sync_shortcuts_from_hotkeys(&mut self) {
-        let r = self.hotkey_region.clone();
-        let f = self.hotkey_full.clone();
-        let w = self.hotkey_window.clone();
-        self.shortcuts.set(ShortcutAction::CaptureRegion, &r);
-        self.shortcuts.set(ShortcutAction::CaptureFullscreen, &f);
-        self.shortcuts.set(ShortcutAction::CaptureWindow, &w);
+        self.shortcuts
+            .set(ShortcutAction::CaptureRegion, &self.hotkey_region);
+        self.shortcuts
+            .set(ShortcutAction::CaptureFullscreen, &self.hotkey_full);
+        self.shortcuts
+            .set(ShortcutAction::CaptureWindow, &self.hotkey_window);
     }
     /// Parses `rustshot.ini` text without regex or serde.
     #[must_use]
@@ -284,7 +284,7 @@ impl AppConfig {
     /// Serializes `AppConfig` back to `rustshot.ini` text without `core::fmt`.
     #[must_use]
     pub fn to_ini_string(&self) -> String {
-        let mut out = String::with_capacity(320);
+        let mut out = String::with_capacity(1400);
         out.push_str("[General]\n");
         out.push_str("portable = ");
         out.push_str(if self.portable { "true\n" } else { "false\n" });
@@ -430,32 +430,40 @@ fn parse_hex_color(s: &str) -> Option<u32> {
 }
 
 fn parse_hidden_buttons(val: &str) -> u32 {
+    use crate::toolbar::ToolbarButton;
     let mut mask = 0u32;
     for part in val.split(',') {
         let name = trim_ascii(part);
-        let bit = match name {
-            "pencil" => Some(0),
-            "line" => Some(1),
-            "arrow" => Some(2),
-            "marker" => Some(3),
-            "rect" => Some(4),
-            "circle" => Some(5),
-            "counter" => Some(6),
-            "pixelate" | "blur" => Some(7),
-            "text" => Some(8),
-            "color" | "color_swatch" => Some(9),
-            "undo" => Some(10),
-            "redo" => Some(11),
-            "record" => Some(12),
-            "pin" => Some(13),
-            "copy" => Some(14),
-            "save_as" => Some(15),
-            "save" => Some(16),
-            "cancel" | "close" => Some(17),
+        let btn = match name {
+            "pencil" => Some(ToolbarButton::Pencil),
+            "line" => Some(ToolbarButton::Line),
+            "arrow" => Some(ToolbarButton::Arrow),
+            "dimension" => Some(ToolbarButton::Dimension),
+            "marker" => Some(ToolbarButton::Marker),
+            "rect" => Some(ToolbarButton::RectOutline),
+            "rect_filled" => Some(ToolbarButton::RectFilled),
+            "circle" => Some(ToolbarButton::Circle),
+            "circle_filled" => Some(ToolbarButton::CircleFilled),
+            "counter" => Some(ToolbarButton::Counter),
+            "pixelate" | "blur" => Some(ToolbarButton::Pixelate),
+            "text" => Some(ToolbarButton::Text),
+            "eraser" => Some(ToolbarButton::Eraser),
+            "color" | "color_swatch" => Some(ToolbarButton::ColorSwatch),
+            "undo" => Some(ToolbarButton::Undo),
+            "redo" => Some(ToolbarButton::Redo),
+            "remove_bg" => Some(ToolbarButton::RemoveBg),
+            "ocr" => Some(ToolbarButton::Ocr),
+            "record" => Some(ToolbarButton::Record),
+            "scroll" => Some(ToolbarButton::Scroll),
+            "pin" => Some(ToolbarButton::Pin),
+            "copy" => Some(ToolbarButton::Copy),
+            "save_as" => Some(ToolbarButton::SaveAs),
+            "save" => Some(ToolbarButton::Save),
+            "cancel" | "close" => Some(ToolbarButton::Cancel),
             _ => None,
         };
-        if let Some(b) = bit {
-            mask |= 1u32 << b;
+        if let Some(b) = btn {
+            mask |= 1u32 << (b as u32);
         }
     }
     mask
@@ -571,7 +579,12 @@ hide_buttons = pin, blur, cancel
         assert!(cfg.accept_on_select);
         assert_eq!(cfg.save_dir, "C:\\Captures");
         assert_eq!(cfg.imgur_client_id, "abc123");
-        assert_eq!(cfg.hidden_buttons_mask, (1 << 13) | (1 << 7) | (1 << 17));
+        assert_eq!(
+            cfg.hidden_buttons_mask,
+            (1 << (crate::toolbar::ToolbarButton::Pin as u32))
+                | (1 << (crate::toolbar::ToolbarButton::Pixelate as u32))
+                | (1 << (crate::toolbar::ToolbarButton::Cancel as u32))
+        );
 
         // Roundtrip serialization preserves mode, language, and hotkeys.
         let mut custom = AppConfig {

@@ -242,8 +242,7 @@ impl MfMp4Writer {
                 1,
             );
 
-            let mut wide_path: Vec<u16> = output_path.encode_utf16().collect();
-            wide_path.push(0);
+            let wide_path = super::to_wide_nul(output_path);
 
             let mut writer_raw: *mut c_void = ptr::null_mut();
             let hr = create_sink_writer(

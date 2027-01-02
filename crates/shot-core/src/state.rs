@@ -3,10 +3,15 @@
 use alloc::vec::Vec;
 
 use crate::ai::AiConfig;
-use crate::annotation::{Annotation, AnnotationStore, FontFamily};
+use crate::annotation::{
+    apply_obb_resize, atan2_deg, caption_anchor_for_shape_at, hit_test_obb_handle,
+    hit_test_rotate_handle, is_box_resizable, Annotation, AnnotationStore, FontFamily,
+    OrientedBox, RotateOrigin, StrokeStyle, TextPosition, ToolStyleMap,
+};
+use crate::math::round_i32 as round_deg;
 use crate::compositor::{
-    dimension_badge_rect, text_bold_btn_rect, text_color_btn_rect, text_font_pill_rect,
-    text_italic_btn_rect,
+    dimension_badge_rect, text_bold_btn_rect, text_color_btn_rect, text_edit_box_rect,
+    text_font_pill_rect, text_italic_btn_rect, text_pos_btn_rect,
 };
 use crate::dirty::DirtyRegion;
 use crate::filter::{
@@ -83,6 +88,7 @@ pub enum CursorKind {
     SizeEw,
     Pencil,
     Highlighter,
+    Eraser,
 }
 
 /// Platform-independent key codes handled by the overlay.
@@ -229,7 +235,7 @@ impl ResizeHandle {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 enum DragMode {
     Idle,
     Creating {
@@ -240,55 +246,16 @@ enum DragMode {
     Moving { offset_x: i32, offset_y: i32 },
     Resizing { handle: ResizeHandle, origin: Rect },
     Drawing { tool: ToolKind },
+    Erasing { last_x: i32, last_y: i32 },
     MovingAnnotation { idx: usize, last_x: i32, last_y: i32 },
     EditingAnnotationPoint { idx: usize, is_p2: bool },
-    ResizingPencil { idx: usize, handle: ResizeHandle, origin_bounds: Rect },
-    ResizingBox { idx: usize, handle: ResizeHandle, origin_bounds: Rect },
+    RotatingAnnotation { idx: usize, start_angle_deg: f32 },
+    ResizingPencil { idx: usize, handle: ResizeHandle, origin_obb: OrientedBox },
+    ResizingBox { idx: usize, handle: ResizeHandle, origin_obb: OrientedBox },
     ColorSv,
     ColorHue,
-}
-
-/// Immutable un-rotated snapshot of a selected annotation so repeated `R`/`Shift+R` rotations
-/// always compute from the exact original coordinates with zero cumulative rounding distortion.
-#[derive(Clone, Debug)]
-struct RotateOrigin {
-    idx: usize,
-    deg: i32,
-    cx: f32,
-    cy: f32,
-    p1: (i16, i16),
-    p2: (i16, i16),
-    pencil_pts: Vec<(i16, i16)>,
-}
-
-fn is_box_resizable(kind: ToolKind) -> bool {
-    matches!(
-        kind,
-        ToolKind::RectOutline
-            | ToolKind::RectFilled
-            | ToolKind::Circle
-            | ToolKind::CircleFilled
-            | ToolKind::Pixelate
-            | ToolKind::Blur
-    )
-}
-
-fn tight_box_rect(ann: &Annotation) -> Rect {
-    let x1 = (ann.p1.0 as i32).min(ann.p2.0 as i32);
-    let y1 = (ann.p1.1 as i32).min(ann.p2.1 as i32);
-    let x2 = (ann.p1.0 as i32).max(ann.p2.0 as i32);
-    let y2 = (ann.p1.1 as i32).max(ann.p2.1 as i32);
-    Rect::new(x1, y1, (x2 - x1 + 1).max(1) as u32, (y2 - y1 + 1).max(1) as u32)
-}
-
-fn hit_test_box_handle(r: Rect, x: i32, y: i32) -> Option<ResizeHandle> {
-    for h in ResizeHandle::ALL {
-        let (hx, hy) = h.anchor_point(r);
-        if (x - hx).abs() <= 8 && (y - hy).abs() <= 8 {
-            return Some(h);
-        }
-    }
-    None
+    ColorSize,
+    DraggingText { tid: u16, last_x: i32, last_y: i32 },
 }
 
 const CORNER_HIT_RADIUS: i32 = 8; // 16x16 px hitbox for L-brackets
@@ -300,11 +267,15 @@ pub struct AppState {
     pub selection: Option<Rect>,
     pub active_tool: ToolKind,
     pub store: AnnotationStore,
+    /// Independent per-tool color, size, stroke style, and text typography settings.
+    pub tool_styles: ToolStyleMap,
     pub active_color: u32,
+    pub active_stroke_style: StrokeStyle,
     pub color_hue: u16,
     pub color_sat: u8,
     pub color_val: u8,
     pub thickness: u8,
+    pub eraser_radius: u8,
     pub text_font_size: u16,
     pub text_font_family: FontFamily,
     pub text_bold: bool,
@@ -312,6 +283,8 @@ pub struct AppState {
     pub counter_next: u16,
     pub color_picker_active: bool,
     pub color_wheel_pos: Option<(i32, i32)>,
+    /// Which tool's independent Color & Style popup is currently open.
+    pub color_wheel_tool: ToolKind,
     pub editing_text_id: Option<u16>,
     /// Index of the currently selected drawn annotation (Select mode: move, resize endpoints,
     /// rotate with `R`/`Shift+R`, recolor, resize stroke, or delete with `Delete`/`Backspace`).
@@ -319,6 +292,10 @@ pub struct AppState {
     /// Optional `(x, y, angle_mdeg, centered)` anchor armed right after drawing an Arrow/Line/Shape
     /// so the user can type a centered, shaft-aligned caption immediately without switching tools.
     pub pending_caption_anchor: Option<(i32, i32, i32, bool)>,
+    /// Shape whose caption is currently armed or actively being typed (enables live preset cycling).
+    pub caption_source_ann: Option<Annotation>,
+    /// Index of `caption_source_ann` in `store` so spawned captions stay bound to it on move/rotate/resize.
+    pub caption_source_idx: Option<usize>,
     /// Signals platform layer to rasterize this text entry via GDI / FreeType.
     pub text_needs_raster: Option<u16>,
     pub config: OverlayConfig,
@@ -348,16 +325,20 @@ pub struct AppState {
 
 impl Default for AppState {
     fn default() -> Self {
+        let tool_styles = ToolStyleMap::default();
         let (h, s, v) = toolbar::rgb_to_hsv(WHEEL_COLORS[0]);
         Self {
             selection: None,
             active_tool: ToolKind::Select,
             store: AnnotationStore::new(),
+            tool_styles,
             active_color: WHEEL_COLORS[0],
+            active_stroke_style: StrokeStyle::Solid,
             color_hue: h,
             color_sat: s,
             color_val: v,
             thickness: 3,
+            eraser_radius: 14,
             text_font_size: 24,
             text_font_family: FontFamily::Sans,
             text_bold: false,
@@ -365,9 +346,12 @@ impl Default for AppState {
             counter_next: 1,
             color_picker_active: false,
             color_wheel_pos: None,
+            color_wheel_tool: ToolKind::Select,
             editing_text_id: None,
             selected_ann: None,
             pending_caption_anchor: None,
+            caption_source_ann: None,
+            caption_source_idx: None,
             text_needs_raster: None,
             config: OverlayConfig::default(),
             shortcuts: ShortcutMap::new(),
@@ -445,7 +429,7 @@ impl AppState {
     /// Returns true if `(x, y)` lies over any floating UI chrome (color picker, text pill, or toolbar).
     fn is_over_ui(&self, x: i32, y: i32) -> bool {
         if let Some((cx, cy)) = self.color_wheel_pos {
-            let r = toolbar::color_wheel_rect(cx, cy);
+            let r = toolbar::color_popup_rect(cx, cy, self.color_wheel_tool);
             if x >= r.x && y >= r.y && x < r.x + r.w as i32 && y < r.y + r.h as i32 {
                 return true;
             }
@@ -487,6 +471,7 @@ impl AppState {
             ToolKind::Counter => Some(((self.thickness as i32 * 2 + 12).max(16)) as f32),
             ToolKind::Pixelate => Some((((self.thickness as u32 * 2 + 6).clamp(6, 32)) as f32) * 0.5),
             ToolKind::Blur => Some(((self.thickness as u32 + 2).clamp(2, 16)) as f32),
+            ToolKind::Eraser => Some(self.eraser_radius as f32),
             _ => None,
         }
     }
@@ -498,7 +483,10 @@ impl AppState {
         let r = self.brush_preview_radius()?;
         let pad = (r as i32) + 4;
         let has_pen_cursor = !self.color_picker_active
-            && matches!(self.active_tool, ToolKind::Pencil | ToolKind::Marker);
+            && matches!(
+                self.active_tool,
+                ToolKind::Pencil | ToolKind::Marker | ToolKind::Eraser
+            );
         let has_size_badge = !self.color_picker_active
             && matches!(
                 self.active_tool,
@@ -532,14 +520,21 @@ impl AppState {
     pub fn desired_cursor(&self) -> CursorKind {
         if let Some((x, y)) = self.cursor_pos {
             if let Some((cx, cy)) = self.color_wheel_pos {
-                match toolbar::color_picker_hit_test(cx, cy, x, y) {
+                match toolbar::color_picker_hit_test_for_tool(cx, cy, x, y, self.color_wheel_tool) {
                     Some(ColorPickerHit::SvSquare { .. } | ColorPickerHit::HueSlider { .. }) => {
                         return CursorKind::Crosshair;
                     }
                     Some(
                         ColorPickerHit::Preset(_)
                         | ColorPickerHit::Eyedropper
-                        | ColorPickerHit::Close,
+                        | ColorPickerHit::Close
+                        | ColorPickerHit::SizeSlider { .. }
+                        | ColorPickerHit::SizeStep(_)
+                        | ColorPickerHit::StrokeStyle(_)
+                        | ColorPickerHit::TextPosition(_)
+                        | ColorPickerHit::FontFamily(_)
+                        | ColorPickerHit::ToggleBold
+                        | ColorPickerHit::ToggleItalic,
                     ) => {
                         return CursorKind::Hand;
                     }
@@ -557,6 +552,15 @@ impl AppState {
                         return CursorKind::Hand;
                     }
                 }
+                if let Some(eb) = text_edit_box_rect(self, tid) {
+                    if x >= eb.x
+                        && y >= eb.y
+                        && x < eb.x + eb.w as i32
+                        && y < eb.y + eb.h as i32
+                    {
+                        return CursorKind::Move;
+                    }
+                }
             }
         }
 
@@ -571,36 +575,32 @@ impl AppState {
             ToolKind::Text => CursorKind::IBeam,
             ToolKind::Pencil => CursorKind::Pencil,
             ToolKind::Marker => CursorKind::Highlighter,
+            ToolKind::Eraser => CursorKind::Eraser,
             ToolKind::Select => {
+                if matches!(self.drag, DragMode::RotatingAnnotation { .. }) {
+                    return CursorKind::Hand;
+                }
                 if let Some((x, y)) = self.cursor_pos {
                     if let Some(sel_idx) = self.selected_ann {
                         if let Some(ann) = self.store.get(sel_idx) {
-                            let tb_opt = if ann.kind == ToolKind::Pencil {
-                                Some(
-                                    self.store
-                                        .pencil_tight_bounds(ann.extra_id)
-                                        .unwrap_or_else(|| self.store.bounds(ann)),
-                                )
-                            } else if is_box_resizable(ann.kind) {
-                                Some(tight_box_rect(ann))
-                            } else {
-                                None
-                            };
-                            if let Some(tb) = tb_opt {
-                                if let Some(handle) = hit_test_box_handle(tb, x, y) {
-                                    return match handle {
-                                        ResizeHandle::TopLeft | ResizeHandle::BottomRight => {
-                                            CursorKind::SizeNwSe
-                                        }
-                                        ResizeHandle::TopRight | ResizeHandle::BottomLeft => {
-                                            CursorKind::SizeNeSw
-                                        }
-                                        ResizeHandle::Top | ResizeHandle::Bottom => {
-                                            CursorKind::SizeNs
-                                        }
-                                        ResizeHandle::Left | ResizeHandle::Right => {
-                                            CursorKind::SizeEw
-                                        }
+                            let obb = self.store.oriented_box(ann);
+                            if ann.kind.is_rotatable() && hit_test_rotate_handle(&obb, x, y) {
+                                return CursorKind::Hand;
+                            }
+                            if ann.kind.is_freehand() || is_box_resizable(ann.kind) {
+                                if let Some(handle) = hit_test_obb_handle(&obb, x, y) {
+                                    let base = match handle {
+                                        ResizeHandle::TopLeft | ResizeHandle::BottomRight => 0usize,
+                                        ResizeHandle::Top | ResizeHandle::Bottom => 1,
+                                        ResizeHandle::TopRight | ResizeHandle::BottomLeft => 2,
+                                        ResizeHandle::Left | ResizeHandle::Right => 3,
+                                    };
+                                    let shift = ((obb.rot_deg as usize) + 22) / 45;
+                                    return match (base + shift) & 3 {
+                                        0 => CursorKind::SizeNwSe,
+                                        1 => CursorKind::SizeNs,
+                                        2 => CursorKind::SizeNeSw,
+                                        _ => CursorKind::SizeEw,
                                     };
                                 }
                             }
@@ -684,7 +684,80 @@ impl AppState {
         None
     }
 
-    /// Updates `active_color` (and syncs HSV), updates live Text, and invalidates toolbar & picker.
+    /// Returns the tool whose style can currently be edited, or `None` when in plain `Select`
+    /// mode with no annotation selected and no text being edited.
+    #[inline]
+    #[must_use]
+    pub fn active_style_tool(&self) -> Option<ToolKind> {
+        if self.editing_text_id.is_some() {
+            return Some(ToolKind::Text);
+        }
+        if self.active_tool == ToolKind::Select {
+            if let Some(sel_idx) = self.selected_ann {
+                if let Some(ann) = self.store.get(sel_idx) {
+                    return Some(ann.kind);
+                }
+            }
+            return None;
+        }
+        Some(self.active_tool)
+    }
+
+    /// Resolves which tool's style should be edited by color/size/style operations.
+    #[inline]
+    fn style_target_tool(&self) -> ToolKind {
+        if self.color_wheel_pos.is_some() {
+            return self.color_wheel_tool;
+        }
+        self.active_style_tool().unwrap_or(self.active_tool)
+    }
+
+    /// Loads `tool`'s independent style from `tool_styles` into the live active fields & HSV sliders.
+    pub fn sync_from_tool_style(&mut self, tool: ToolKind) {
+        let st = self.tool_styles.get(tool);
+        if tool.has_color() {
+            self.active_color = st.color | 0xFF00_0000;
+            let (h, s, v) = toolbar::rgb_to_hsv(self.active_color);
+            if s > 0 {
+                self.color_hue = h;
+            }
+            self.color_sat = s;
+            self.color_val = v;
+        }
+        match tool {
+            ToolKind::Text => {
+                self.text_font_size = st.size as u16;
+                self.text_font_family = st.font_family;
+                self.text_bold = st.bold;
+                self.text_italic = st.italic;
+            }
+            ToolKind::Eraser => {
+                self.eraser_radius = st.size;
+            }
+            t if t.has_size() => {
+                self.thickness = st.size;
+            }
+            _ => {}
+        }
+        if tool.supports_stroke_style() {
+            self.active_stroke_style = st.stroke_style;
+        }
+    }
+
+    /// Switches `active_tool` and loads its independent style from `tool_styles`.
+    pub fn select_tool(&mut self, tool: ToolKind) {
+        self.active_tool = tool;
+        if tool == ToolKind::Select {
+            if let Some((ox, oy)) = self.color_wheel_pos.take() {
+                self.dirty
+                    .mark(toolbar::color_popup_rect(ox, oy, self.color_wheel_tool));
+            }
+        }
+        self.sync_from_tool_style(tool);
+    }
+
+    /// Updates `active_color` (and the target tool's independent color), updates live Text/shape,
+    /// and invalidates toolbar & popup.
     pub fn set_active_color(&mut self, color: u32, screen_w: u32, screen_h: u32) {
         let solid = color | 0xFF00_0000;
         let (h, s, v) = toolbar::rgb_to_hsv(solid);
@@ -706,13 +779,14 @@ impl AppState {
     }
 
     fn apply_active_color_visuals(&mut self, solid: u32, screen_w: u32, screen_h: u32) {
+        let target = self.style_target_tool();
+        self.tool_styles.get_mut(target).color = solid;
         self.active_color = solid;
         if let Some(sel_idx) = self.selected_ann {
             if let Some(ann) = self.store.get_mut(sel_idx) {
                 ann.color = solid;
                 let ann_copy = *ann;
-                let b = self.store.bounds(&ann_copy);
-                self.dirty.mark(b);
+                self.mark_ann_dirty(&ann_copy);
             }
         }
         if let Some(tid) = self.editing_text_id {
@@ -727,7 +801,228 @@ impl AppState {
             }
         }
         if let Some((cx, cy)) = self.color_wheel_pos {
-            self.dirty.mark(toolbar::color_wheel_rect(cx, cy));
+            self.dirty
+                .mark(toolbar::color_popup_rect(cx, cy, self.color_wheel_tool));
+        }
+    }
+
+    /// Updates the size (thickness, font size, blur/redact level, or eraser radius) of `tool`.
+    pub fn set_tool_size(&mut self, tool: ToolKind, size: u8) {
+        let (min_s, max_s) = tool.size_range();
+        let clamped = size.clamp(min_s, max_s);
+        self.tool_styles.get_mut(tool).size = clamped;
+        match tool {
+            ToolKind::Text => {
+                self.text_font_size = clamped as u16;
+                if let Some(tid) = self.editing_text_id {
+                    self.mark_text_dirty(tid);
+                    if let Some(entry) = self.store.text_entry_mut(tid) {
+                        entry.font_size = clamped as u16;
+                    }
+                    self.text_needs_raster = Some(tid);
+                    self.mark_text_dirty(tid);
+                } else if let Some(sel_idx) = self.selected_ann {
+                    if let Some(ann) = self.store.get(sel_idx).copied() {
+                        if ann.kind == ToolKind::Text {
+                            self.mark_ann_dirty(&ann);
+                            if let Some(entry) = self.store.text_entry_mut(ann.extra_id) {
+                                entry.font_size = clamped as u16;
+                            }
+                            self.text_needs_raster = Some(ann.extra_id);
+                            self.mark_ann_dirty(&ann);
+                        }
+                    }
+                }
+            }
+            ToolKind::Eraser => {
+                self.eraser_radius = clamped;
+            }
+            _ => {
+                self.thickness = clamped;
+                if let Some(sel_idx) = self.selected_ann {
+                    if let Some(old_ann) = self.store.get(sel_idx).copied() {
+                        if old_ann.kind != ToolKind::Text {
+                            self.mark_ann_dirty(&old_ann);
+                            if let Some(ann) = self.store.get_mut(sel_idx) {
+                                ann.thickness = clamped;
+                                let copy = *ann;
+                                self.mark_ann_dirty(&copy);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if let Some((cx, cy)) = self.color_wheel_pos {
+            self.dirty
+                .mark(toolbar::color_popup_rect(cx, cy, self.color_wheel_tool));
+        }
+    }
+
+    /// Updates the stroke pattern (`Solid` / `Dashed` / `Dotted`) of `tool` and live-updates selected shape.
+    pub fn set_tool_stroke_style(&mut self, tool: ToolKind, style: StrokeStyle) {
+        self.tool_styles.get_mut(tool).stroke_style = style;
+        self.active_stroke_style = style;
+        if let Some(sel_idx) = self.selected_ann {
+            if let Some(old_ann) = self.store.get(sel_idx).copied() {
+                if old_ann.kind.supports_stroke_style() {
+                    self.mark_ann_dirty(&old_ann);
+                    if let Some(ann) = self.store.get_mut(sel_idx) {
+                        ann.stroke_style = style;
+                        let copy = *ann;
+                        self.mark_ann_dirty(&copy);
+                    }
+                }
+            }
+        }
+        if let Some((cx, cy)) = self.color_wheel_pos {
+            self.dirty
+                .mark(toolbar::color_popup_rect(cx, cy, self.color_wheel_tool));
+        }
+    }
+
+    /// Updates the caption text position preset for `tool` and live-repositions any active/pending
+    /// caption or caption attached to the currently selected shape.
+    pub fn set_tool_text_pos(
+        &mut self,
+        tool: ToolKind,
+        pos: TextPosition,
+        screen_w: u32,
+        screen_h: u32,
+    ) {
+        self.tool_styles.get_mut(tool).text_pos = pos;
+        if let Some(src_ann) = self.caption_source_ann {
+            if src_ann.kind == tool {
+                if let Some((ax, ay, angle_mdeg, centered)) =
+                    caption_anchor_for_shape_at(&src_ann, self.text_font_size, pos)
+                {
+                    let cx = ax.clamp(8, (screen_w as i32 - 8).max(8));
+                    let cy = ay.clamp(8, (screen_h as i32 - 8).max(8));
+                    if self.pending_caption_anchor.is_some() {
+                        self.pending_caption_anchor = Some((cx, cy, angle_mdeg, centered));
+                    }
+                    if let Some(tid) = self.editing_text_id {
+                        if let Some(entry) = self.store.text_entry_mut(tid) {
+                            entry.caption_pos = pos;
+                            entry.caption_offset = (0, 0);
+                        }
+                        self.reposition_text_entry(tid, cx, cy, angle_mdeg, centered);
+                    }
+                }
+            }
+        } else if let Some(sel_idx) = self.selected_ann {
+            if self.store.get(sel_idx).is_some_and(|a| a.kind == tool) {
+                self.mark_ann_idx_dirty(sel_idx);
+                for i in 0..self.store.len() {
+                    if let Some(ann) = self.store.get(i).copied() {
+                        if ann.kind == ToolKind::Text {
+                            if let Some(entry) = self.store.text_entry_mut(ann.extra_id) {
+                                if entry.parent_idx == Some(sel_idx) {
+                                    entry.caption_pos = pos;
+                                    entry.caption_offset = (0, 0);
+                                }
+                            }
+                        }
+                    }
+                }
+                self.store.sync_captions_for_parent(sel_idx);
+                self.mark_ann_idx_dirty(sel_idx);
+            }
+        }
+        if let Some((cx, cy)) = self.color_wheel_pos {
+            self.dirty
+                .mark(toolbar::color_popup_rect(cx, cy, self.color_wheel_tool));
+        }
+    }
+
+    /// Cycles the caption position (`TOP -> MID -> BOT -> STA/LFT -> END/RGT`) for the active shape caption.
+    pub fn cycle_caption_position(&mut self, screen_w: u32, screen_h: u32) {
+        if let Some(src_ann) = self.caption_source_ann {
+            let next = self.tool_styles.get(src_ann.kind).text_pos.next();
+            self.set_tool_text_pos(src_ann.kind, next, screen_w, screen_h);
+        }
+    }
+
+    /// Repositions a live Text annotation (marking both old and new bounds + pill dirty).
+    fn reposition_text_entry(
+        &mut self,
+        tid: u16,
+        x: i32,
+        y: i32,
+        angle_mdeg: i32,
+        centered: bool,
+    ) {
+        self.mark_text_dirty(tid);
+        if let Some(idx) = self
+            .store
+            .active()
+            .iter()
+            .rposition(|a| a.kind == ToolKind::Text && a.extra_id == tid)
+        {
+            if let Some(ann) = self.store.get_mut(idx) {
+                let pt = (
+                    x.clamp(i16::MIN as i32, i16::MAX as i32) as i16,
+                    y.clamp(i16::MIN as i32, i16::MAX as i32) as i16,
+                );
+                ann.p1 = pt;
+                ann.p2 = pt;
+            }
+        }
+        if let Some(entry) = self.store.text_entry_mut(tid) {
+            entry.angle_mdeg = angle_mdeg;
+            entry.centered = centered;
+        }
+        self.mark_text_dirty(tid);
+    }
+
+    /// Moves the currently edited Text annotation by `(dx, dy)` pixels (via drag or arrow keys).
+    pub fn nudge_editing_text(&mut self, dx: i32, dy: i32, screen_w: u32, screen_h: u32) {
+        if dx == 0 && dy == 0 {
+            return;
+        }
+        let Some(tid) = self.editing_text_id else {
+            return;
+        };
+        let Some(idx) = self
+            .store
+            .active()
+            .iter()
+            .rposition(|a| a.kind == ToolKind::Text && a.extra_id == tid)
+        else {
+            return;
+        };
+        self.mark_text_dirty(tid);
+        if let Some(ann) = self.store.get_mut(idx) {
+            let nx = (ann.p1.0 as i32 + dx).clamp(8, (screen_w as i32 - 8).max(8)) as i16;
+            let ny = (ann.p1.1 as i32 + dy).clamp(8, (screen_h as i32 - 8).max(8)) as i16;
+            ann.p1 = (nx, ny);
+            ann.p2 = (nx, ny);
+        }
+        self.store.add_caption_screen_offset(tid, dx, dy);
+        self.mark_text_dirty(tid);
+    }
+
+    /// Sets the Text tool's font family directly and re-rasterizes active/selected text.
+    pub fn set_text_font_family(&mut self, family: FontFamily) {
+        self.text_font_family = family;
+        self.tool_styles.get_mut(ToolKind::Text).font_family = family;
+        let tid_opt = self.editing_text_id.or_else(|| {
+            self.selected_ann
+                .and_then(|i| self.store.get(i))
+                .filter(|a| a.kind == ToolKind::Text)
+                .map(|a| a.extra_id)
+        });
+        if let Some(tid) = tid_opt {
+            self.mark_text_dirty(tid);
+            if let Some(entry) = self.store.text_entry_mut(tid) {
+                entry.font_family = family;
+            }
+            self.text_needs_raster = Some(tid);
+            self.mark_text_dirty(tid);
+        }
+        if let Some((cx, cy)) = self.color_wheel_pos {
+            self.dirty
+                .mark(toolbar::color_popup_rect(cx, cy, self.color_wheel_tool));
         }
     }
 
@@ -736,18 +1031,48 @@ impl AppState {
         if !self.color_picker_active {
             return false;
         }
+        let old_brush = self.brush_preview_rect();
         if x >= 0 && y >= 0 && (x as u32) < bg.width && (y as u32) < bg.height {
             let px = bg.pixels[(y as usize) * (bg.width as usize) + (x as usize)];
             self.set_active_color(px, bg.width, bg.height);
         }
         self.color_picker_active = false;
+        if let Some(r) = old_brush {
+            self.dirty.mark(r);
+        }
+        if let Some(r) = self.brush_preview_rect() {
+            self.dirty.mark(r);
+        }
         if let Some((cx, cy)) = self.color_wheel_pos {
-            self.dirty.mark(toolbar::color_wheel_rect(cx, cy));
+            self.dirty
+                .mark(toolbar::color_popup_rect(cx, cy, self.color_wheel_tool));
         }
         true
     }
 
-    /// Handles right-click: toggles Color Wheel if selection exists, otherwise cancels overlay.
+    /// Opens the per-tool Color & Style popup for `tool` centered near `(x, y)`.
+    pub fn open_tool_popup(&mut self, tool: ToolKind, x: i32, y: i32, screen_w: u32, screen_h: u32) {
+        let old_brush = self.brush_preview_rect();
+        if let Some((ox, oy)) = self.color_wheel_pos.take() {
+            self.dirty
+                .mark(toolbar::color_popup_rect(ox, oy, self.color_wheel_tool));
+        }
+        self.color_wheel_tool = tool;
+        self.sync_from_tool_style(tool);
+        let ph = toolbar::color_popup_height(tool);
+        let half_w = COLOR_POPUP_W / 2 + 6;
+        let half_h = ph / 2 + 6;
+        let cx = x.clamp(half_w, (screen_w as i32 - half_w).max(half_w));
+        let cy = y.clamp(half_h, (screen_h as i32 - half_h).max(half_h));
+        self.color_wheel_pos = Some((cx, cy));
+        if let Some(r) = old_brush {
+            self.dirty.mark(r);
+        }
+        self.dirty.mark(toolbar::color_popup_rect(cx, cy, tool));
+    }
+
+    /// Handles right-click: right-clicking a toolbar tool icon opens that tool's independent
+    /// Color & Style popup directly; otherwise toggles the popup for the active tool.
     pub fn handle_right_click(
         &mut self,
         x: i32,
@@ -755,19 +1080,60 @@ impl AppState {
         screen_w: u32,
         screen_h: u32,
     ) -> Option<OverlayAction> {
-        if self.selection.is_none() {
+        let Some(sel) = self.selection else {
             return Some(OverlayAction::Cancel);
+        };
+        if !sel.is_empty() {
+            if let Some(btn) = toolbar::hit_test_masked(
+                sel,
+                screen_w,
+                screen_h,
+                x,
+                y,
+                self.config.hidden_buttons_mask,
+            ) {
+                if let Some(tool) = btn.as_tool() {
+                    if self.color_wheel_pos.is_some() && self.color_wheel_tool == tool {
+                        if let Some((ox, oy)) = self.color_wheel_pos.take() {
+                            self.dirty.mark(toolbar::color_popup_rect(ox, oy, tool));
+                        }
+                        return None;
+                    }
+                    self.finish_text_edit();
+                    self.clear_selected_ann();
+                    self.select_tool(tool);
+                    let bar = toolbar::toolbar_rect(sel, screen_w, screen_h);
+                    let br = toolbar::button_rect(bar, btn);
+                    let wx = br.x + (br.w as i32) / 2;
+                    let ph = toolbar::color_popup_height(tool);
+                    let off = ph / 2 + 10;
+                    let wy = if bar.y >= ph + 16 {
+                        bar.y - off
+                    } else {
+                        bar.y + bar.h as i32 + off
+                    };
+                    self.open_tool_popup(tool, wx, wy, screen_w, screen_h);
+                    self.dirty
+                        .mark(toolbar::toolbar_visual_rect(sel, screen_w, screen_h));
+                    return None;
+                }
+            }
         }
+
+        let old_brush = self.brush_preview_rect();
         if let Some((ox, oy)) = self.color_wheel_pos.take() {
-            self.dirty.mark(toolbar::color_wheel_rect(ox, oy));
+            self.dirty
+                .mark(toolbar::color_popup_rect(ox, oy, self.color_wheel_tool));
+            if let Some(r) = old_brush {
+                self.dirty.mark(r);
+            }
+            if let Some(r) = self.brush_preview_rect() {
+                self.dirty.mark(r);
+            }
             return None;
         }
-        let half_w = COLOR_POPUP_W / 2 + 6;
-        let half_h = COLOR_POPUP_H / 2 + 6;
-        let cx = x.clamp(half_w, (screen_w as i32 - half_w).max(half_w));
-        let cy = y.clamp(half_h, (screen_h as i32 - half_h).max(half_h));
-        self.color_wheel_pos = Some((cx, cy));
-        self.dirty.mark(toolbar::color_wheel_rect(cx, cy));
+        let target = self.active_style_tool()?;
+        self.open_tool_popup(target, x, y, screen_w, screen_h);
         None
     }
 
@@ -793,7 +1159,7 @@ impl AppState {
             }
         } else if let Some(sel_idx) = self.selected_ann {
             if let Some(old_ann) = self.store.get(sel_idx).copied() {
-                let ob = self.store.bounds(&old_ann);
+                self.mark_ann_dirty(&old_ann);
                 if old_ann.kind == ToolKind::Text {
                     let tid = old_ann.extra_id;
                     if let Some(entry) = self.store.text_entry_mut(tid) {
@@ -807,13 +1173,19 @@ impl AppState {
                     ann.thickness = next;
                     self.thickness = next;
                 }
-                self.dirty
-                    .mark(Rect::new(ob.x - 12, ob.y - 12, ob.w + 24, ob.h + 24));
                 if let Some(new_ann) = self.store.get(sel_idx).copied() {
-                    let nb = self.store.bounds(&new_ann);
-                    self.dirty
-                        .mark(Rect::new(nb.x - 12, nb.y - 12, nb.w + 24, nb.h + 24));
+                    self.mark_ann_dirty(&new_ann);
                 }
+            }
+        } else if self.active_tool == ToolKind::Eraser {
+            let old_brush = self.brush_preview_rect();
+            self.eraser_radius = (self.eraser_radius as i32 + step * 3).clamp(6, 48) as u8;
+            self.tool_styles.get_mut(ToolKind::Eraser).size = self.eraser_radius;
+            if let Some(r) = old_brush {
+                self.dirty.mark(r);
+            }
+            if let Some(r) = self.brush_preview_rect() {
+                self.dirty.mark(r);
             }
         } else if self.active_tool == ToolKind::Counter {
             let next = (self.counter_next as i32 + step).clamp(1, 99) as u16;
@@ -832,6 +1204,9 @@ impl AppState {
             let old_brush = self.brush_preview_rect();
             let next = (self.thickness as i32 + step).clamp(1, 24) as u8;
             self.thickness = next;
+            if self.active_tool.has_size() {
+                self.tool_styles.get_mut(self.active_tool).size = next;
+            }
             if let Some(r) = old_brush {
                 self.dirty.mark(r);
             }
@@ -889,21 +1264,20 @@ impl AppState {
 
     /// Cycles the active Text font family (`Sans` → `Serif` → `Mono`) and re-rasterizes live.
     pub fn cycle_text_font(&mut self) {
-        self.text_font_family = self.text_font_family.next();
-        if let Some(tid) = self.editing_text_id {
-            self.mark_text_dirty(tid);
-            if let Some(entry) = self.store.text_entry_mut(tid) {
-                entry.font_family = self.text_font_family;
-            }
-            self.text_needs_raster = Some(tid);
-            self.mark_text_dirty(tid);
-        }
+        self.set_text_font_family(self.text_font_family.next());
     }
 
     /// Toggles Bold (`Ctrl+B` or clicking `B` pill) and re-rasterizes live.
     pub fn toggle_text_bold(&mut self) {
         self.text_bold = !self.text_bold;
-        if let Some(tid) = self.editing_text_id {
+        self.tool_styles.get_mut(ToolKind::Text).bold = self.text_bold;
+        let tid_opt = self.editing_text_id.or_else(|| {
+            self.selected_ann
+                .and_then(|i| self.store.get(i))
+                .filter(|a| a.kind == ToolKind::Text)
+                .map(|a| a.extra_id)
+        });
+        if let Some(tid) = tid_opt {
             self.mark_text_dirty(tid);
             if let Some(entry) = self.store.text_entry_mut(tid) {
                 entry.bold = self.text_bold;
@@ -911,18 +1285,33 @@ impl AppState {
             self.text_needs_raster = Some(tid);
             self.mark_text_dirty(tid);
         }
+        if let Some((cx, cy)) = self.color_wheel_pos {
+            self.dirty
+                .mark(toolbar::color_popup_rect(cx, cy, self.color_wheel_tool));
+        }
     }
 
     /// Toggles Italic (`Ctrl+I` or clicking `I` pill) and re-rasterizes live.
     pub fn toggle_text_italic(&mut self) {
         self.text_italic = !self.text_italic;
-        if let Some(tid) = self.editing_text_id {
+        self.tool_styles.get_mut(ToolKind::Text).italic = self.text_italic;
+        let tid_opt = self.editing_text_id.or_else(|| {
+            self.selected_ann
+                .and_then(|i| self.store.get(i))
+                .filter(|a| a.kind == ToolKind::Text)
+                .map(|a| a.extra_id)
+        });
+        if let Some(tid) = tid_opt {
             self.mark_text_dirty(tid);
             if let Some(entry) = self.store.text_entry_mut(tid) {
                 entry.italic = self.text_italic;
             }
             self.text_needs_raster = Some(tid);
             self.mark_text_dirty(tid);
+        }
+        if let Some((cx, cy)) = self.color_wheel_pos {
+            self.dirty
+                .mark(toolbar::color_popup_rect(cx, cy, self.color_wheel_tool));
         }
     }
 
@@ -936,6 +1325,8 @@ impl AppState {
 
     fn finish_text_edit(&mut self) {
         self.pending_caption_anchor = None;
+        self.caption_source_ann = None;
+        self.caption_source_idx = None;
         if let Some(old_id) = self.editing_text_id.take() {
             self.mark_text_dirty(old_id);
         }
@@ -965,9 +1356,10 @@ impl AppState {
         let x = x.clamp(0, (screen_w as i32 - 1).max(0));
         let y = y.clamp(0, (screen_h as i32 - 1).max(0));
 
-        // 1. Active HSV Color Picker popup takes priority.
+        // 1. Active per-tool Color & Style Picker popup takes priority.
         if let Some((cx, cy)) = self.color_wheel_pos {
-            match toolbar::color_picker_hit_test(cx, cy, x, y) {
+            let ptool = self.color_wheel_tool;
+            match toolbar::color_picker_hit_test_for_tool(cx, cy, x, y, ptool) {
                 Some(ColorPickerHit::SvSquare { s, v }) => {
                     self.set_active_hsv(self.color_hue, s, v, screen_w, screen_h);
                     self.drag = DragMode::ColorSv;
@@ -979,21 +1371,46 @@ impl AppState {
                 Some(ColorPickerHit::Preset(color)) => {
                     self.set_active_color(color, screen_w, screen_h);
                 }
+                Some(ColorPickerHit::SizeSlider { size }) => {
+                    self.set_tool_size(ptool, size);
+                    self.drag = DragMode::ColorSize;
+                }
+                Some(ColorPickerHit::SizeStep(dir)) => {
+                    let cur = self.tool_styles.get(ptool).size as i32;
+                    let step = ptool.size_step() as i32 * (dir as i32);
+                    let next = (cur + step).clamp(1, 255) as u8;
+                    self.set_tool_size(ptool, next);
+                }
+                Some(ColorPickerHit::StrokeStyle(st)) => {
+                    self.set_tool_stroke_style(ptool, st);
+                }
+                Some(ColorPickerHit::TextPosition(pos)) => {
+                    self.set_tool_text_pos(ptool, pos, screen_w, screen_h);
+                }
+                Some(ColorPickerHit::FontFamily(fam)) => {
+                    self.set_text_font_family(fam);
+                }
+                Some(ColorPickerHit::ToggleBold) => {
+                    self.toggle_text_bold();
+                }
+                Some(ColorPickerHit::ToggleItalic) => {
+                    self.toggle_text_italic();
+                }
                 Some(ColorPickerHit::Eyedropper) => {
                     self.color_wheel_pos = None;
                     self.color_picker_active = true;
-                    self.dirty.mark(toolbar::color_wheel_rect(cx, cy));
+                    self.dirty.mark(toolbar::color_popup_rect(cx, cy, ptool));
                 }
                 Some(ColorPickerHit::Close) | None => {
                     self.color_wheel_pos = None;
-                    self.dirty.mark(toolbar::color_wheel_rect(cx, cy));
+                    self.dirty.mark(toolbar::color_popup_rect(cx, cy, ptool));
                 }
                 Some(ColorPickerHit::Inside) => {}
             }
             return None;
         }
 
-        // 1b. Clicking the live Text font/size/B/I/Color pill controls style without closing edit mode.
+        // 1b. Clicking the live Text font/size/Pos/B/I/Color pill controls style without closing edit mode.
         if let Some(tid) = self.editing_text_id {
             if let Some(pill) = text_font_pill_rect(self, tid) {
                 if x >= pill.x
@@ -1001,6 +1418,7 @@ impl AppState {
                     && x < pill.x + pill.w as i32
                     && y < pill.y + pill.h as i32
                 {
+                    let p_rect = text_pos_btn_rect(pill);
                     let b_rect = text_bold_btn_rect(pill);
                     let i_rect = text_italic_btn_rect(pill);
                     let c_rect = text_color_btn_rect(pill);
@@ -1017,6 +1435,11 @@ impl AppState {
                             screen_w,
                             screen_h,
                         );
+                    } else if self.caption_source_ann.is_some()
+                        && x >= p_rect.x
+                        && x < p_rect.x + p_rect.w as i32
+                    {
+                        self.cycle_caption_position(screen_w, screen_h);
                     } else if x >= b_rect.x && x < b_rect.x + b_rect.w as i32 {
                         self.toggle_text_bold();
                     } else if x >= i_rect.x && x < i_rect.x + i_rect.w as i32 {
@@ -1024,6 +1447,17 @@ impl AppState {
                     } else {
                         self.cycle_text_font();
                     }
+                    return None;
+                }
+            }
+            // Clicking directly inside the live Text edit box lets the user drag it freely while typing.
+            if let Some(eb) = text_edit_box_rect(self, tid) {
+                if x >= eb.x && y >= eb.y && x < eb.x + eb.w as i32 && y < eb.y + eb.h as i32 {
+                    self.drag = DragMode::DraggingText {
+                        tid,
+                        last_x: x,
+                        last_y: y,
+                    };
                     return None;
                 }
             }
@@ -1041,12 +1475,20 @@ impl AppState {
                     self.config.hidden_buttons_mask,
                 ) {
                     if btn == ToolbarButton::ColorSwatch {
-                        // Keep live Text editing open and pop HSV Color Picker cleanly above/below the bar.
+                        // Only open Color & Style popup when a drawing tool, text edit, or shape is active.
+                        let Some(target) = self.active_style_tool() else {
+                            if let Some((ox, oy)) = self.color_wheel_pos.take() {
+                                self.dirty
+                                    .mark(toolbar::color_popup_rect(ox, oy, self.color_wheel_tool));
+                            }
+                            return None;
+                        };
+                        let ph = toolbar::color_popup_height(target);
                         let bar = toolbar::toolbar_rect(sel, screen_w, screen_h);
                         let br = toolbar::button_rect(bar, ToolbarButton::ColorSwatch);
                         let wx = br.x + (br.w as i32) / 2;
-                        let off = COLOR_POPUP_H / 2 + 10;
-                        let wy = if bar.y >= COLOR_POPUP_H + 16 {
+                        let off = ph / 2 + 10;
+                        let wy = if bar.y >= ph + 16 {
                             bar.y - off
                         } else {
                             bar.y + bar.h as i32 + off
@@ -1056,12 +1498,21 @@ impl AppState {
                     }
                     self.finish_text_edit();
                     if let Some(tool) = btn.as_tool() {
+                        let old_brush = self.brush_preview_rect();
+                        self.clear_selected_ann();
                         // Clicking the already-active drawing tool toggles back to Select/Resize mode.
-                        self.active_tool = if self.active_tool == tool {
+                        let next_tool = if self.active_tool == tool {
                             ToolKind::Select
                         } else {
                             tool
                         };
+                        self.select_tool(next_tool);
+                        if let Some(r) = old_brush {
+                            self.dirty.mark(r);
+                        }
+                        if let Some(r) = self.brush_preview_rect() {
+                            self.dirty.mark(r);
+                        }
                         self.dirty
                             .mark(toolbar::toolbar_visual_rect(sel, screen_w, screen_h));
                         return None;
@@ -1095,12 +1546,20 @@ impl AppState {
             }
         }
 
-        // 3. Drawing tools (when a non-Select tool is active and selection exists).
+        // 3. Drawing & Eraser tools (when a non-Select tool is active and selection exists).
+        if self.active_tool == ToolKind::Eraser && self.selection.is_some() {
+            self.finish_text_edit();
+            self.erase_sweep(x, y, x, y, screen_w, screen_h);
+            self.drag = DragMode::Erasing { last_x: x, last_y: y };
+            return None;
+        }
         if self.active_tool != ToolKind::Select && self.selection.is_some() {
             let pt = (
                 x.clamp(i16::MIN as i32, i16::MAX as i32) as i16,
                 y.clamp(i16::MIN as i32, i16::MAX as i32) as i16,
             );
+            let old_undo = self.store.can_undo();
+            let old_redo = self.store.can_redo();
             self.finish_text_edit();
 
             match self.active_tool {
@@ -1111,9 +1570,15 @@ impl AppState {
                         kind: tool,
                         color: self.active_color,
                         thickness: self.thickness,
+                        stroke_style: if tool.supports_stroke_style() {
+                            self.active_stroke_style
+                        } else {
+                            StrokeStyle::Solid
+                        },
                         p1: pt,
                         p2: pt,
                         extra_id: id,
+                        rot_deg: 0,
                     };
                     self.store.push(ann);
                     self.dirty.mark(self.store.bounds(&ann));
@@ -1126,9 +1591,11 @@ impl AppState {
                         kind: ToolKind::Counter,
                         color: self.active_color,
                         thickness: self.thickness,
+                        stroke_style: StrokeStyle::Solid,
                         p1: pt,
                         p2: pt,
                         extra_id: val,
+                        rot_deg: 0,
                     };
                     self.store.push(ann);
                     self.dirty.mark(self.store.bounds(&ann));
@@ -1144,9 +1611,11 @@ impl AppState {
                         kind: ToolKind::Text,
                         color: self.active_color,
                         thickness: self.thickness,
+                        stroke_style: StrokeStyle::Solid,
                         p1: pt,
                         p2: pt,
                         extra_id: id,
+                        rot_deg: 0,
                     };
                     self.store.push(ann);
                     self.editing_text_id = Some(id);
@@ -1158,16 +1627,61 @@ impl AppState {
                         kind: tool,
                         color: self.active_color,
                         thickness: self.thickness,
+                        stroke_style: if tool.supports_stroke_style() {
+                            self.active_stroke_style
+                        } else {
+                            StrokeStyle::Solid
+                        },
                         p1: pt,
                         p2: pt,
                         extra_id: 0,
+                        rot_deg: 0,
                     };
                     self.store.push(ann);
                     self.dirty.mark(self.store.bounds(&ann));
                     self.drag = DragMode::Drawing { tool };
                 }
             }
+            if self.store.can_undo() != old_undo || self.store.can_redo() != old_redo {
+                if let Some(sel) = self.selection.filter(|s| !s.is_empty()) {
+                    self.dirty
+                        .mark(toolbar::toolbar_visual_rect(sel, screen_w, screen_h));
+                }
+            }
             return None;
+        }
+
+        // 3b. Selected annotation's mouse rotation knob (checked before selection bounds so
+        // objects near the top edge of the selection can still be rotated smoothly by mouse).
+        if let Some(sel_idx) = self.selected_ann {
+            if let Some(ann) = self.store.get(sel_idx).copied() {
+                if ann.kind.is_rotatable() {
+                    let obb = self.store.oriented_box(&ann);
+                    if hit_test_rotate_handle(&obb, x, y) {
+                        let pencil_pts = if ann.kind.is_freehand() {
+                            self.store.pencil_points(ann.extra_id).to_vec()
+                        } else {
+                            Vec::new()
+                        };
+                        self.rotate_origin = Some(RotateOrigin {
+                            idx: sel_idx,
+                            deg: 0,
+                            base_rot_deg: ann.rot_deg,
+                            cx: obb.cx,
+                            cy: obb.cy,
+                            p1: ann.p1,
+                            p2: ann.p2,
+                            pencil_pts,
+                        });
+                        let start_angle_deg = atan2_deg(x as f32 - obb.cx, y as f32 - obb.cy);
+                        self.drag = DragMode::RotatingAnnotation {
+                            idx: sel_idx,
+                            start_angle_deg,
+                        };
+                        return None;
+                    }
+                }
+            }
         }
 
         // 4. Resize handle hit (Select mode).
@@ -1181,34 +1695,31 @@ impl AppState {
         // 5. Inside selection -> select/move/edit drawn annotation first, else move selection.
         if let Some(sel) = self.selection {
             if x >= sel.x && y >= sel.y && x < sel.x + sel.w as i32 && y < sel.y + sel.h as i32 {
-                // 5a. Check grab handles of currently selected annotation (8-handle box for Pencil
-                // and box shapes, 2-point endpoints for lines/arrows/dimensions).
+                // 5a. Check grab handles of currently selected annotation (8-handle OBB for
+                // freehand and box/circle shapes, 2-point endpoints for lines/arrows/dimensions).
                 if let Some(sel_idx) = self.selected_ann {
                     if let Some(ann) = self.store.get(sel_idx).copied() {
                         if ann.kind.is_freehand() {
-                            let tb = self
-                                .store
-                                .pencil_tight_bounds(ann.extra_id)
-                                .unwrap_or_else(|| self.store.bounds(&ann));
-                            if let Some(handle) = hit_test_box_handle(tb, x, y) {
+                            let obb = self.store.oriented_box(&ann);
+                            if let Some(handle) = hit_test_obb_handle(&obb, x, y) {
                                 self.rotate_origin = None;
                                 self.pencil_resize_origin =
                                     self.store.pencil_points(ann.extra_id).to_vec();
                                 self.drag = DragMode::ResizingPencil {
                                     idx: sel_idx,
                                     handle,
-                                    origin_bounds: tb,
+                                    origin_obb: obb,
                                 };
                                 return None;
                             }
                         } else if is_box_resizable(ann.kind) {
-                            let tb = tight_box_rect(&ann);
-                            if let Some(handle) = hit_test_box_handle(tb, x, y) {
+                            let obb = self.store.oriented_box(&ann);
+                            if let Some(handle) = hit_test_obb_handle(&obb, x, y) {
                                 self.rotate_origin = None;
                                 self.drag = DragMode::ResizingBox {
                                     idx: sel_idx,
                                     handle,
-                                    origin_bounds: tb,
+                                    origin_obb: obb,
                                 };
                                 return None;
                             }
@@ -1236,12 +1747,12 @@ impl AppState {
                     }
                     if let Some(old_idx) = self.selected_ann {
                         if let Some(old_ann) = self.store.get(old_idx).copied() {
-                            self.dirty.mark(self.store.bounds(&old_ann));
+                            self.mark_ann_dirty(&old_ann);
                         }
                     }
                     self.selected_ann = Some(hit_idx);
                     if let Some(ann) = self.store.get(hit_idx).copied() {
-                        self.dirty.mark(self.store.bounds(&ann));
+                        self.mark_ann_dirty(&ann);
                         if was_same && ann.kind == ToolKind::Text {
                             self.editing_text_id = Some(ann.extra_id);
                             self.mark_text_dirty(ann.extra_id);
@@ -1258,7 +1769,7 @@ impl AppState {
                 self.rotate_origin = None;
                 if let Some(old_idx) = self.selected_ann.take() {
                     if let Some(old_ann) = self.store.get(old_idx).copied() {
-                        self.dirty.mark(self.store.bounds(&old_ann));
+                        self.mark_ann_dirty(&old_ann);
                     }
                 }
                 self.drag = DragMode::Moving {
@@ -1270,6 +1781,8 @@ impl AppState {
         }
 
         // 6. Start new drag selection (or click-to-snap hovered window if released without dragging).
+        let old_brush = self.brush_preview_rect();
+        self.clear_selected_ann();
         let prev = self.selection;
         let snap = if prev.is_none() {
             self.hovered_window.or_else(|| self.window_at(x, y))
@@ -1286,6 +1799,9 @@ impl AppState {
             anchor_y: y,
             window_snap: snap,
         };
+        if let Some(r) = old_brush {
+            self.dirty.mark(r);
+        }
         self.mark_selection_visuals(self.selection, screen_w, screen_h);
         None
     }
@@ -1449,69 +1965,92 @@ impl AppState {
                     self.dirty.mark(self.store.bounds(&new_ann));
                 }
             }
+            DragMode::Erasing { last_x, last_y } => {
+                self.erase_sweep(last_x, last_y, x, y, screen_w, screen_h);
+                self.drag = DragMode::Erasing { last_x: x, last_y: y };
+            }
             DragMode::MovingAnnotation { idx, last_x, last_y } => {
                 let dx = x - last_x;
                 let dy = y - last_y;
                 if dx != 0 || dy != 0 {
                     self.rotate_origin = None;
-                    if let Some(old_ann) = self.store.get(idx).copied() {
-                        let ob = self.store.bounds(&old_ann);
+                    if self.store.get(idx).is_some() {
+                        self.mark_ann_idx_dirty(idx);
                         self.store.translate(idx, dx, dy);
-                        self.dirty.mark(Rect::new(ob.x - 10, ob.y - 10, ob.w + 20, ob.h + 20));
-                        if let Some(new_ann) = self.store.get(idx).copied() {
-                            let nb = self.store.bounds(&new_ann);
-                            self.dirty.mark(Rect::new(nb.x - 10, nb.y - 10, nb.w + 20, nb.h + 20));
-                        }
+                        self.mark_ann_idx_dirty(idx);
                     }
                     self.drag = DragMode::MovingAnnotation { idx, last_x: x, last_y: y };
+                }
+            }
+            DragMode::RotatingAnnotation {
+                idx,
+                start_angle_deg,
+            } => {
+                if self.store.get(idx).is_some() {
+                    self.mark_ann_idx_dirty(idx);
+                    if let Some(ref mut orig) = self.rotate_origin {
+                        let cur_angle = atan2_deg(x as f32 - orig.cx, y as f32 - orig.cy);
+                        let raw_delta = cur_angle - start_angle_deg;
+                        let delta_deg = if mods.shift {
+                            let target = round_deg((orig.base_rot_deg as f32 + raw_delta) / 15.0) * 15;
+                            target - orig.base_rot_deg as i32
+                        } else {
+                            round_deg(raw_delta)
+                        };
+                        orig.deg = delta_deg.rem_euclid(360);
+                        self.store.apply_rotation_from_snapshot(
+                            idx,
+                            orig.p1,
+                            orig.p2,
+                            &orig.pencil_pts,
+                            orig.base_rot_deg,
+                            orig.cx,
+                            orig.cy,
+                            orig.deg,
+                        );
+                    }
+                    self.mark_ann_idx_dirty(idx);
                 }
             }
             DragMode::ResizingPencil {
                 idx,
                 handle,
-                origin_bounds,
+                origin_obb,
             } => {
                 if let Some(old_ann) = self.store.get(idx).copied() {
-                    let ob = self.store.bounds(&old_ann);
-                    let next_b = apply_resize(origin_bounds, handle, x, y, screen_w, screen_h);
-                    self.store.scale_pencil_from_snapshot(
+                    self.mark_ann_dirty(&old_ann);
+                    let (lx, ly) = origin_obb.screen_to_local(x, y);
+                    let next_local = if origin_obb.rot_deg % 360 == 0 {
+                        apply_resize(origin_obb.local_rect, handle, lx, ly, screen_w, screen_h)
+                    } else {
+                        apply_obb_resize(origin_obb.local_rect, handle, lx, ly)
+                    };
+                    self.store.scale_pencil_oriented(
                         idx,
                         &self.pencil_resize_origin,
-                        origin_bounds,
-                        next_b,
+                        origin_obb,
+                        next_local,
                     );
-                    self.dirty.mark(Rect::new(ob.x - 10, ob.y - 10, ob.w + 20, ob.h + 20));
                     if let Some(new_ann) = self.store.get(idx).copied() {
-                        let nb = self.store.bounds(&new_ann);
-                        self.dirty.mark(Rect::new(nb.x - 10, nb.y - 10, nb.w + 20, nb.h + 20));
+                        self.mark_ann_dirty(&new_ann);
                     }
                 }
             }
             DragMode::ResizingBox {
                 idx,
                 handle,
-                origin_bounds,
+                origin_obb,
             } => {
-                if let Some(old_ann) = self.store.get(idx).copied() {
-                    let ob = self.store.bounds(&old_ann);
-                    let next_b = apply_resize(origin_bounds, handle, x, y, screen_w, screen_h);
-                    if let Some(ann) = self.store.get_mut(idx) {
-                        ann.p1 = (
-                            next_b.x.clamp(i16::MIN as i32, i16::MAX as i32) as i16,
-                            next_b.y.clamp(i16::MIN as i32, i16::MAX as i32) as i16,
-                        );
-                        ann.p2 = (
-                            (next_b.x + next_b.w as i32 - 1)
-                                .clamp(i16::MIN as i32, i16::MAX as i32) as i16,
-                            (next_b.y + next_b.h as i32 - 1)
-                                .clamp(i16::MIN as i32, i16::MAX as i32) as i16,
-                        );
-                    }
-                    self.dirty.mark(Rect::new(ob.x - 10, ob.y - 10, ob.w + 20, ob.h + 20));
-                    if let Some(new_ann) = self.store.get(idx).copied() {
-                        let nb = self.store.bounds(&new_ann);
-                        self.dirty.mark(Rect::new(nb.x - 10, nb.y - 10, nb.w + 20, nb.h + 20));
-                    }
+                if self.store.get(idx).is_some() {
+                    self.mark_ann_idx_dirty(idx);
+                    let (lx, ly) = origin_obb.screen_to_local(x, y);
+                    let next_local = if origin_obb.rot_deg % 360 == 0 {
+                        apply_resize(origin_obb.local_rect, handle, lx, ly, screen_w, screen_h)
+                    } else {
+                        apply_obb_resize(origin_obb.local_rect, handle, lx, ly)
+                    };
+                    self.store.resize_box_oriented(idx, origin_obb, next_local);
+                    self.mark_ann_idx_dirty(idx);
                 }
             }
             DragMode::EditingAnnotationPoint { idx, is_p2 } => {
@@ -1520,7 +2059,7 @@ impl AppState {
                     y.clamp(i16::MIN as i32, i16::MAX as i32) as i16,
                 );
                 if let Some(old_ann) = self.store.get(idx).copied() {
-                    let ob = self.store.bounds(&old_ann);
+                    self.mark_ann_idx_dirty(idx);
                     let anchor = if is_p2 { old_ann.p1 } else { old_ann.p2 };
                     let snapped = if mods.ctrl
                         && matches!(old_ann.kind, ToolKind::Line | ToolKind::Arrow | ToolKind::Dimension)
@@ -1536,24 +2075,45 @@ impl AppState {
                             ann.p1 = snapped;
                         }
                     }
-                    self.dirty.mark(Rect::new(ob.x - 8, ob.y - 8, ob.w + 16, ob.h + 16));
-                    if let Some(new_ann) = self.store.get(idx).copied() {
-                        let nb = self.store.bounds(&new_ann);
-                        self.dirty.mark(Rect::new(nb.x - 8, nb.y - 8, nb.w + 16, nb.h + 16));
-                    }
+                    self.store.sync_captions_for_parent(idx);
+                    self.mark_ann_idx_dirty(idx);
                 }
             }
             DragMode::ColorSv => {
                 if let Some((cx, cy)) = self.color_wheel_pos {
-                    let (s, v) = toolbar::color_picker_sv_from_pos(cx, cy, x, y);
+                    let (s, v) = toolbar::color_picker_sv_from_pos_for_tool(
+                        cx,
+                        cy,
+                        x,
+                        y,
+                        self.color_wheel_tool,
+                    );
                     self.set_active_hsv(self.color_hue, s, v, screen_w, screen_h);
                 }
             }
             DragMode::ColorHue => {
                 if let Some((_, cy)) = self.color_wheel_pos {
-                    let h = toolbar::color_picker_hue_from_pos(cy, y);
+                    let h = toolbar::color_picker_hue_from_pos_for_tool(cy, y, self.color_wheel_tool);
                     self.set_active_hsv(h, self.color_sat, self.color_val, screen_w, screen_h);
                 }
+            }
+            DragMode::ColorSize => {
+                if let Some((cx, _)) = self.color_wheel_pos {
+                    let sz = toolbar::color_picker_size_from_pos(cx, x, self.color_wheel_tool);
+                    self.set_tool_size(self.color_wheel_tool, sz);
+                }
+            }
+            DragMode::DraggingText { tid, last_x, last_y } => {
+                let dx = x - last_x;
+                let dy = y - last_y;
+                if self.editing_text_id == Some(tid) {
+                    self.nudge_editing_text(dx, dy, screen_w, screen_h);
+                }
+                self.drag = DragMode::DraggingText {
+                    tid,
+                    last_x: x,
+                    last_y: y,
+                };
             }
         }
 
@@ -1590,23 +2150,14 @@ impl AppState {
         let was_creating = self.is_creating();
         self.drag = DragMode::Idle;
 
-        // Arm an instant centered & angle-aligned caption anchor right after drawing an Arrow,
-        // Dimension bar, Line, or Shape so the user can immediately type a note.
-        if matches!(
-            finished_draw_tool,
-            Some(
-                ToolKind::Arrow
-                    | ToolKind::Dimension
-                    | ToolKind::Line
-                    | ToolKind::RectOutline
-                    | ToolKind::RectFilled
-                    | ToolKind::Circle
-                    | ToolKind::CircleFilled
-            )
-        ) {
+        // Arm an instant caption anchor (using the tool's saved TextPosition preset) right after
+        // drawing an Arrow, Dimension bar, Line, or Shape so the user can immediately type a note.
+        if finished_draw_tool.is_some_and(ToolKind::supports_caption) {
             if let Some(ann) = self.store.active().last().copied() {
+                let parent_idx = self.store.len().saturating_sub(1);
+                let pos = self.tool_styles.get(ann.kind).text_pos;
                 if let Some((ax, ay, angle_mdeg, centered)) =
-                    crate::annotation::caption_anchor_for_shape(&ann, self.text_font_size)
+                    caption_anchor_for_shape_at(&ann, self.text_font_size, pos)
                 {
                     self.pending_caption_anchor = Some((
                         ax.clamp(8, (screen_w as i32 - 8).max(8)),
@@ -1614,6 +2165,8 @@ impl AppState {
                         angle_mdeg,
                         centered,
                     ));
+                    self.caption_source_ann = Some(ann);
+                    self.caption_source_idx = Some(parent_idx);
                 }
             }
         }
@@ -1628,6 +2181,8 @@ impl AppState {
         if let Some(sel) = self.selection {
             if !sel.is_empty() {
                 if was_creating {
+                    self.dirty
+                        .mark(toolbar::pin_button_visual_rect(sel, screen_w, screen_h));
                     self.dirty
                         .mark(toolbar::toolbar_visual_rect(sel, screen_w, screen_h));
                 }
@@ -1660,9 +2215,15 @@ impl AppState {
                 self.text_bold,
                 self.text_italic,
             );
+            let cap_pos = self
+                .caption_source_ann
+                .map_or(TextPosition::Top, |a| self.tool_styles.get(a.kind).text_pos);
             if let Some(entry) = self.store.text_entry_mut(new_id) {
                 entry.angle_mdeg = angle_mdeg;
                 entry.centered = centered;
+                entry.parent_idx = self.caption_source_idx;
+                entry.caption_pos = cap_pos;
+                entry.caption_offset = (0, 0);
             }
             let pt = (
                 ax.clamp(i16::MIN as i32, i16::MAX as i32) as i16,
@@ -1672,9 +2233,11 @@ impl AppState {
                 kind: ToolKind::Text,
                 color: self.active_color,
                 thickness: self.thickness,
+                stroke_style: StrokeStyle::Solid,
                 p1: pt,
                 p2: pt,
                 extra_id: new_id,
+                rot_deg: 0,
             };
             self.store.push(ann);
             self.editing_text_id = Some(new_id);
@@ -1712,20 +2275,120 @@ impl AppState {
         }
     }
 
+    /// Sweeps the vector partial eraser along `(x0, y0) -> (x1, y1)` so fast mouse drags cleanly
+    /// split `Pencil`/`Marker`/`Line` strokes without skipping thin segments.
+    fn erase_sweep(
+        &mut self,
+        x0: i32,
+        y0: i32,
+        x1: i32,
+        y1: i32,
+        screen_w: u32,
+        screen_h: u32,
+    ) {
+        let old_undo = self.store.can_undo();
+        let old_redo = self.store.can_redo();
+        if let Some(drect) = self
+            .store
+            .erase_sweep_line(x0, y0, x1, y1, self.eraser_radius as f32)
+        {
+            self.dirty.mark(drect);
+            self.clear_selected_ann();
+            if self.store.can_undo() != old_undo || self.store.can_redo() != old_redo {
+                if let Some(sel) = self.selection.filter(|s| !s.is_empty()) {
+                    self.dirty
+                        .mark(toolbar::toolbar_visual_rect(sel, screen_w, screen_h));
+                }
+            }
+        }
+    }
+
+    /// Marks the full visual envelope of an annotation (strokes + OBB + handles + rotate knob) dirty.
+    fn mark_ann_dirty(&mut self, ann: &Annotation) {
+        self.dirty.mark(self.store.selection_visual_bounds(ann));
+    }
+
+    /// Marks both annotation `idx` and any attached child caption(s) dirty (zero ghost pixels).
+    fn mark_ann_idx_dirty(&mut self, idx: usize) {
+        if let Some(ann) = self.store.get(idx).copied() {
+            self.dirty.mark(self.store.selection_visual_bounds(&ann));
+        }
+        if let Some(cb) = self.store.caption_bounds_for_parent(idx) {
+            self.dirty.mark(cb);
+        }
+    }
+
+    /// Deselects any currently selected annotation and invalidates its OBB + handles + rotate knob.
+    fn clear_selected_ann(&mut self) {
+        self.rotate_origin = None;
+        if let Some(old_idx) = self.selected_ann.take() {
+            if let Some(old_ann) = self.store.get(old_idx).copied() {
+                self.mark_ann_dirty(&old_ann);
+            }
+        }
+    }
+
+    /// Rotates the currently selected annotation by `±15°` around its OBB center,
+    /// keeping the bounding frame rotated with the object.
+    fn rotate_selected_annotation(&mut self, ccw: bool) {
+        let Some(sel_idx) = self.selected_ann else {
+            return;
+        };
+        let Some(old_ann) = self.store.get(sel_idx).copied() else {
+            return;
+        };
+        self.mark_ann_idx_dirty(sel_idx);
+        let need_new = self
+            .rotate_origin
+            .as_ref()
+            .is_none_or(|o| o.idx != sel_idx);
+        if need_new {
+            let obb = self.store.oriented_box(&old_ann);
+            let pencil_pts = if old_ann.kind.is_freehand() {
+                self.store.pencil_points(old_ann.extra_id).to_vec()
+            } else {
+                Vec::new()
+            };
+            self.rotate_origin = Some(RotateOrigin {
+                idx: sel_idx,
+                deg: 0,
+                base_rot_deg: old_ann.rot_deg,
+                cx: obb.cx,
+                cy: obb.cy,
+                p1: old_ann.p1,
+                p2: old_ann.p2,
+                pencil_pts,
+            });
+        }
+        if let Some(ref mut orig) = self.rotate_origin {
+            let delta = if ccw { -15 } else { 15 };
+            orig.deg = (orig.deg + delta).rem_euclid(360);
+            self.store.apply_rotation_from_snapshot(
+                sel_idx,
+                orig.p1,
+                orig.p2,
+                &orig.pencil_pts,
+                orig.base_rot_deg,
+                orig.cx,
+                orig.cy,
+                orig.deg,
+            );
+        }
+        self.mark_ann_idx_dirty(sel_idx);
+    }
+
     pub fn perform_undo(&mut self) {
         self.pending_caption_anchor = None;
-        self.selected_ann = None;
-        self.rotate_origin = None;
+        self.clear_selected_ann();
         if let Some(ann) = self.store.undo() {
-            let b = self.store.bounds(&ann);
-            self.dirty.mark(Rect::new(b.x - 10, b.y - 10, b.w + 20, b.h + 20));
+            self.mark_ann_dirty(&ann);
         }
     }
 
     pub fn perform_redo(&mut self) {
         self.rotate_origin = None;
         if let Some(ann) = self.store.redo() {
-            self.dirty.mark(self.store.bounds(&ann));
+            self.mark_ann_dirty(&ann);
         }
     }
 
@@ -1757,6 +2420,26 @@ impl AppState {
                 }
                 KeyCode::KeyI if mods.ctrl => {
                     self.toggle_text_italic();
+                    return None;
+                }
+                KeyCode::Left => {
+                    let step = if mods.shift { -10 } else { -2 };
+                    self.nudge_editing_text(step, 0, screen_w, screen_h);
+                    return None;
+                }
+                KeyCode::Right => {
+                    let step = if mods.shift { 10 } else { 2 };
+                    self.nudge_editing_text(step, 0, screen_w, screen_h);
+                    return None;
+                }
+                KeyCode::Up => {
+                    let step = if mods.shift { -10 } else { -2 };
+                    self.nudge_editing_text(0, step, screen_w, screen_h);
+                    return None;
+                }
+                KeyCode::Down => {
+                    let step = if mods.shift { 10 } else { 2 };
+                    self.nudge_editing_text(0, step, screen_w, screen_h);
                     return None;
                 }
                 _ => return None,
@@ -1824,10 +2507,18 @@ impl AppState {
         }
         if self.shortcuts.matches(ShortcutAction::Redo, key, mods) {
             self.perform_redo();
+            if let Some(sel) = self.selection.filter(|s| !s.is_empty()) {
+                self.dirty
+                    .mark(toolbar::toolbar_visual_rect(sel, screen_w, screen_h));
+            }
             return None;
         }
         if self.shortcuts.matches(ShortcutAction::Undo, key, mods) {
             self.perform_undo();
+            if let Some(sel) = self.selection.filter(|s| !s.is_empty()) {
+                self.dirty
+                    .mark(toolbar::toolbar_visual_rect(sel, screen_w, screen_h));
+            }
             return None;
         }
         if self.shortcuts.matches(ShortcutAction::Eyedropper, key, mods) {
@@ -1837,22 +2528,25 @@ impl AppState {
         if self.shortcuts.matches(ShortcutAction::ColorPicker, key, mods) {
             if let Some(sel) = self.selection {
                 if !sel.is_empty() {
-                    let bar = toolbar::toolbar_rect(sel, screen_w, screen_h);
-                    let br = toolbar::button_rect(bar, ToolbarButton::ColorSwatch);
-                    let wx = br.x + (br.w as i32) / 2;
-                    let off = COLOR_POPUP_H / 2 + 10;
-                    let wy = if bar.y >= COLOR_POPUP_H + 16 {
-                        bar.y - off
-                    } else {
-                        bar.y + bar.h as i32 + off
-                    };
-                    let _ = self.handle_right_click(wx, wy, screen_w, screen_h);
+                    if let Some(target) = self.active_style_tool() {
+                        let ph = toolbar::color_popup_height(target);
+                        let bar = toolbar::toolbar_rect(sel, screen_w, screen_h);
+                        let br = toolbar::button_rect(bar, ToolbarButton::ColorSwatch);
+                        let wx = br.x + (br.w as i32) / 2;
+                        let off = ph / 2 + 10;
+                        let wy = if bar.y >= ph + 16 {
+                            bar.y - off
+                        } else {
+                            bar.y + bar.h as i32 + off
+                        };
+                        let _ = self.handle_right_click(wx, wy, screen_w, screen_h);
+                    }
                 }
             }
             return None;
         }
-        // All 12 drawing tool shortcuts (toggle tool <-> Select cursor).
-        const TOOL_SHORTCUTS: [(ShortcutAction, ToolKind); 12] = [
+        // All 13 drawing & eraser tool shortcuts (toggle tool <-> Select cursor).
+        const TOOL_SHORTCUTS: [(ShortcutAction, ToolKind); 13] = [
             (ShortcutAction::ToolPencil, ToolKind::Pencil),
             (ShortcutAction::ToolLine, ToolKind::Line),
             (ShortcutAction::ToolArrow, ToolKind::Arrow),
@@ -1865,6 +2559,7 @@ impl AppState {
             (ShortcutAction::ToolCounter, ToolKind::Counter),
             (ShortcutAction::ToolPixelate, ToolKind::Pixelate),
             (ShortcutAction::ToolText, ToolKind::Text),
+            (ShortcutAction::ToolEraser, ToolKind::Eraser),
         ];
         for &(act, tool) in &TOOL_SHORTCUTS {
             if self.shortcuts.matches(act, key, mods) {
@@ -1872,11 +2567,13 @@ impl AppState {
                     if !sel.is_empty() {
                         let old_brush = self.brush_preview_rect();
                         self.finish_text_edit();
-                        self.active_tool = if self.active_tool == tool {
+                        self.clear_selected_ann();
+                        let next_tool = if self.active_tool == tool {
                             ToolKind::Select
                         } else {
                             tool
                         };
+                        self.select_tool(next_tool);
                         if let Some(r) = old_brush {
                             self.dirty.mark(r);
                         }
@@ -1890,12 +2587,50 @@ impl AppState {
                 return None;
             }
         }
+        if self.shortcuts.matches(ShortcutAction::ToolSelect, key, mods) {
+            if let Some(sel) = self.selection {
+                if !sel.is_empty() {
+                    let old_brush = self.brush_preview_rect();
+                    self.finish_text_edit();
+                    self.select_tool(ToolKind::Select);
+                    if let Some(r) = old_brush {
+                        self.dirty.mark(r);
+                    }
+                    self.dirty
+                        .mark(toolbar::toolbar_visual_rect(sel, screen_w, screen_h));
+                }
+            }
+            return None;
+        }
+        if self.shortcuts.matches(ShortcutAction::CycleStrokeStyle, key, mods) {
+            if let Some(target) = self.active_style_tool() {
+                if target.supports_stroke_style() {
+                    let next = self.tool_styles.get(target).stroke_style.next();
+                    self.set_tool_stroke_style(target, next);
+                }
+            }
+            return None;
+        }
+        if self.shortcuts.matches(ShortcutAction::CycleCaptionPos, key, mods) {
+            if self.caption_source_ann.is_some() {
+                self.cycle_caption_position(screen_w, screen_h);
+            } else if let Some(target) = self.active_style_tool() {
+                if target.supports_caption() {
+                    let next = self.tool_styles.get(target).text_pos.next();
+                    self.set_tool_text_pos(target, next, screen_w, screen_h);
+                }
+            }
+            return None;
+        }
         if self.shortcuts.matches(ShortcutAction::DeleteShape, key, mods) {
             if let Some(sel_idx) = self.selected_ann.take() {
                 self.rotate_origin = None;
-                if let Some(removed) = self.store.remove_at(sel_idx) {
-                    let b = self.store.bounds(&removed);
-                    self.dirty.mark(Rect::new(b.x - 10, b.y - 10, b.w + 20, b.h + 20));
+                self.mark_ann_idx_dirty(sel_idx);
+                if self.store.remove_at(sel_idx).is_some() {
+                    if let Some(sel) = self.selection.filter(|s| !s.is_empty()) {
+                        self.dirty
+                            .mark(toolbar::toolbar_visual_rect(sel, screen_w, screen_h));
+                    }
                 }
             }
             return None;
@@ -1905,58 +2640,7 @@ impl AppState {
             key,
             Modifiers { ctrl: mods.ctrl, shift: false },
         ) {
-            if let Some(sel_idx) = self.selected_ann {
-                if let Some(old_ann) = self.store.get(sel_idx).copied() {
-                    let ob = self.store.bounds(&old_ann);
-                    let need_new = self
-                        .rotate_origin
-                        .as_ref()
-                        .is_none_or(|o| o.idx != sel_idx);
-                    if need_new {
-                        let tb = if old_ann.kind.is_freehand() {
-                            self.store
-                                .pencil_tight_bounds(old_ann.extra_id)
-                                .unwrap_or(ob)
-                        } else {
-                            ob
-                        };
-                        let cx = tb.x as f32 + (tb.w as f32 - 1.0) * 0.5;
-                        let cy = tb.y as f32 + (tb.h as f32 - 1.0) * 0.5;
-                        let pencil_pts = if old_ann.kind.is_freehand() {
-                            self.store.pencil_points(old_ann.extra_id).to_vec()
-                        } else {
-                            Vec::new()
-                        };
-                        self.rotate_origin = Some(RotateOrigin {
-                            idx: sel_idx,
-                            deg: 0,
-                            cx,
-                            cy,
-                            p1: old_ann.p1,
-                            p2: old_ann.p2,
-                            pencil_pts,
-                        });
-                    }
-                    if let Some(ref mut orig) = self.rotate_origin {
-                        let delta = if mods.shift { -15 } else { 15 };
-                        orig.deg = (orig.deg + delta).rem_euclid(360);
-                        self.store.apply_rotation_from_snapshot(
-                            sel_idx,
-                            orig.p1,
-                            orig.p2,
-                            &orig.pencil_pts,
-                            orig.cx,
-                            orig.cy,
-                            orig.deg,
-                        );
-                    }
-                    self.dirty.mark(Rect::new(ob.x - 10, ob.y - 10, ob.w + 20, ob.h + 20));
-                    if let Some(new_ann) = self.store.get(sel_idx).copied() {
-                        let nb = self.store.bounds(&new_ann);
-                        self.dirty.mark(Rect::new(nb.x - 8, nb.y - 8, nb.w + 16, nb.h + 16));
-                    }
-                }
-            }
+            self.rotate_selected_annotation(mods.shift);
             return None;
         }
 
@@ -1965,17 +2649,24 @@ impl AppState {
                 if let Some(sel_idx) = self.selected_ann.take() {
                     self.rotate_origin = None;
                     if let Some(ann) = self.store.get(sel_idx).copied() {
-                        let b = self.store.bounds(&ann);
-                        self.dirty.mark(Rect::new(b.x - 10, b.y - 10, b.w + 20, b.h + 20));
+                        self.mark_ann_dirty(&ann);
                     }
                     return None;
                 }
                 if let Some((cx, cy)) = self.color_wheel_pos.take() {
-                    self.dirty.mark(toolbar::color_wheel_rect(cx, cy));
+                    self.dirty
+                        .mark(toolbar::color_popup_rect(cx, cy, self.color_wheel_tool));
                     return None;
                 }
                 if self.color_picker_active {
+                    let old_brush = self.brush_preview_rect();
                     self.color_picker_active = false;
+                    if let Some(r) = old_brush {
+                        self.dirty.mark(r);
+                    }
+                    if let Some(r) = self.brush_preview_rect() {
+                        self.dirty.mark(r);
+                    }
                     return None;
                 }
                 if self.active_tool != ToolKind::Select {
@@ -1996,66 +2687,18 @@ impl AppState {
             KeyCode::Delete | KeyCode::Backspace => {
                 if let Some(sel_idx) = self.selected_ann.take() {
                     self.rotate_origin = None;
-                    if let Some(removed) = self.store.remove_at(sel_idx) {
-                        let b = self.store.bounds(&removed);
-                        self.dirty.mark(Rect::new(b.x - 10, b.y - 10, b.w + 20, b.h + 20));
+                    self.mark_ann_idx_dirty(sel_idx);
+                    if self.store.remove_at(sel_idx).is_some() {
+                        if let Some(sel) = self.selection.filter(|s| !s.is_empty()) {
+                            self.dirty
+                                .mark(toolbar::toolbar_visual_rect(sel, screen_w, screen_h));
+                        }
                     }
                 }
                 None
             }
             KeyCode::KeyR if !mods.ctrl => {
-                if let Some(sel_idx) = self.selected_ann {
-                    if let Some(old_ann) = self.store.get(sel_idx).copied() {
-                        let ob = self.store.bounds(&old_ann);
-                        let need_new = self
-                            .rotate_origin
-                            .as_ref()
-                            .is_none_or(|o| o.idx != sel_idx);
-                        if need_new {
-                            let tb = if old_ann.kind.is_freehand() {
-                                self.store
-                                    .pencil_tight_bounds(old_ann.extra_id)
-                                    .unwrap_or(ob)
-                            } else {
-                                ob
-                            };
-                            let cx = tb.x as f32 + (tb.w as f32 - 1.0) * 0.5;
-                            let cy = tb.y as f32 + (tb.h as f32 - 1.0) * 0.5;
-                            let pencil_pts = if old_ann.kind.is_freehand() {
-                                self.store.pencil_points(old_ann.extra_id).to_vec()
-                            } else {
-                                Vec::new()
-                            };
-                            self.rotate_origin = Some(RotateOrigin {
-                                idx: sel_idx,
-                                deg: 0,
-                                cx,
-                                cy,
-                                p1: old_ann.p1,
-                                p2: old_ann.p2,
-                                pencil_pts,
-                            });
-                        }
-                        if let Some(ref mut orig) = self.rotate_origin {
-                            let delta = if mods.shift { -15 } else { 15 };
-                            orig.deg = (orig.deg + delta).rem_euclid(360);
-                            self.store.apply_rotation_from_snapshot(
-                                sel_idx,
-                                orig.p1,
-                                orig.p2,
-                                &orig.pencil_pts,
-                                orig.cx,
-                                orig.cy,
-                                orig.deg,
-                            );
-                        }
-                        self.dirty.mark(Rect::new(ob.x - 10, ob.y - 10, ob.w + 20, ob.h + 20));
-                        if let Some(new_ann) = self.store.get(sel_idx).copied() {
-                            let nb = self.store.bounds(&new_ann);
-                            self.dirty.mark(Rect::new(nb.x - 8, nb.y - 8, nb.w + 16, nb.h + 16));
-                        }
-                    }
-                }
+                self.rotate_selected_annotation(mods.shift);
                 None
             }
             KeyCode::Enter => {
@@ -2088,10 +2731,18 @@ impl AppState {
             }
             KeyCode::KeyZ if mods.ctrl && mods.shift => {
                 self.perform_redo();
+                if let Some(sel) = self.selection.filter(|s| !s.is_empty()) {
+                    self.dirty
+                        .mark(toolbar::toolbar_visual_rect(sel, screen_w, screen_h));
+                }
                 None
             }
             KeyCode::KeyZ if mods.ctrl => {
                 self.perform_undo();
+                if let Some(sel) = self.selection.filter(|s| !s.is_empty()) {
+                    self.dirty
+                        .mark(toolbar::toolbar_visual_rect(sel, screen_w, screen_h));
+                }
                 None
             }
             KeyCode::KeyG if !mods.ctrl => {
@@ -2705,5 +3356,253 @@ mod tests {
                 preview: false
             })
         );
+    }
+
+    #[test]
+    fn rotate_and_reselect_keeps_oriented_box_and_continues_angle() {
+        let mut st = AppState::with_config(
+            OverlayConfig {
+                last_region: Some(Rect::new(20, 20, 500, 500)),
+                ..OverlayConfig::default()
+            },
+            600,
+            600,
+        );
+        // Draw a 120×30 rectangle from (100, 150) to (220, 180).
+        st.active_tool = ToolKind::RectOutline;
+        st.handle_mouse_down(100, 150, 600, 600);
+        st.handle_mouse_move(220, 180, 600, 600);
+        st.handle_mouse_up(220, 180, 600, 600);
+        st.active_tool = ToolKind::Select;
+
+        // Select the rectangle and rotate twice (+30°).
+        st.handle_mouse_down(160, 165, 600, 600);
+        st.handle_mouse_up(160, 165, 600, 600);
+        assert_eq!(st.selected_ann, Some(0));
+        st.handle_key_down(KeyCode::KeyR, Modifiers::default(), 600, 600);
+        st.handle_key_down(KeyCode::KeyR, Modifiers::default(), 600, 600);
+        assert_eq!(st.store.get(0).unwrap().rot_deg, 30);
+
+        // Deselect via Escape, re-select, and rotate once more -> must become 45° (rot_deg = 45),
+        // keeping exact 121×31 local size!
+        st.handle_key_down(KeyCode::Escape, Modifiers::default(), 600, 600);
+        assert_eq!(st.selected_ann, None);
+        st.handle_mouse_down(160, 165, 600, 600);
+        st.handle_mouse_up(160, 165, 600, 600);
+        assert_eq!(st.selected_ann, Some(0));
+        st.handle_key_down(KeyCode::KeyR, Modifiers::default(), 600, 600);
+        let ann = *st.store.get(0).unwrap();
+        assert_eq!(ann.rot_deg, 45);
+        let obb = st.store.oriented_box(&ann);
+        assert_eq!(obb.local_rect.w, 121);
+        assert_eq!(obb.local_rect.h, 31);
+
+        // Grabbing the rotated Right handle (`handles()[3]`) starts a rotated resize cleanly.
+        let (rx, ry) = obb.handles()[3];
+        st.handle_mouse_down(rx, ry, 600, 600);
+        st.handle_mouse_move(rx + 20, ry + 20, 600, 600);
+        st.handle_mouse_up(rx + 20, ry + 20, 600, 600);
+        let obb_after = st.store.oriented_box(st.store.get(0).unwrap());
+        assert_eq!(obb_after.rot_deg, 45);
+        assert!(obb_after.local_rect.w > obb.local_rect.w);
+
+        // Mouse drag on the rotation knob rotates smoothly (free 1° and Shift 15° snap).
+        let (kx, ky) = obb_after.rotate_handle();
+        st.cursor_pos = Some((kx, ky));
+        assert_eq!(st.desired_cursor(), CursorKind::Hand);
+        st.handle_mouse_down(kx, ky, 600, 600);
+        // Drag to directly right of center (+90° from top, so ~135° total).
+        let cx = obb_after.cx as i32;
+        let cy = obb_after.cy as i32;
+        st.handle_mouse_move(cx + 80, cy, 600, 600);
+        st.handle_mouse_up(cx + 80, cy, 600, 600);
+        let rot_free = st.store.get(0).unwrap().rot_deg;
+        assert!(
+            (rot_free as i32 - 90).abs() <= 2,
+            "expected mouse drag to right of center to rotate to ~90°, got {rot_free}°"
+        );
+    }
+
+    #[test]
+    fn per_tool_styles_are_isolated_and_apply_to_drawn_annotations() {
+        let mut st = AppState {
+            selection: Some(Rect::new(50, 50, 400, 300)),
+            ..Default::default()
+        };
+
+        // With no tool active (`Select`) and no selected shape, right-click does NOT open popup.
+        st.select_tool(ToolKind::Select);
+        let _ = st.handle_right_click(200, 200, 800, 600);
+        assert_eq!(st.color_wheel_pos, None);
+
+        // Customize Pencil: Cyan, size 7, Dashed.
+        st.select_tool(ToolKind::Pencil);
+        st.set_active_color(0xFF00_FFFF, 800, 600);
+        st.set_tool_size(ToolKind::Pencil, 7);
+        st.set_tool_stroke_style(ToolKind::Pencil, StrokeStyle::Dashed);
+
+        // Customize Arrow: Magenta, size 4, Dotted.
+        st.select_tool(ToolKind::Arrow);
+        st.set_active_color(0xFFFF_00FF, 800, 600);
+        st.set_tool_size(ToolKind::Arrow, 4);
+        st.set_tool_stroke_style(ToolKind::Arrow, StrokeStyle::Dotted);
+
+        // Customize Text: Yellow, size 32, Mono, Bold + Italic.
+        st.select_tool(ToolKind::Text);
+        st.set_active_color(0xFFFF_FF00, 800, 600);
+        st.set_tool_size(ToolKind::Text, 32);
+        st.set_text_font_family(FontFamily::Mono);
+        st.toggle_text_bold();
+        st.toggle_text_italic();
+
+        // Switching back to Pencil restores its own independent style without touching Arrow or Text.
+        st.select_tool(ToolKind::Pencil);
+        assert_eq!(st.active_color, 0xFF00_FFFF);
+        assert_eq!(st.thickness, 7);
+        assert_eq!(st.active_stroke_style, StrokeStyle::Dashed);
+
+        // Switching to Arrow restores Arrow's own style and stamps it onto drawn Arrow.
+        st.select_tool(ToolKind::Arrow);
+        assert_eq!(st.active_color, 0xFFFF_00FF);
+        assert_eq!(st.thickness, 4);
+        assert_eq!(st.active_stroke_style, StrokeStyle::Dotted);
+        st.handle_mouse_down(100, 100, 800, 600);
+        st.handle_mouse_move(200, 150, 800, 600);
+        st.handle_mouse_up(200, 150, 800, 600);
+        let arrow = *st.store.get(0).unwrap();
+        assert_eq!(arrow.color, 0xFFFF_00FF);
+        assert_eq!(arrow.thickness, 4);
+        assert_eq!(arrow.stroke_style, StrokeStyle::Dotted);
+
+        // Switching to Text restores Mono + Bold + Italic + 32px + Yellow.
+        st.select_tool(ToolKind::Text);
+        assert_eq!(st.active_color, 0xFFFF_FF00);
+        assert_eq!(st.text_font_size, 32);
+        assert_eq!(st.text_font_family, FontFamily::Mono);
+        assert!(st.text_bold);
+        assert!(st.text_italic);
+    }
+
+    #[test]
+    fn shape_caption_supports_position_presets_pill_cycle_arrow_nudge_and_drag() {
+        let mut st = AppState {
+            selection: Some(Rect::new(20, 20, 700, 500)),
+            ..Default::default()
+        };
+
+        // 1. Draw a horizontal Arrow from (100, 200) to (300, 200) with default `Top` caption.
+        st.select_tool(ToolKind::Arrow);
+        st.handle_mouse_down(100, 200, 800, 600);
+        st.handle_mouse_move(300, 200, 800, 600);
+        st.handle_mouse_up(300, 200, 800, 600);
+        assert!(st.pending_caption_anchor.is_some());
+        assert!(st.caption_source_ann.is_some());
+
+        // Start typing -> spawns live caption above shaft (`y < 200`).
+        st.handle_text_input("NOTE");
+        let tid = st.editing_text_id.unwrap();
+        let top_y = st.store.active().last().unwrap().p1.1;
+        assert!(top_y < 200, "Top preset must place caption above shaft, got y={top_y}");
+
+        // 2. Cycle to `Center` (`y == 200`) then `Bottom` (`y > 200`).
+        st.cycle_caption_position(800, 600);
+        assert_eq!(st.tool_styles.get(ToolKind::Arrow).text_pos, TextPosition::Center);
+        let mid_y = st.store.active().last().unwrap().p1.1;
+        assert_eq!(mid_y, 200);
+
+        st.cycle_caption_position(800, 600);
+        assert_eq!(st.tool_styles.get(ToolKind::Arrow).text_pos, TextPosition::Bottom);
+        let bot_y = st.store.active().last().unwrap().p1.1;
+        assert!(bot_y > 200, "Bottom preset must place caption below shaft, got y={bot_y}");
+
+        // 3. Arrow key nudge moves caption cleanly while staying in text edit mode.
+        st.handle_key_down(
+            KeyCode::Right,
+            Modifiers { ctrl: false, shift: true },
+            800,
+            600,
+        );
+        assert_eq!(st.editing_text_id, Some(tid));
+        let nudged_x = st.store.active().last().unwrap().p1.0;
+        assert_eq!(nudged_x, 210);
+
+        // 4. Dragging inside the live text edit box moves it freely without closing edit mode.
+        let eb = text_edit_box_rect(&st, tid).unwrap();
+        let sx = eb.x + eb.w as i32 / 2;
+        let sy = eb.y + eb.h as i32 / 2;
+        st.handle_mouse_down(sx, sy, 800, 600);
+        st.handle_mouse_move(sx + 25, sy - 15, 800, 600);
+        st.handle_mouse_up(sx + 25, sy - 15, 800, 600);
+        assert_eq!(st.editing_text_id, Some(tid));
+        let dragged = st.store.active().last().unwrap().p1;
+        assert_eq!(dragged.0, nudged_x + 25);
+        assert_eq!(dragged.1, bot_y - 15);
+    }
+
+    #[test]
+    fn shape_caption_follows_parent_on_move_rotate_resize_and_delete() {
+        let mut st = AppState {
+            selection: Some(Rect::new(10, 10, 780, 580)),
+            ..Default::default()
+        };
+
+        // 1. Draw a horizontal Arrow (100, 200) -> (300, 200) and attach a caption.
+        st.select_tool(ToolKind::Arrow);
+        st.handle_mouse_down(100, 200, 800, 600);
+        st.handle_mouse_move(300, 200, 800, 600);
+        st.handle_mouse_up(300, 200, 800, 600);
+        st.handle_text_input("FLOW");
+        st.handle_key_down(KeyCode::Enter, Modifiers::default(), 800, 600);
+        assert_eq!(st.store.len(), 2); // 0 = Arrow, 1 = Caption
+        let cap0 = *st.store.get(1).unwrap();
+        let tid = cap0.extra_id;
+        assert_eq!(st.store.text_entry(tid).unwrap().parent_idx, Some(0));
+
+        // 2. Move the Arrow by (+50, +30) -> caption moves by exact (+50, +30)!
+        st.store.translate(0, 50, 30);
+        let cap_moved = *st.store.get(1).unwrap();
+        assert_eq!(cap_moved.p1, (cap0.p1.0 + 50, cap0.p1.1 + 30));
+
+        // 3. Rotate the Arrow by +45° -> caption rotates to 45_000 mdeg and orbits with shaft!
+        for _ in 0..3 {
+            st.store.rotate_15deg(0, false);
+        }
+        let cap_rot_entry = st.store.text_entry(tid).unwrap();
+        assert!(
+            (cap_rot_entry.angle_mdeg - 45_000).abs() <= 2_000,
+            "caption must rotate with Arrow, got {} mdeg",
+            cap_rot_entry.angle_mdeg
+        );
+
+        // 4. Draw a RectOutline (400, 100) -> (520, 180) with caption, resize & rotate it.
+        st.select_tool(ToolKind::RectOutline);
+        st.handle_mouse_down(400, 100, 800, 600);
+        st.handle_mouse_move(520, 180, 800, 600);
+        st.handle_mouse_up(520, 180, 800, 600);
+        st.handle_text_input("BOX");
+        st.handle_key_down(KeyCode::Enter, Modifiers::default(), 800, 600);
+        assert_eq!(st.store.len(), 4); // 2 = Rect, 3 = Rect Caption
+        let rect_cap_before = *st.store.get(3).unwrap();
+        let rect_obb = st.store.oriented_box(st.store.get(2).unwrap());
+        st.store
+            .resize_box_oriented(2, rect_obb, Rect::new(400, 100, 200, 80));
+        let rect_cap_resized = *st.store.get(3).unwrap();
+        assert!(
+            rect_cap_resized.p1.0 > rect_cap_before.p1.0 + 30,
+            "caption must re-center when parent rect widens"
+        );
+        // Rotating parent Rect by +30° rotates its caption too!
+        st.store.rotate_15deg(2, false);
+        st.store.rotate_15deg(2, false);
+        let rect_tid = st.store.get(3).unwrap().extra_id;
+        assert_eq!(st.store.text_entry(rect_tid).unwrap().angle_mdeg, 30_000);
+
+        // 5. Deleting the parent Arrow (idx 0) also deletes its attached caption (idx 1),
+        //    and shifts the remaining Rect caption's `parent_idx` from 2 -> 0!
+        assert!(st.store.remove_at(0).is_some());
+        assert_eq!(st.store.len(), 2);
+        assert_eq!(st.store.get(0).unwrap().kind, ToolKind::RectOutline);
+        assert_eq!(st.store.get(1).unwrap().kind, ToolKind::Text);
+        assert_eq!(st.store.text_entry(rect_tid).unwrap().parent_idx, Some(0));
     }
 }

@@ -16,9 +16,8 @@ use shot_core::scroll::{
 use shot_core::{err, RawImage, Rect};
 use windows_sys::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
-    BeginPaint, CreateRoundRectRgn, CreateSolidBrush, DeleteObject, EndPaint, FillRect,
-    InvalidateRect, SetDIBitsToDevice, SetWindowRgn, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
-    DIB_RGB_COLORS, PAINTSTRUCT,
+    BeginPaint, CreateRoundRectRgn, DeleteObject, EndPaint,
+    InvalidateRect, SetDIBitsToDevice, SetWindowRgn, DIB_RGB_COLORS, PAINTSTRUCT,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
@@ -37,7 +36,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     WS_VISIBLE,
 };
 
-use super::capture::capture_bitblt;
+use super::capture::{capture_bitblt, GdiRegionCapturer};
 
 const BORDER_CLASS_W: &[u16] = &[
     b'R' as u16, b'S' as u16, b'S' as u16, b'c' as u16, b'r' as u16, b'F' as u16, b'r' as u16,
@@ -48,9 +47,7 @@ const BAR_CLASS_W: &[u16] = &[
     b'r' as u16, 0,
 ];
 
-const BORDER_PX: i32 = 2;
-const KEY_MAGENTA: u32 = 0x00FF_00FF;
-const COL_ORANGE_REF: u32 = 0x000C_58EA;
+use super::{border_wnd_proc, BORDER_PX, KEY_MAGENTA};
 const TIMER_ID: usize = 2;
 const SCROLL_STEP_MS: u32 = 150;
 const HTCLIENT: LRESULT = 1;
@@ -58,6 +55,7 @@ const HTCAPTION: LRESULT = 2;
 
 struct ScrollCtx {
     region: Rect,
+    capturer: Option<GdiRegionCapturer>,
     stitcher: Option<ScrollStitcher>,
     bar: ScrollBarState,
     bar_buf: Vec<u32>,
@@ -110,43 +108,6 @@ impl Drop for ScrollWindowGuard {
     }
 }
 
-unsafe extern "system" fn border_wnd_proc(
-    hwnd: HWND,
-    msg: u32,
-    wparam: WPARAM,
-    lparam: LPARAM,
-) -> LRESULT {
-    match msg {
-        WM_ERASEBKGND => 1,
-        WM_PAINT => {
-            let mut ps: PAINTSTRUCT = core::mem::zeroed();
-            let hdc = BeginPaint(hwnd, &mut ps);
-            if !hdc.is_null() {
-                let mut rc: RECT = core::mem::zeroed();
-                GetWindowRect(hwnd, &mut rc);
-                let w = (rc.right - rc.left).max(0);
-                let h = (rc.bottom - rc.top).max(0);
-                let br_orange = CreateSolidBrush(COL_ORANGE_REF);
-                let br_key = CreateSolidBrush(KEY_MAGENTA);
-                let outer = RECT { left: 0, top: 0, right: w, bottom: h };
-                let inner = RECT {
-                    left: BORDER_PX,
-                    top: BORDER_PX,
-                    right: (w - BORDER_PX).max(BORDER_PX),
-                    bottom: (h - BORDER_PX).max(BORDER_PX),
-                };
-                FillRect(hdc, &outer, br_orange);
-                FillRect(hdc, &inner, br_key);
-                DeleteObject(br_orange);
-                DeleteObject(br_key);
-                EndPaint(hwnd, &ps);
-            }
-            0
-        }
-        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
-    }
-}
-
 unsafe extern "system" fn bar_wnd_proc(
     hwnd: HWND,
     msg: u32,
@@ -171,20 +132,7 @@ unsafe extern "system" fn bar_wnd_proc(
             let mut ps: PAINTSTRUCT = core::mem::zeroed();
             let hdc = BeginPaint(hwnd, &mut ps);
             if !hdc.is_null() {
-                let mut bmi: BITMAPINFO = core::mem::zeroed();
-                bmi.bmiHeader = BITMAPINFOHEADER {
-                    biSize: core::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                    biWidth: SCROLL_BAR_W as i32,
-                    biHeight: -(SCROLL_BAR_H as i32),
-                    biPlanes: 1,
-                    biBitCount: 32,
-                    biCompression: BI_RGB,
-                    biSizeImage: 0,
-                    biXPelsPerMeter: 0,
-                    biYPelsPerMeter: 0,
-                    biClrUsed: 0,
-                    biClrImportant: 0,
-                };
+                let bmi = super::top_down_bmi(SCROLL_BAR_W, SCROLL_BAR_H);
                 SetDIBitsToDevice(
                     hdc,
                     0,
@@ -263,8 +211,15 @@ unsafe extern "system" fn bar_wnd_proc(
             0
         }
         WM_TIMER => {
-            if let (Ok(frame), Some(ref mut st)) = (capture_bitblt(ctx.region), &mut ctx.stitcher) {
-                match st.push_frame(&frame.pixels) {
+            let fallback;
+            let frame_opt: Option<&[u32]> = if let Some(ref mut cap) = ctx.capturer {
+                cap.capture_slice(false, true).ok().map(|s| &*s)
+            } else {
+                fallback = capture_bitblt(ctx.region).ok();
+                fallback.as_ref().map(|f| &f.pixels[..])
+            };
+            if let (Some(pixels), Some(ref mut st)) = (frame_opt, &mut ctx.stitcher) {
+                match st.push_frame(pixels) {
                     StitchOutcome::Initial
                     | StitchOutcome::Appended(_)
                     | StitchOutcome::AppendedFallback(_) => {
@@ -328,13 +283,19 @@ pub fn run_scroll_capture(region: Rect) -> Result<Option<RawImage>, i32> {
         return Err(err::ERR_INVALID_ARG);
     }
 
+    let mut capturer = GdiRegionCapturer::new(region).ok();
     let mut stitcher = ScrollStitcher::new(region.w, region.h);
-    if let Ok(first) = capture_bitblt(region) {
+    if let Some(ref mut cap) = capturer {
+        if let Ok(first) = cap.capture_slice(false, true) {
+            let _ = stitcher.push_frame(first);
+        }
+    } else if let Ok(first) = capture_bitblt(region) {
         let _ = stitcher.push_frame(&first.pixels);
     }
 
     let mut ctx = ScrollCtx {
         region,
+        capturer,
         // Start in Manual mode so the user can immediately scroll by hand OR click AUTO.
         bar: ScrollBarState::new(false, stitcher.total_height().max(region.h)),
         stitcher: Some(stitcher),

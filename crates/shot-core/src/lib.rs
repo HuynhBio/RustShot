@@ -11,6 +11,7 @@ pub mod filter;
 pub mod fmt_ascii;
 pub mod gif;
 pub mod ini;
+pub(crate) mod math;
 pub mod mouse_fx;
 pub mod raster;
 pub mod rec_ui;
@@ -24,7 +25,10 @@ pub mod toolbar;
 use alloc::boxed::Box;
 
 pub use ai::{AiConfig, AiProfile, BgEnginePref, OcrEnginePref};
-pub use annotation::{Annotation, AnnotationStore, FontFamily, TextGlyphEntry, ToolKind};
+pub use annotation::{
+    Annotation, AnnotationStore, FontFamily, StrokeStyle, TextGlyphEntry, TextPosition, ToolKind,
+    ToolStyle, ToolStyleMap,
+};
 pub use dirty::{DirtyRegion, SCRATCH_BUF_PIXELS};
 pub use filter::BgRemoveMode;
 pub use ini::{AppConfig, DefaultCaptureMode, Language};

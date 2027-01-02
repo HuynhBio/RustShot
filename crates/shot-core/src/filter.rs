@@ -2,6 +2,7 @@
 //!
 //! Zero floating-point math, zero full-framebuffer cloning (`#![no_std]` + `alloc`).
 
+use alloc::collections::VecDeque;
 use alloc::vec;
 use alloc::vec::Vec;
 
@@ -64,11 +65,33 @@ pub fn apply_pixelate_band(scratch: &mut [u32], band: Rect, region: Rect, block_
     }
 }
 
+/// Reusable scratch buffers for `apply_box_blur_band_with_scratch`, avoiding per-annotation
+/// heap allocations when multiple blur annotations are rendered in a single band pass.
+#[derive(Default)]
+pub struct BlurScratch {
+    tmp: Vec<u32>,
+    col_r: Vec<u32>,
+    col_g: Vec<u32>,
+    col_b: Vec<u32>,
+}
+
 /// Applies a separable 2-pass integer-only Box Blur to `region` clipped to `band`.
 ///
 /// Automatically processes large regions (e.g. 4K export baking) in bounded horizontal strips
 /// so temporary memory stays <= ~512 KB.
 pub fn apply_box_blur_band(scratch: &mut [u32], band: Rect, region: Rect, radius: u32) {
+    let mut buf = BlurScratch::default();
+    apply_box_blur_band_with_scratch(scratch, band, region, radius, &mut buf);
+}
+
+/// Same as [`apply_box_blur_band`], reusing caller-owned [`BlurScratch`] buffers across calls.
+pub fn apply_box_blur_band_with_scratch(
+    scratch: &mut [u32],
+    band: Rect,
+    region: Rect,
+    radius: u32,
+    buf: &mut BlurScratch,
+) {
     let Some(vis) = region.intersect(band) else {
         return;
     };
@@ -82,10 +105,24 @@ pub fn apply_box_blur_band(scratch: &mut [u32], band: Rect, region: Rect, radius
     // Limit temp strip height so `vw * (strip_h + 2*r)` stays within `SCRATCH_BUF_PIXELS`.
     let max_tmp_rows = (SCRATCH_BUF_PIXELS / vw.max(1)).max(2 * r + 1).min(vh);
     let out_step = max_tmp_rows.saturating_sub(2 * r).max(1);
-    let mut tmp = vec![0u32; vw * max_tmp_rows];
-    let mut col_r = vec![0u32; vw];
-    let mut col_g = vec![0u32; vw];
-    let mut col_b = vec![0u32; vw];
+    let need_tmp = vw * max_tmp_rows;
+    if buf.tmp.len() < need_tmp {
+        buf.tmp.resize(need_tmp, 0);
+    }
+    if buf.col_r.len() < vw {
+        buf.col_r.resize(vw, 0);
+        buf.col_g.resize(vw, 0);
+        buf.col_b.resize(vw, 0);
+    }
+    let tmp = &mut buf.tmp[..need_tmp];
+    let col_r = &mut buf.col_r[..vw];
+    let col_g = &mut buf.col_g[..vw];
+    let col_b = &mut buf.col_b[..vw];
+
+    // Fixed-point reciprocal for exact integer division by full window width `k = 2*r + 1`
+    // (`(sum * inv_k) >> 20 == sum / k` for all `k in 3..=41` and `sum in 0..=255*k`).
+    let full_k = (2 * r + 1) as u32;
+    let inv_full_k = (1u32 << 20).div_ceil(full_k);
 
     let mut y_out = 0usize;
     while y_out < vh {
@@ -111,8 +148,16 @@ pub fn apply_box_blur_band(scratch: &mut [u32], band: Rect, region: Rect, radius
             }
             let mut count = (init_x1 + 1) as u32;
             for x in 0..vw {
-                tmp[dst_row + x] =
-                    0xFF00_0000 | ((sr / count) << 16) | ((sg / count) << 8) | (sb / count);
+                let (ar, ag, ab) = if count == full_k {
+                    (
+                        (sr * inv_full_k) >> 20,
+                        (sg * inv_full_k) >> 20,
+                        (sb * inv_full_k) >> 20,
+                    )
+                } else {
+                    (sr / count, sg / count, sb / count)
+                };
+                tmp[dst_row + x] = 0xFF00_0000 | (ar << 16) | (ag << 8) | ab;
                 let add_x = x + 1 + r;
                 if add_x < vw {
                     let px = scratch[src_row + add_x];
@@ -149,11 +194,16 @@ pub fn apply_box_blur_band(scratch: &mut [u32], band: Rect, region: Rect, radius
         let mut count = (init_y1 - init_y0 + 1) as u32;
         for y in y_out..out_end {
             let dst_row = (off_y + y) * stride + off_x;
+            let inv_y = if count == full_k {
+                inv_full_k
+            } else {
+                (1u32 << 20).div_ceil(count)
+            };
             for x in 0..vw {
                 scratch[dst_row + x] = 0xFF00_0000
-                    | ((col_r[x] / count) << 16)
-                    | ((col_g[x] / count) << 8)
-                    | (col_b[x] / count);
+                    | (((col_r[x] * inv_y) >> 20) << 16)
+                    | (((col_g[x] * inv_y) >> 20) << 8)
+                    | ((col_b[x] * inv_y) >> 20);
             }
             if y + 1 < out_end {
                 let add_y = y + 1 + r;
@@ -237,8 +287,8 @@ pub fn detect_window_rects(img: &RawImage) -> Vec<Rect> {
     // Scan EVERY row/column (step 1 perpendicular to the edge) so a crisp 1px border is never
     // skipped; stride along the segment axis to keep total work < 1.5 ms at 1080p.
     let stride = if w >= 1200 { 4usize } else { 2usize };
-    let mut h_segs: Vec<Seg> = Vec::new();
-    let mut v_segs: Vec<Seg> = Vec::new();
+    let mut h_segs: Vec<Seg> = Vec::with_capacity(128);
+    let mut v_segs: Vec<Seg> = Vec::with_capacity(128);
 
     // 1. Scan horizontal 1px-step edge segments (row y-1 vs row y).
     for y in 1..h {
@@ -292,54 +342,69 @@ pub fn detect_window_rects(img: &RawImage) -> Vec<Rect> {
         }
     }
 
-    // 2. Scan vertical 1px-step edge segments (col x-1 vs col x).
-    for x in 1..w {
-        let mut run_start: Option<i32> = None;
-        let mut run_end: i32 = 0;
-        let mut gap: i32 = 0;
-        let mut grad_sum: u32 = 0;
-        let mut grad_cnt: u32 = 0;
-
-        let mut yy = 0usize;
-        while yy < h {
-            let row = yy * w;
+    // 2. Scan vertical 1px-step edge segments (col x-1 vs col x) in strictly row-major order
+    //    so `img.pixels` stays sequential in L1 cache instead of striding ~30 KB per step.
+    #[derive(Clone, Copy)]
+    struct VRun {
+        start: i32,
+        end: i32,
+        gap: i32,
+        grad_sum: u32,
+        grad_cnt: u32,
+    }
+    let mut v_runs = vec![
+        VRun {
+            start: -1,
+            end: 0,
+            gap: 0,
+            grad_sum: 0,
+            grad_cnt: 0,
+        };
+        w
+    ];
+    let mut yy = 0usize;
+    while yy < h {
+        let row = yy * w;
+        let y_i32 = yy as i32;
+        for x in 1..w {
             let d = color_diff(img.pixels[row + x - 1], img.pixels[row + x]);
+            let r = &mut v_runs[x];
             if d >= EDGE_THRESH {
-                if run_start.is_none() {
-                    run_start = Some(yy as i32);
-                    grad_sum = 0;
-                    grad_cnt = 0;
+                if r.start < 0 {
+                    r.start = y_i32;
+                    r.grad_sum = 0;
+                    r.grad_cnt = 0;
                 }
-                run_end = yy as i32;
-                grad_sum = grad_sum.saturating_add(d);
-                grad_cnt += 1;
-                gap = 0;
-            } else if let Some(s) = run_start {
-                gap += stride as i32;
-                if gap > MAX_GAP {
-                    if run_end - s >= MIN_WIN_H - 24 && grad_cnt > 0 {
+                r.end = y_i32;
+                r.grad_sum = r.grad_sum.saturating_add(d);
+                r.grad_cnt += 1;
+                r.gap = 0;
+            } else if r.start >= 0 {
+                r.gap += stride as i32;
+                if r.gap > MAX_GAP {
+                    if r.end - r.start >= MIN_WIN_H - 24 && r.grad_cnt > 0 {
                         v_segs.push(Seg {
                             pos: x as i32,
-                            start: s,
-                            end: run_end,
-                            avg_grad: grad_sum / grad_cnt,
+                            start: r.start,
+                            end: r.end,
+                            avg_grad: r.grad_sum / r.grad_cnt,
                         });
                     }
-                    run_start = None;
-                    gap = 0;
+                    r.start = -1;
+                    r.gap = 0;
                 }
             }
-            yy += stride;
         }
-        if let Some(s) = run_start {
-            if run_end - s >= MIN_WIN_H - 24 && grad_cnt > 0 {
-                v_segs.push(Seg {
-                    pos: x as i32,
-                    start: s,
-                    end: run_end,
-                    avg_grad: grad_sum / grad_cnt,
-                });
-            }
+        yy += stride;
+    }
+    for (x, r) in v_runs.iter().enumerate().skip(1) {
+        if r.start >= 0 && r.end - r.start >= MIN_WIN_H - 24 && r.grad_cnt > 0 {
+            v_segs.push(Seg {
+                pos: x as i32,
+                start: r.start,
+                end: r.end,
+                avg_grad: r.grad_sum / r.grad_cnt,
+            });
         }
     }
 
@@ -519,14 +584,14 @@ pub fn detect_window_rects(img: &RawImage) -> Vec<Rect> {
     };
 
     // 3. Pair horizontal top/bottom with vertical left/right edges into closed rectangles.
-    let mut raw_rects: Vec<Rect> = Vec::new();
+    //    Sort `h_segs` by `pos` once so `bot.pos >= top.pos` without branching, and deduplicate
+    //    near-identical pre-refined boxes before paying for `refine_rect`.
+    h_segs.sort_unstable_by_key(|s| s.pos);
+    let mut pre_rects: Vec<Rect> = Vec::with_capacity(64);
+    let mut raw_rects: Vec<Rect> = Vec::with_capacity(64);
     for i in 0..h_segs.len() {
-        for j in (i + 1)..h_segs.len() {
-            let (top, bot) = if h_segs[i].pos < h_segs[j].pos {
-                (h_segs[i], h_segs[j])
-            } else {
-                (h_segs[j], h_segs[i])
-            };
+        let top = h_segs[i];
+        for &bot in &h_segs[(i + 1)..] {
             let rh = bot.pos - top.pos;
             if rh < MIN_WIN_H {
                 continue;
@@ -546,7 +611,18 @@ pub fn detect_window_rects(img: &RawImage) -> Vec<Rect> {
             ) {
                 let fw = rx - lx;
                 if fw >= MIN_WIN_W && !(fw >= wi - 16 && rh >= hi - 48) {
-                    let cand = refine_rect(Rect::new(lx.max(0), top.pos.max(0), fw as u32, rh as u32));
+                    let pre = Rect::new(lx.max(0), top.pos.max(0), fw as u32, rh as u32);
+                    let near_dup = pre_rects.iter().any(|r| {
+                        (r.x - pre.x).abs() <= 4
+                            && (r.y - pre.y).abs() <= 4
+                            && (r.w as i32 - pre.w as i32).abs() <= 4
+                            && (r.h as i32 - pre.h as i32).abs() <= 4
+                    });
+                    if near_dup {
+                        continue;
+                    }
+                    pre_rects.push(pre);
+                    let cand = refine_rect(pre);
                     if cand.w as i32 >= MIN_WIN_W
                         && cand.h as i32 >= MIN_WIN_H
                         && !(cand.w as i32 >= wi - 16 && cand.h as i32 >= hi - 48)
@@ -752,24 +828,6 @@ const fn perceptual_bg_within(px: u32, br: i32, bg: i32, bb: i32, tol: u32) -> b
 const fn bg_pixel_dist(a: u32, b: u32) -> u32 {
     let (br, bg, bb) = unpack_rgb(b);
     perceptual_bg_dist(a, br, bg, bb)
-}
-
-#[inline]
-fn pop_wavefront(queue: &mut Vec<u32>, head: &mut usize) -> Option<usize> {
-    if *head >= queue.len() {
-        queue.clear();
-        *head = 0;
-        return None;
-    }
-    let val = queue[*head] as usize;
-    *head += 1;
-    if *head >= 16384 && *head * 2 >= queue.len() {
-        let rem = queue.len() - *head;
-        queue.copy_within(*head.., 0);
-        queue.truncate(rem);
-        *head = 0;
-    }
-    Some(val)
 }
 
 /// Bilinearly-sampled 16×16 Harmonic (Laplace-interpolated) 2D background color field.
@@ -1099,10 +1157,16 @@ struct BorderBgModel {
     grid: HarmonicBgGrid,
 }
 
-/// Analyzes the 4 border edges of `vis` using a sparse 32×32×32 histogram with 2×2×2 neighborhood
-/// peak finding (immune to quantization bucket splits), corner priority weighting, 2D baked
-/// checkerboard verification, smooth 1D perimeter continuity, and a 16×16 Harmonic background field.
-fn analyze_border_bg(img: &RawImage, vis: Rect, tol: u32) -> BorderBgModel {
+struct BorderHist {
+    perim_coords: Vec<(u16, u16)>,
+    counts: Vec<u16>,
+    occupied: Vec<u16>,
+    corner_x: usize,
+    corner_y: usize,
+    total_weight: u32,
+}
+
+fn build_border_hist(img: &RawImage, vis: Rect) -> BorderHist {
     let stride = img.width as usize;
     let x0 = vis.x as usize;
     let y0 = vis.y as usize;
@@ -1155,112 +1219,161 @@ fn analyze_border_bg(img: &RawImage, vis: Rect, tol: u32) -> BorderBgModel {
         counts[bin] = counts[bin].saturating_add(weight);
     }
 
-    let cube_score = |ar: usize, ag: usize, ab: usize, mask_primary: Option<(usize, usize, usize)>| -> u32 {
-        let mut s = 0u32;
-        for dr in 0..=1 {
-            let rr = (ar + dr).min(31);
-            if dr == 1 && ar == 31 { continue; }
-            for dg in 0..=1 {
-                let gg = (ag + dg).min(31);
-                if dg == 1 && ag == 31 { continue; }
-                for db in 0..=1 {
-                    let bb = (ab + db).min(31);
-                    if db == 1 && ab == 31 { continue; }
-                    if let Some((pr, pg, pb)) = mask_primary {
-                        if rr.abs_diff(pr) <= 1 && gg.abs_diff(pg) <= 1 && bb.abs_diff(pb) <= 1 {
-                            continue;
-                        }
+    BorderHist {
+        perim_coords,
+        counts,
+        occupied,
+        corner_x,
+        corner_y,
+        total_weight,
+    }
+}
+
+/// Single-pass 2×2×2 anchor-cube scatter (`8` adds per occupied bin instead of `64` lookups).
+fn find_best_cube_scatter(
+    hist: &BorderHist,
+    cube_sums: &mut [u32],
+    touched: &mut Vec<u16>,
+    mask_primary: Option<(usize, usize, usize)>,
+) -> ((usize, usize, usize), u32) {
+    for &idx in touched.iter() {
+        cube_sums[idx as usize] = 0;
+    }
+    touched.clear();
+
+    let mut best_anchor = (31usize, 31usize, 31usize);
+    let mut best_score = 0u32;
+
+    for &bin16 in &hist.occupied {
+        let bin = bin16 as usize;
+        let qr = (bin >> 10) & 31;
+        let qg = (bin >> 5) & 31;
+        let qb = bin & 31;
+        if let Some((pr, pg, pb)) = mask_primary {
+            if qr.abs_diff(pr) <= 1 && qg.abs_diff(pg) <= 1 && qb.abs_diff(pb) <= 1 {
+                continue;
+            }
+        }
+        let w = hist.counts[bin] as u32;
+        for sr in qr.saturating_sub(1)..=qr {
+            for sg in qg.saturating_sub(1)..=qg {
+                for sb in qb.saturating_sub(1)..=qb {
+                    let aidx = (sr << 10) | (sg << 5) | sb;
+                    let prev = cube_sums[aidx];
+                    if prev == 0 {
+                        touched.push(aidx as u16);
                     }
-                    s += counts[(rr << 10) | (gg << 5) | bb] as u32;
+                    let nv = prev + w;
+                    cube_sums[aidx] = nv;
+                    if nv > best_score {
+                        best_score = nv;
+                        best_anchor = (sr, sg, sb);
+                    }
                 }
             }
         }
-        s
-    };
+    }
 
-    let find_best_cube = |mask: Option<(usize, usize, usize)>| -> ((usize, usize, usize), u32) {
-        let mut best_anchor = (31usize, 31usize, 31usize);
-        let mut best_score = 0u32;
-        for &bin16 in &occupied {
-            let bin = bin16 as usize;
-            let qr = (bin >> 10) & 31;
-            let qg = (bin >> 5) & 31;
-            let qb = bin & 31;
-            for sr in qr.saturating_sub(1)..=qr {
-                for sg in qg.saturating_sub(1)..=qg {
-                    for sb in qb.saturating_sub(1)..=qb {
-                        let sc = cube_score(sr, sg, sb, mask);
-                        if sc > best_score {
-                            best_score = sc;
-                            best_anchor = (sr, sg, sb);
-                        }
-                    }
-                }
+    (best_anchor, best_score)
+}
+
+fn avg_border_in_cube(
+    img: &RawImage,
+    vis: Rect,
+    hist: &BorderHist,
+    anc: (usize, usize, usize),
+    mask_primary: Option<(usize, usize, usize)>,
+) -> (u8, u8, u8) {
+    let stride = img.width as usize;
+    let x0 = vis.x as usize;
+    let y0 = vis.y as usize;
+    let w = vis.w as usize;
+    let h = vis.h as usize;
+    let mut sr = 0u64;
+    let mut sg = 0u64;
+    let mut sb = 0u64;
+    let mut sw = 0u64;
+    for &(lx16, ly16) in &hist.perim_coords {
+        let lx = lx16 as usize;
+        let ly = ly16 as usize;
+        let px = img.pixels[(y0 + ly) * stride + x0 + lx];
+        let qr = ((px >> 19) & 31) as usize;
+        let qg = ((px >> 11) & 31) as usize;
+        let qb = ((px >> 3) & 31) as usize;
+        if let Some((pr, pg, pb)) = mask_primary {
+            if qr.abs_diff(pr) <= 1 && qg.abs_diff(pg) <= 1 && qb.abs_diff(pb) <= 1 {
+                continue;
             }
         }
-        (best_anchor, best_score)
-    };
+        if (anc.0..=anc.0 + 1).contains(&qr)
+            && (anc.1..=anc.1 + 1).contains(&qg)
+            && (anc.2..=anc.2 + 1).contains(&qb)
+        {
+            let in_cx = lx < hist.corner_x || lx + hist.corner_x >= w;
+            let in_cy = ly < hist.corner_y || ly + hist.corner_y >= h;
+            let wt = if in_cx && in_cy { 2u64 } else { 1u64 };
+            sr += (((px >> 16) & 0xFF) as u64) * wt;
+            sg += (((px >> 8) & 0xFF) as u64) * wt;
+            sb += ((px & 0xFF) as u64) * wt;
+            sw += wt;
+        }
+    }
+    if let Some(rv) = (sr + sw / 2).checked_div(sw) {
+        (
+            rv as u8,
+            ((sg + sw / 2) / sw) as u8,
+            ((sb + sw / 2) / sw) as u8,
+        )
+    } else {
+        (255, 255, 255)
+    }
+}
 
-    let (p_anc, p_score) = find_best_cube(None);
-    let avg_in_cube =
-        |anc: (usize, usize, usize), mask_primary: Option<(usize, usize, usize)>| -> (u8, u8, u8) {
-            let mut sr = 0u64;
-            let mut sg = 0u64;
-            let mut sb = 0u64;
-            let mut sw = 0u64;
-            for &(lx16, ly16) in &perim_coords {
-                let lx = lx16 as usize;
-                let ly = ly16 as usize;
-                let px = px_at(lx, ly);
-                let qr = ((px >> 19) & 31) as usize;
-                let qg = ((px >> 11) & 31) as usize;
-                let qb = ((px >> 3) & 31) as usize;
-                if let Some((pr, pg, pb)) = mask_primary {
-                    if qr.abs_diff(pr) <= 1 && qg.abs_diff(pg) <= 1 && qb.abs_diff(pb) <= 1 {
-                        continue;
-                    }
-                }
-                if (anc.0..=anc.0 + 1).contains(&qr)
-                    && (anc.1..=anc.1 + 1).contains(&qg)
-                    && (anc.2..=anc.2 + 1).contains(&qb)
-                {
-                    let in_cx = lx < corner_x || lx + corner_x >= w;
-                    let in_cy = ly < corner_y || ly + corner_y >= h;
-                    let wt = if in_cx && in_cy { 2u64 } else { 1u64 };
-                    sr += (((px >> 16) & 0xFF) as u64) * wt;
-                    sg += (((px >> 8) & 0xFF) as u64) * wt;
-                    sb += ((px & 0xFF) as u64) * wt;
-                    sw += wt;
-                }
-            }
-            if let Some(rv) = (sr + sw / 2).checked_div(sw) {
-                (
-                    rv as u8,
-                    ((sg + sw / 2) / sw) as u8,
-                    ((sb + sw / 2) / sw) as u8,
-                )
-            } else {
-                (255, 255, 255)
-            }
-        };
+/// Fast dominant border color estimator (no checkerboard verification, perimeter continuation,
+/// or 16×16 Harmonic grid) for `RgbSoftThreshold` and `CbCrChromaKey`.
+fn estimate_primary_border_rgb(img: &RawImage, vis: Rect) -> (u8, u8, u8) {
+    let hist = build_border_hist(img, vis);
+    let mut cube_sums = vec![0u32; 32 * 32 * 32];
+    let mut touched = Vec::with_capacity(hist.occupied.len().saturating_mul(4));
+    let (p_anc, _) = find_best_cube_scatter(&hist, &mut cube_sums, &mut touched, None);
+    avg_border_in_cube(img, vis, &hist, p_anc, None)
+}
 
-    let primary_rgb = avg_in_cube(p_anc, None);
+/// Analyzes the 4 border edges of `vis` using a sparse 32×32×32 histogram with 2×2×2 neighborhood
+/// peak finding (immune to quantization bucket splits), corner priority weighting, 2D baked
+/// checkerboard verification, smooth 1D perimeter continuity, and a 16×16 Harmonic background field.
+fn analyze_border_bg(img: &RawImage, vis: Rect, tol: u32) -> BorderBgModel {
+    let stride = img.width as usize;
+    let x0 = vis.x as usize;
+    let y0 = vis.y as usize;
+    let w = vis.w as usize;
+    let h = vis.h as usize;
+    let px_at = |lx: usize, ly: usize| -> u32 { img.pixels[(y0 + ly) * stride + x0 + lx] };
+
+    let hist = build_border_hist(img, vis);
+    let mut cube_sums = vec![0u32; 32 * 32 * 32];
+    let mut touched = Vec::with_capacity(hist.occupied.len().saturating_mul(4));
+    let (p_anc, p_score) = find_best_cube_scatter(&hist, &mut cube_sums, &mut touched, None);
+    let primary_rgb = avg_border_in_cube(img, vis, &hist, p_anc, None);
 
     // Check for a secondary border peak forming a verified 2D baked-in checkerboard.
-    let (s_anc, s_score) = find_best_cube(Some(p_anc));
+    let (s_anc, s_score) = find_best_cube_scatter(&hist, &mut cube_sums, &mut touched, Some(p_anc));
     let mut checker_secondary = None;
-    if total_weight > 0
-        && s_score * 7 >= total_weight
-        && (p_score + s_score) * 100 >= total_weight * 55
+    if hist.total_weight > 0
+        && s_score * 7 >= hist.total_weight
+        && (p_score + s_score) * 100 >= hist.total_weight * 55
     {
-        let c2 = avg_in_cube(s_anc, Some(p_anc));
+        let c2 = avg_border_in_cube(img, vis, &hist, s_anc, Some(p_anc));
         if verify_2d_checkerboard(img, vis, primary_rgb, c2) {
             checker_secondary = Some(c2);
         }
     }
 
-    drop(counts);
-    drop(occupied);
+    drop(cube_sums);
+    drop(touched);
+    let perim_coords = hist.perim_coords;
+    drop(hist.counts);
+    drop(hist.occupied);
 
     // Confirm border background seeds + smooth 1D perimeter gradient continuation.
     let plen = perim_coords.len();
@@ -1436,50 +1549,30 @@ fn crosses_contour_barrier(
     let ty = dx;
 
     let px_at = |px: usize, py: usize| -> u32 { img.pixels[(y0 + py) * stride + x0 + px] };
-
-    let (dmr, dmg, dmb) = {
-        let clx = lx as isize - tx;
-        let cly = ly as isize - ty;
-        let cnx = nx as isize - tx;
-        let cny = ny as isize - ty;
-        if clx >= 0
-            && cly >= 0
-            && cnx >= 0
-            && cny >= 0
-            && (clx as usize) < w
-            && (cly as usize) < h
-            && (cnx as usize) < w
-            && (cny as usize) < h
+    let diff_pair = |ax: isize, ay: isize, bx: isize, by: isize| -> (i32, i32, i32) {
+        if ax >= 0
+            && ay >= 0
+            && bx >= 0
+            && by >= 0
+            && (ax as usize) < w
+            && (ay as usize) < h
+            && (bx as usize) < w
+            && (by as usize) < h
         {
-            let (r0, g0, b0) = unpack_rgb(px_at(clx as usize, cly as usize));
-            let (r1, g1, b1) = unpack_rgb(px_at(cnx as usize, cny as usize));
+            let (r0, g0, b0) = unpack_rgb(px_at(ax as usize, ay as usize));
+            let (r1, g1, b1) = unpack_rgb(px_at(bx as usize, by as usize));
             (r1 - r0, g1 - g0, b1 - b0)
         } else {
             (0, 0, 0)
         }
     };
 
-    let (dpr, dpg, dpb) = {
-        let clx = lx as isize + tx;
-        let cly = ly as isize + ty;
-        let cnx = nx as isize + tx;
-        let cny = ny as isize + ty;
-        if clx >= 0
-            && cly >= 0
-            && cnx >= 0
-            && cny >= 0
-            && (clx as usize) < w
-            && (cly as usize) < h
-            && (cnx as usize) < w
-            && (cny as usize) < h
-        {
-            let (r0, g0, b0) = unpack_rgb(px_at(clx as usize, cly as usize));
-            let (r1, g1, b1) = unpack_rgb(px_at(cnx as usize, cny as usize));
-            (r1 - r0, g1 - g0, b1 - b0)
-        } else {
-            (0, 0, 0)
-        }
-    };
+    let lxi = lx as isize;
+    let lyi = ly as isize;
+    let nxi = nx as isize;
+    let nyi = ny as isize;
+    let (dmr, dmg, dmb) = diff_pair(lxi - tx, lyi - ty, nxi - tx, nyi - ty);
+    let (dpr, dpg, dpb) = diff_pair(lxi + tx, lyi + ty, nxi + tx, nyi + ty);
 
     let coh1 = combine_channel_coh(
         same_sign_coh(d0r, dmr, dpr),
@@ -1493,8 +1586,8 @@ fn crosses_contour_barrier(
     // 2-pixel lookahead across `(cur -> next -> ahead)` catches 1-2px anti-aliased ramps before
     // BFS leaks into low-contrast foreground objects or erodes sub-tolerance AA curve toes.
     let mut coh2 = 0u32;
-    let ax = nx as isize + dx;
-    let ay = ny as isize + dy;
+    let ax = nxi + dx;
+    let ay = nyi + dy;
     if ax >= 0 && ay >= 0 && (ax as usize) < w && (ay as usize) < h {
         let (ar, ag, ab) = unpack_rgb(px_at(ax as usize, ay as usize));
         let d1r = ar - nr;
@@ -1512,48 +1605,8 @@ fn crosses_contour_barrier(
                 return (true, coh1, max_span);
             }
 
-            let (smr, smg, smb) = {
-                let clx = lx as isize - tx;
-                let cly = ly as isize - ty;
-                let cax = ax - tx;
-                let cay = ay - ty;
-                if clx >= 0
-                    && cly >= 0
-                    && cax >= 0
-                    && cay >= 0
-                    && (clx as usize) < w
-                    && (cly as usize) < h
-                    && (cax as usize) < w
-                    && (cay as usize) < h
-                {
-                    let (r0, g0, b0) = unpack_rgb(px_at(clx as usize, cly as usize));
-                    let (r2, g2, b2) = unpack_rgb(px_at(cax as usize, cay as usize));
-                    (r2 - r0, g2 - g0, b2 - b0)
-                } else {
-                    (0, 0, 0)
-                }
-            };
-            let (spr, spg, spb) = {
-                let clx = lx as isize + tx;
-                let cly = ly as isize + ty;
-                let cax = ax + tx;
-                let cay = ay + ty;
-                if clx >= 0
-                    && cly >= 0
-                    && cax >= 0
-                    && cay >= 0
-                    && (clx as usize) < w
-                    && (cly as usize) < h
-                    && (cax as usize) < w
-                    && (cay as usize) < h
-                {
-                    let (r0, g0, b0) = unpack_rgb(px_at(clx as usize, cly as usize));
-                    let (r2, g2, b2) = unpack_rgb(px_at(cax as usize, cay as usize));
-                    (r2 - r0, g2 - g0, b2 - b0)
-                } else {
-                    (0, 0, 0)
-                }
-            };
+            let (smr, smg, smb) = diff_pair(lxi - tx, lyi - ty, ax - tx, ay - ty);
+            let (spr, spg, spb) = diff_pair(lxi + tx, lyi + ty, ax + tx, ay + ty);
 
             coh2 = combine_channel_coh(
                 if mono_r { same_sign_coh(s0r, smr, spr) } else { 0 },
@@ -1702,9 +1755,11 @@ pub fn compute_bg_remove_mask(img: &RawImage, crop: Rect, tolerance: u8) -> BgRe
     let stride = img.width as usize;
     let x0 = vis.x as usize;
     let y0 = vis.y as usize;
+    if w > u16::MAX as usize || h > u16::MAX as usize {
+        return BgRemoveMask::default();
+    }
     let mut alpha = vec![255u8; total];
-    let mut queue = Vec::with_capacity((w + h) * 4);
-    let mut head = 0usize;
+    let mut queue: VecDeque<(u16, u16)> = VecDeque::with_capacity((w + h) * 4);
 
     let px_at = |lx: usize, ly: usize| -> u32 { img.pixels[(y0 + ly) * stride + x0 + lx] };
 
@@ -1716,7 +1771,7 @@ pub fn compute_bg_remove_mask(img: &RawImage, crop: Rect, tolerance: u8) -> BgRe
         let idx = (ly16 as usize) * w + (lx16 as usize);
         if alpha[idx] == 255 {
             alpha[idx] = 0;
-            queue.push(idx as u32);
+            queue.push_back((lx16, ly16));
         }
     }
 
@@ -1731,9 +1786,10 @@ pub fn compute_bg_remove_mask(img: &RawImage, crop: Rect, tolerance: u8) -> BgRe
         (d12 / 3).clamp(6, 22).max(tol)
     });
 
-    while let Some(idx) = pop_wavefront(&mut queue, &mut head) {
-        let lx = idx % w;
-        let ly = idx / w;
+    while let Some((lx16, ly16)) = queue.pop_front() {
+        let lx = lx16 as usize;
+        let ly = ly16 as usize;
+        let idx = ly * w + lx;
         let cur_px = px_at(lx, ly);
 
         let neighbors: [Option<(usize, usize, usize)>; 4] = [
@@ -1784,7 +1840,7 @@ pub fn compute_bg_remove_mask(img: &RawImage, crop: Rect, tolerance: u8) -> BgRe
                     }
                 }
                 alpha[n] = 0;
-                queue.push(n as u32);
+                queue.push_back((nx as u16, ny as u16));
                 continue;
             }
 
@@ -1840,7 +1896,7 @@ pub fn compute_bg_remove_mask(img: &RawImage, crop: Rect, tolerance: u8) -> BgRe
 
             if accept {
                 alpha[n] = 0;
-                queue.push(n as u32);
+                queue.push_back((nx as u16, ny as u16));
             }
         }
     }
@@ -1852,6 +1908,16 @@ pub fn compute_bg_remove_mask(img: &RawImage, crop: Rect, tolerance: u8) -> BgRe
     let max_hole_area = (total * 12) / 100;
     let min_contrast = tol + 16;
     let canvas_wall_cap = ((w.min(h) * 22) / 100).max(8);
+
+    // Zero-`isqrt` fast predicate used to skip 95%+ of interior foreground pixels.
+    let is_hole_bg_within = |lx: usize, ly: usize, px: u32, tol_h: u32| -> bool {
+        if let Some(c2) = model.checker_secondary {
+            matches_checker_bg(px, bg_rgb, c2, tol_h)
+        } else {
+            let (br_l, bg_l, bb_l) = model.grid.sample(lx, ly);
+            perceptual_bg_within(px, br_l, bg_l, bb_l, tol_h)
+        }
+    };
 
     let matches_hole_bg = |lx: usize, ly: usize, px: u32, tol_h: u32| -> (bool, u32) {
         if let Some(c2) = model.checker_secondary {
@@ -1868,128 +1934,131 @@ pub fn compute_bg_remove_mask(img: &RawImage, crop: Rect, tolerance: u8) -> BgRe
 
     if max_hole_area >= 2 {
         let mut comp: Vec<u32> = Vec::new();
-        for start in 0..total {
-            if alpha[start] != 255 {
-                continue;
-            }
-            let sx = start % w;
-            let sy = start / w;
-            let (ok_start, d_start) = matches_hole_bg(sx, sy, px_at(sx, sy), hole_tol);
-            if !ok_start {
-                continue;
-            }
-
-            comp.clear();
-            queue.clear();
-            head = 0;
-            alpha[start] = 254;
-            comp.push(start as u32);
-            queue.push(start as u32);
-
-            let mut bnd_dist_sum = 0u64;
-            let mut bnd_count = 0u64;
-            let mut min_bg_dist = d_start;
-            let mut min_x = sx;
-            let mut max_x = sx;
-            let mut min_y = sy;
-            let mut max_y = sy;
-            let mut too_large = false;
-            let mut touches_outer_bg = false;
-
-            while let Some(ci) = pop_wavefront(&mut queue, &mut head) {
-                let cx = ci % w;
-                let cy = ci / w;
-                if cx == 0 || cx + 1 == w || cy == 0 || cy + 1 == h {
-                    touches_outer_bg = true;
+        for sy in 0..h {
+            let srow = sy * w;
+            for sx in 0..w {
+                let start = srow + sx;
+                if alpha[start] != 255 {
+                    continue;
                 }
-                if !too_large {
-                    min_x = min_x.min(cx);
-                    max_x = max_x.max(cx);
-                    min_y = min_y.min(cy);
-                    max_y = max_y.max(cy);
+                let spx = px_at(sx, sy);
+                if !is_hole_bg_within(sx, sy, spx, hole_tol) {
+                    continue;
                 }
-                let nbs: [Option<(usize, usize, usize)>; 4] = [
-                    if cx > 0 { Some((ci - 1, cx - 1, cy)) } else { None },
-                    if cx + 1 < w { Some((ci + 1, cx + 1, cy)) } else { None },
-                    if cy > 0 { Some((ci - w, cx, cy - 1)) } else { None },
-                    if cy + 1 < h { Some((ci + w, cx, cy + 1)) } else { None },
-                ];
-                for (ni, nx, ny) in nbs.into_iter().flatten() {
-                    let na = alpha[ni];
-                    if na == 254 || (too_large && na == 253) {
-                        continue;
-                    }
-                    if na == 0 {
-                        // Touches already-removed outer background -> outer AA fringe, NOT an enclosed hole!
+                let (_, d_start) = matches_hole_bg(sx, sy, spx, hole_tol);
+
+                comp.clear();
+                queue.clear();
+                alpha[start] = 254;
+                comp.push(start as u32);
+                queue.push_back((sx as u16, sy as u16));
+
+                let mut bnd_dist_sum = 0u64;
+                let mut bnd_count = 0u64;
+                let mut min_bg_dist = d_start;
+                let mut min_x = sx;
+                let mut max_x = sx;
+                let mut min_y = sy;
+                let mut max_y = sy;
+                let mut too_large = false;
+                let mut touches_outer_bg = false;
+
+                while let Some((cx16, cy16)) = queue.pop_front() {
+                    let cx = cx16 as usize;
+                    let cy = cy16 as usize;
+                    let ci = cy * w + cx;
+                    if cx == 0 || cx + 1 == w || cy == 0 || cy + 1 == h {
                         touches_outer_bg = true;
-                        continue;
                     }
-                    let (ok_nb, d) = matches_hole_bg(nx, ny, px_at(nx, ny), hole_tol);
-                    if na == 255 && ok_nb {
-                        if too_large {
-                            alpha[ni] = 253;
-                            queue.push(ni as u32);
-                        } else {
-                            alpha[ni] = 254;
-                            min_bg_dist = min_bg_dist.min(d);
-                            comp.push(ni as u32);
-                            queue.push(ni as u32);
-                            if comp.len() > max_hole_area {
-                                too_large = true;
-                                for &prev in &comp {
-                                    alpha[prev as usize] = 253;
-                                }
-                                comp.clear();
-                            }
-                        }
-                    } else if !too_large && (na == 255 || na == 253) {
-                        bnd_dist_sum += d as u64;
-                        bnd_count += 1;
+                    if !too_large {
+                        min_x = min_x.min(cx);
+                        max_x = max_x.max(cx);
+                        min_y = min_y.min(cy);
+                        max_y = max_y.max(cy);
                     }
-                }
-            }
-
-            if !too_large {
-                let mut rays_to_outer = 0u32;
-                if !touches_outer_bg
-                    && comp.len() >= 2
-                    && min_bg_dist <= hole_core_tol
-                    && bnd_count > 0
-                    && (bnd_dist_sum / bnd_count) >= min_contrast as u64
-                {
-                    let hole_span = (max_x - min_x + 1).max(max_y - min_y + 1);
-                    let max_wall = (hole_span * 3 / 2 + 4).min(canvas_wall_cap);
-                    let mid_x = (min_x + max_x) / 2;
-                    let mid_y = (min_y + max_y) / 2;
-                    let ray_starts: [(isize, isize, isize, isize); 8] = [
-                        (min_x as isize, mid_y as isize, -1, 0),
-                        (max_x as isize, mid_y as isize, 1, 0),
-                        (mid_x as isize, min_y as isize, 0, -1),
-                        (mid_x as isize, max_y as isize, 0, 1),
-                        (min_x as isize, min_y as isize, -1, -1),
-                        (max_x as isize, min_y as isize, 1, -1),
-                        (min_x as isize, max_y as isize, -1, 1),
-                        (max_x as isize, max_y as isize, 1, 1),
+                    let nbs: [Option<(usize, usize, usize)>; 4] = [
+                        if cx > 0 { Some((ci - 1, cx - 1, cy)) } else { None },
+                        if cx + 1 < w { Some((ci + 1, cx + 1, cy)) } else { None },
+                        if cy > 0 { Some((ci - w, cx, cy - 1)) } else { None },
+                        if cy + 1 < h { Some((ci + w, cx, cy + 1)) } else { None },
                     ];
-                    for (sx_r, sy_r, rdx, rdy) in ray_starts {
-                        let mut rx = sx_r;
-                        let mut ry = sy_r;
-                        for _ in 0..max_wall {
-                            rx += rdx;
-                            ry += rdy;
-                            if rx < 0 || ry < 0 || (rx as usize) >= w || (ry as usize) >= h {
-                                break;
+                    for (ni, nx, ny) in nbs.into_iter().flatten() {
+                        let na = alpha[ni];
+                        if na == 254 || (too_large && na == 253) {
+                            continue;
+                        }
+                        if na == 0 {
+                            // Touches already-removed outer background -> outer AA fringe, NOT an enclosed hole!
+                            touches_outer_bg = true;
+                            continue;
+                        }
+                        let (ok_nb, d) = matches_hole_bg(nx, ny, px_at(nx, ny), hole_tol);
+                        if na == 255 && ok_nb {
+                            if too_large {
+                                alpha[ni] = 253;
+                                queue.push_back((nx as u16, ny as u16));
+                            } else {
+                                alpha[ni] = 254;
+                                min_bg_dist = min_bg_dist.min(d);
+                                comp.push(ni as u32);
+                                queue.push_back((nx as u16, ny as u16));
+                                if comp.len() > max_hole_area {
+                                    too_large = true;
+                                    for &prev in &comp {
+                                        alpha[prev as usize] = 253;
+                                    }
+                                    comp.clear();
+                                }
                             }
-                            if alpha[(ry as usize) * w + (rx as usize)] == 0 {
-                                rays_to_outer += 1;
-                                break;
-                            }
+                        } else if !too_large && (na == 255 || na == 253) {
+                            bnd_dist_sum += d as u64;
+                            bnd_count += 1;
                         }
                     }
                 }
-                let fill_val = if rays_to_outer >= 4 { 0u8 } else { 253u8 };
-                for &ci in &comp {
-                    alpha[ci as usize] = fill_val;
+
+                if !too_large {
+                    let mut rays_to_outer = 0u32;
+                    if !touches_outer_bg
+                        && comp.len() >= 2
+                        && min_bg_dist <= hole_core_tol
+                        && bnd_count > 0
+                        && (bnd_dist_sum / bnd_count) >= min_contrast as u64
+                    {
+                        let hole_span = (max_x - min_x + 1).max(max_y - min_y + 1);
+                        let max_wall = (hole_span * 3 / 2 + 4).min(canvas_wall_cap);
+                        let mid_x = (min_x + max_x) / 2;
+                        let mid_y = (min_y + max_y) / 2;
+                        let ray_starts: [(isize, isize, isize, isize); 8] = [
+                            (min_x as isize, mid_y as isize, -1, 0),
+                            (max_x as isize, mid_y as isize, 1, 0),
+                            (mid_x as isize, min_y as isize, 0, -1),
+                            (mid_x as isize, max_y as isize, 0, 1),
+                            (min_x as isize, min_y as isize, -1, -1),
+                            (max_x as isize, min_y as isize, 1, -1),
+                            (min_x as isize, max_y as isize, -1, 1),
+                            (max_x as isize, max_y as isize, 1, 1),
+                        ];
+                        for (sx_r, sy_r, rdx, rdy) in ray_starts {
+                            let mut rx = sx_r;
+                            let mut ry = sy_r;
+                            for _ in 0..max_wall {
+                                rx += rdx;
+                                ry += rdy;
+                                if rx < 0 || ry < 0 || (rx as usize) >= w || (ry as usize) >= h {
+                                    break;
+                                }
+                                if alpha[(ry as usize) * w + (rx as usize)] == 0 {
+                                    rays_to_outer += 1;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    let fill_val = if rays_to_outer >= 4 { 0u8 } else { 253u8 };
+                    for &ci in &comp {
+                        alpha[ci as usize] = fill_val;
+                    }
                 }
             }
         }
@@ -2002,6 +2071,8 @@ pub fn compute_bg_remove_mask(img: &RawImage, crop: Rect, tolerance: u8) -> BgRe
 
     // 4. Contrast-safe despeckle: cleans isolated 1-2px low-contrast background noise crumbs
     //    while preserving high-contrast punctuation (`.`, `:`) and Vietnamese diacritic dots.
+    //    Check cheap cardinal `alpha` neighbors FIRST so 99.9%+ of interior foreground pixels
+    //    never pay for `HarmonicBgGrid::sample` or `perceptual_bg_within`.
     let speck2_tol = (tol * 3 / 2).min(160);
     for ly in 1..h.saturating_sub(1) {
         let row = ly * w;
@@ -2010,17 +2081,15 @@ pub fn compute_bg_remove_mask(img: &RawImage, crop: Rect, tolerance: u8) -> BgRe
             if alpha[idx] != 255 {
                 continue;
             }
-            let (_, d0) = matches_hole_bg(lx, ly, px_at(lx, ly), grad_tol_global);
             if alpha[idx - 1] == 0
                 && alpha[idx + 1] == 0
                 && alpha[idx - w] == 0
                 && alpha[idx + w] == 0
             {
-                if d0 <= grad_tol_global {
+                if is_hole_bg_within(lx, ly, px_at(lx, ly), grad_tol_global) {
                     alpha[idx] = 0;
                 }
-            } else if d0 <= speck2_tol
-                && lx + 2 < w
+            } else if lx + 2 < w
                 && alpha[idx + 1] == 255
                 && alpha[idx - 1] == 0
                 && alpha[idx + 2] == 0
@@ -2029,13 +2098,13 @@ pub fn compute_bg_remove_mask(img: &RawImage, crop: Rect, tolerance: u8) -> BgRe
                 && alpha[idx + w] == 0
                 && alpha[idx + w + 1] == 0
             {
-                let (_, d1) = matches_hole_bg(lx + 1, ly, px_at(lx + 1, ly), speck2_tol);
-                if d1 <= speck2_tol {
+                if is_hole_bg_within(lx, ly, px_at(lx, ly), speck2_tol)
+                    && is_hole_bg_within(lx + 1, ly, px_at(lx + 1, ly), speck2_tol)
+                {
                     alpha[idx] = 0;
                     alpha[idx + 1] = 0;
                 }
-            } else if d0 <= speck2_tol
-                && ly + 2 < h
+            } else if ly + 2 < h
                 && alpha[idx + w] == 255
                 && alpha[idx - w] == 0
                 && alpha[idx + 2 * w] == 0
@@ -2043,18 +2112,17 @@ pub fn compute_bg_remove_mask(img: &RawImage, crop: Rect, tolerance: u8) -> BgRe
                 && alpha[idx + 1] == 0
                 && alpha[idx + w - 1] == 0
                 && alpha[idx + w + 1] == 0
+                && is_hole_bg_within(lx, ly, px_at(lx, ly), speck2_tol)
+                && is_hole_bg_within(lx, ly + 1, px_at(lx, ly + 1), speck2_tol)
             {
-                let (_, d1) = matches_hole_bg(lx, ly + 1, px_at(lx, ly + 1), speck2_tol);
-                if d1 <= speck2_tol {
-                    alpha[idx] = 0;
-                    alpha[idx + w] = 0;
-                }
+                alpha[idx] = 0;
+                alpha[idx + w] = 0;
             }
         }
     }
 
     // 5. Ring-1 scale-invariant vector-projection sub-pixel alpha matting.
-    let mut ring1: Vec<(u32, u8, (u8, u8, u8))> = Vec::new();
+    let mut ring1: Vec<(u32, u8, (u8, u8, u8))> = Vec::with_capacity((w + h) * 2);
     for ly in 0..h {
         let row = ly * w;
         for lx in 0..w {
@@ -2121,7 +2189,7 @@ pub fn compute_bg_remove_mask(img: &RawImage, crop: Rect, tolerance: u8) -> BgRe
     // 6. Ring-2 & Ring-3 cliff-aware secondary matting for 2-3px HiDPI anti-aliased edges
     //    (advances inward ONLY while still climbing a steep AA cliff, never into smooth shading).
     let mut prev_ring = ring1;
-    let mut next_ring: Vec<(u32, u8, (u8, u8, u8))> = Vec::new();
+    let mut next_ring: Vec<(u32, u8, (u8, u8, u8))> = Vec::with_capacity(prev_ring.len());
     for pass in 0..2 {
         let max_trigger_a = if pass == 0 { 160u8 } else { 110u8 };
         next_ring.clear();
@@ -2218,47 +2286,27 @@ pub const fn apply_bg_remove_pixel(
     bg_rgb: (u8, u8, u8),
     mode: BgRemoveMode,
 ) -> u32 {
-    match mode {
-        BgRemoveMode::Off => px | 0xFF00_0000,
-        BgRemoveMode::Transparent => {
-            if alpha == 255 {
-                px | 0xFF00_0000
-            } else if alpha == 0 {
-                0x0000_0000
-            } else {
-                let a = alpha as i32;
-                let inv = 255 - a;
-                let (r, g, b) = unpack_rgb(px);
-                let half = a >> 1;
-                let fg_r = (r * 255 - (bg_rgb.0 as i32) * inv + half) / a;
-                let fg_g = (g * 255 - (bg_rgb.1 as i32) * inv + half) / a;
-                let fg_b = (b * 255 - (bg_rgb.2 as i32) * inv + half) / a;
-                let cr = if fg_r < 0 { 0 } else if fg_r > 255 { 255 } else { fg_r } as u32;
-                let cg = if fg_g < 0 { 0 } else if fg_g > 255 { 255 } else { fg_g } as u32;
-                let cb = if fg_b < 0 { 0 } else if fg_b > 255 { 255 } else { fg_b } as u32;
-                finish_decontaminated_rgb(cr, cg, cb, alpha, mode)
-            }
-        }
-        BgRemoveMode::White => {
-            if alpha == 255 {
-                px | 0xFF00_0000
-            } else if alpha == 0 {
-                0xFFFF_FFFF
-            } else {
-                let a = alpha as i32;
-                let inv = 255 - a;
-                let (r, g, b) = unpack_rgb(px);
-                let half = a >> 1;
-                let fg_r = (r * 255 - (bg_rgb.0 as i32) * inv + half) / a;
-                let fg_g = (g * 255 - (bg_rgb.1 as i32) * inv + half) / a;
-                let fg_b = (b * 255 - (bg_rgb.2 as i32) * inv + half) / a;
-                let cr = if fg_r < 0 { 0 } else if fg_r > 255 { 255 } else { fg_r } as u32;
-                let cg = if fg_g < 0 { 0 } else if fg_g > 255 { 255 } else { fg_g } as u32;
-                let cb = if fg_b < 0 { 0 } else if fg_b > 255 { 255 } else { fg_b } as u32;
-                finish_decontaminated_rgb(cr, cg, cb, alpha, mode)
-            }
-        }
+    if matches!(mode, BgRemoveMode::Off) || alpha == 255 {
+        return px | 0xFF00_0000;
     }
+    if alpha == 0 {
+        return match mode {
+            BgRemoveMode::Transparent => 0x0000_0000,
+            BgRemoveMode::White => 0xFFFF_FFFF,
+            BgRemoveMode::Off => px | 0xFF00_0000,
+        };
+    }
+    let a = alpha as i32;
+    let inv = 255 - a;
+    let (r, g, b) = unpack_rgb(px);
+    let half = a >> 1;
+    let fg_r = (r * 255 - (bg_rgb.0 as i32) * inv + half) / a;
+    let fg_g = (g * 255 - (bg_rgb.1 as i32) * inv + half) / a;
+    let fg_b = (b * 255 - (bg_rgb.2 as i32) * inv + half) / a;
+    let cr = if fg_r < 0 { 0 } else if fg_r > 255 { 255 } else { fg_r } as u32;
+    let cg = if fg_g < 0 { 0 } else if fg_g > 255 { 255 } else { fg_g } as u32;
+    let cb = if fg_b < 0 { 0 } else if fg_b > 255 { 255 } else { fg_b } as u32;
+    finish_decontaminated_rgb(cr, cg, cb, alpha, mode)
 }
 
 #[cold]
@@ -2429,7 +2477,7 @@ fn despeckle_alpha_3x3(alpha: &mut [u8], w: usize, h: usize) {
     if w < 3 || h < 3 || alpha.len() < w * h {
         return;
     }
-    let mut flips: Vec<(usize, u8)> = Vec::new();
+    let mut flips: Vec<(usize, u8)> = Vec::with_capacity(64);
     for y in 1..(h - 1) {
         let row = y * w;
         for x in 1..(w - 1) {
@@ -2491,7 +2539,7 @@ pub fn compute_bg_remove_cbcr_chroma_key(
     };
 
     let tol = tolerance.clamp(4, 150) as u32;
-    let bg_rgb = analyze_border_bg(img, vis, tol).primary_rgb;
+    let bg_rgb = estimate_primary_border_rgb(img, vis);
     let (ky, kcb, kcr) = rgb_to_ycbcr(bg_rgb.0 as i32, bg_rgb.1 as i32, bg_rgb.2 as i32);
     let kvc = kcb - 128;
     let kvr = kcr - 128;
@@ -2504,20 +2552,16 @@ pub fn compute_bg_remove_cbcr_chroma_key(
     let stride = img.width as usize;
     let x0 = vis.x as usize;
     let y0 = vis.y as usize;
-    let mut alpha = vec![255u8; total];
+    let mut alpha = Vec::with_capacity(total);
 
     for ly in 0..h {
         let src_row = (y0 + ly) * stride + x0;
-        let dst_row = ly * w;
         for lx in 0..w {
             let px = img.pixels[src_row + lx];
             let r = ((px >> 16) & 0xFF) as i32;
             let g = ((px >> 8) & 0xFF) as i32;
             let b = (px & 0xFF) as i32;
             let (y, cb, cr) = rgb_to_ycbcr(r, g, b);
-            let dcb = cb - kcb;
-            let dcr = cr - kcr;
-            let d_chroma = isqrt_u32((dcb * dcb + dcr * dcr) as u32);
             let dy = (y - ky).unsigned_abs();
             // Chromatic backdrop (green/blue/colored): decompose pixel chroma along vs perpendicular
             // to the key chroma vector so shadows/uneven lighting on the backdrop key out cleanly
@@ -2533,12 +2577,21 @@ pub fn compute_bg_remove_cbcr_chroma_key(
                     let d_radial = (proj - key_mag).unsigned_abs();
                     d_perp + d_radial / 4 + dy / 10
                 } else {
-                    d_chroma + dy / 8
+                    let dcb = cb - kcb;
+                    let dcr = cr - kcr;
+                    isqrt_u32((dcb * dcb + dcr * dcr) as u32) + dy / 8
                 }
             } else {
-                d_chroma + (dy * 3) / 4
+                let dcb = cb - kcb;
+                let dcr = cr - kcr;
+                let dy_term = (dy * 3) / 4;
+                if dy_term >= t_high {
+                    t_high
+                } else {
+                    isqrt_u32((dcb * dcb + dcr * dcr) as u32) + dy_term
+                }
             };
-            alpha[dst_row + lx] = smoothstep_alpha(dist, t_low, t_high);
+            alpha.push(smoothstep_alpha(dist, t_low, t_high));
         }
     }
 
@@ -2568,27 +2621,37 @@ pub fn compute_bg_remove_rgb_soft_threshold(
     };
 
     let tol = tolerance.clamp(4, 150) as u32;
-    let bg_rgb = analyze_border_bg(img, vis, tol).primary_rgb;
+    let bg_rgb = estimate_primary_border_rgb(img, vis);
     let (kr, kg, kb) = (bg_rgb.0 as i32, bg_rgb.1 as i32, bg_rgb.2 as i32);
 
     let d_low = (tol * 9 / 10).max(4);
     let d_high = (d_low + (tol * 7 / 10).max(12)).min(360);
+    // Exact squared bounds: `isqrt_u32(sq) <= d_low` iff `sq < (d_low + 1)^2`,
+    // and `isqrt_u32(sq) >= d_high` iff `sq >= d_high^2`.
+    let d_low_excl_sq = (d_low + 1) * (d_low + 1);
+    let d_high_sq = d_high * d_high;
 
     let stride = img.width as usize;
     let x0 = vis.x as usize;
     let y0 = vis.y as usize;
-    let mut alpha = vec![255u8; total];
+    let mut alpha = Vec::with_capacity(total);
 
     for ly in 0..h {
         let src_row = (y0 + ly) * stride + x0;
-        let dst_row = ly * w;
         for lx in 0..w {
             let px = img.pixels[src_row + lx];
             let dr = ((px >> 16) & 0xFF) as i32 - kr;
             let dg = ((px >> 8) & 0xFF) as i32 - kg;
             let db = (px & 0xFF) as i32 - kb;
-            let dist = isqrt_u32((dr * dr + dg * dg + db * db) as u32);
-            alpha[dst_row + lx] = smoothstep_alpha(dist, d_low, d_high);
+            let dist_sq = (dr * dr + dg * dg + db * db) as u32;
+            let a = if dist_sq < d_low_excl_sq {
+                0
+            } else if dist_sq >= d_high_sq {
+                255
+            } else {
+                smoothstep_alpha(isqrt_u32(dist_sq), d_low, d_high)
+            };
+            alpha.push(a);
         }
     }
 
@@ -3183,6 +3246,17 @@ mod tests {
         assert_eq!(mask.alpha[7 * w + 7], 255, "solid ring pixel must be opaque");
         let aa = mask.alpha[12 * w + 4];
         assert!(aa > 0 && aa < 255, "AA boundary pixel should have soft alpha, got {aa}");
+    }
+
+    #[test]
+    fn box_blur_fixed_point_reciprocal_is_exact() {
+        for r in 1..=20u32 {
+            let k = 2 * r + 1;
+            let inv = (1u32 << 20).div_ceil(k);
+            for s in 0..=(255 * k) {
+                assert_eq!((s * inv) >> 20, s / k, "mismatch for k={k}, s={s}");
+            }
+        }
     }
 }
 

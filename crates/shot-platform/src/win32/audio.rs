@@ -245,11 +245,15 @@ impl WasapiEndpoint {
                 if (flags & AUDCLNT_BUFFERFLAGS_SILENT) != 0 || data_ptr.is_null() {
                     out.resize(out.len() + sample_count, 0);
                 } else {
-                    let base = data_ptr.cast::<i16>();
+                    let old_len = out.len();
                     out.reserve(sample_count);
-                    for i in 0..sample_count {
-                        out.push(ptr::read_unaligned(base.add(i)));
-                    }
+                    let dst = out.as_mut_ptr().add(old_len).cast::<u8>();
+                    ptr::copy_nonoverlapping(
+                        data_ptr,
+                        dst,
+                        sample_count * core::mem::size_of::<i16>(),
+                    );
+                    out.set_len(old_len + sample_count);
                 }
                 let _ = (self.capture.vtbl().release_buffer)(self.capture.as_raw(), num_frames);
             }

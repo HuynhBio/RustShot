@@ -260,13 +260,15 @@ pub fn decode_png(bytes: &[u8]) -> Result<RawImage, i32> {
                 free_img(&mut img);
                 err::ERR_ALLOC_FAILED
             })?;
-        let mut pixels = vec![0xFF00_0000u32; total].into_boxed_slice();
+        // Allocate uninitialized capacity so we avoid pre-filling multi-MB pixels before
+        // `png_image_finish_read` overwrites every row.
+        let mut pixels_vec: Vec<u32> = Vec::with_capacity(total);
         img.format = PNG_FORMAT_BGRA;
 
         let ok = finish_read(
             &mut img,
             ptr::null(),
-            pixels.as_mut_ptr().cast::<c_void>(),
+            pixels_vec.as_mut_ptr().cast::<c_void>(),
             (w * 4) as i32,
             ptr::null_mut(),
         );
@@ -274,6 +276,9 @@ pub fn decode_png(bytes: &[u8]) -> Result<RawImage, i32> {
             free_img(&mut img);
             return Err(err::ERR_CAPTURE_FAILED);
         }
+        // SAFETY: `png_image_finish_read` succeeded, guaranteeing all `total` BGRA pixels were written.
+        pixels_vec.set_len(total);
+        let mut pixels = pixels_vec.into_boxed_slice();
         // Force opaque alpha channel (`0xFF`) so compositor blending never sees transparent pixels.
         for px in pixels.iter_mut() {
             *px |= 0xFF00_0000;

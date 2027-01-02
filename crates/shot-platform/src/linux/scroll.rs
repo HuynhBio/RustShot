@@ -311,9 +311,19 @@ pub fn run_scroll_capture(
         let _ = x_map_raised(dpy, bar_win);
 
         let can_auto = xtest_btn.is_some();
+        let mut x11_cap: Option<super::x11::X11RegionCapturer> = if !on_wayland {
+            super::x11::X11RegionCapturer::open(region).ok()
+        } else {
+            None
+        };
+        let mut frame_scratch: alloc::vec::Vec<u32> = alloc::vec::Vec::new();
         let mut stitcher = ScrollStitcher::new(region.w, region.h);
         if pw_reader.is_none() {
-            if let Ok(first) = capture_record_frame(region, on_wayland) {
+            if let Some(ref mut cap) = x11_cap {
+                if cap.capture_into(&mut frame_scratch).is_ok() {
+                    let _ = stitcher.push_frame(&frame_scratch);
+                }
+            } else if let Ok(first) = capture_record_frame(region, on_wayland) {
                 let _ = stitcher.push_frame(&first.pixels);
             }
         }
@@ -367,14 +377,25 @@ pub fn run_scroll_capture(
             let now = monotonic_micros();
             if now.saturating_sub(last_step_us) >= SCROLL_STEP_US {
                 last_step_us = now;
-                let frame_px: Option<alloc::vec::Vec<u32>> = if let Some(ref mut pw) = pw_reader {
-                    pw.drain_latest();
-                    if pw.has_frame { Some(pw.latest.clone()) } else { None }
+                let fallback_frame: Option<RawImage>;
+                let frame_slice: Option<&[u32]> = if let Some(ref pw) = pw_reader {
+                    if pw.has_frame {
+                        Some(&pw.latest)
+                    } else {
+                        None
+                    }
+                } else if let Some(ref mut cap) = x11_cap {
+                    if cap.capture_into(&mut frame_scratch).is_ok() {
+                        Some(&frame_scratch)
+                    } else {
+                        None
+                    }
                 } else {
-                    capture_record_frame(region, on_wayland).ok().map(|f| f.pixels.into_vec())
+                    fallback_frame = capture_record_frame(region, on_wayland).ok();
+                    fallback_frame.as_ref().map(|f| &f.pixels[..])
                 };
-                if let Some(px) = frame_px {
-                    match stitcher.push_frame(&px) {
+                if let Some(px) = frame_slice {
+                    match stitcher.push_frame(px) {
                         StitchOutcome::Initial
                         | StitchOutcome::Appended(_)
                         | StitchOutcome::AppendedFallback(_) => {

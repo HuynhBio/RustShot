@@ -1,21 +1,22 @@
 //! Linux `PlatformBackend` implementation and raw POSIX I/O helpers.
 
-pub mod clipboard;
-pub mod dl;
-pub mod freetype;
-pub mod http;
-pub mod ocr_dialog;
-pub mod overlay_wayland;
-pub mod overlay_x11;
-pub mod pin;
-pub mod png;
-pub mod portal;
-pub mod record;
-pub mod scroll;
-pub mod settings;
-pub mod ui_wayland;
-pub mod wayland;
-pub mod x11;
+pub(crate) mod clipboard;
+pub(crate) mod dl;
+pub(crate) mod freetype;
+pub(crate) mod http;
+pub(crate) mod ocr_dialog;
+pub(crate) mod overlay_wayland;
+pub(crate) mod overlay_x11;
+pub(crate) mod pin;
+pub(crate) mod png;
+pub(crate) mod portal;
+pub(crate) mod record;
+pub(crate) mod scroll;
+pub(crate) mod settings;
+pub(crate) mod ui_wayland;
+pub(crate) mod wayland;
+pub(crate) mod wl_proto;
+pub(crate) mod x11;
 
 use alloc::string::String;
 use alloc::vec::Vec;

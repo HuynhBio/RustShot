@@ -27,7 +27,6 @@ pub enum BarVariant {
     CompactMode,
 }
 
-const COL_BAR_BG: u32 = 0xF518_1A1F;
 const COL_BAR_BORDER: u32 = 0xFF32_363F;
 const COL_DIVIDER: u32 = 0xFF2D_313A;
 const COL_SEG_BG: u32 = 0xFF11_1317;
@@ -325,20 +324,32 @@ impl SettingsBarState {
         true
     }
 
+    /// Formats a modifier + key name combination into an existing buffer without `core::fmt`.
+    pub fn format_hotkey_into(
+        out: &mut String,
+        ctrl: bool,
+        alt: bool,
+        shift: bool,
+        key_name: &str,
+    ) {
+        out.clear();
+        if ctrl {
+            out.push_str("Ctrl+");
+        }
+        if alt {
+            out.push_str("Alt+");
+        }
+        if shift {
+            out.push_str("Shift+");
+        }
+        out.push_str(key_name);
+    }
+
     /// Formats a modifier + key name combination without `core::fmt`.
     #[must_use]
     pub fn format_hotkey(ctrl: bool, alt: bool, shift: bool, key_name: &str) -> String {
         let mut s = String::with_capacity(24);
-        if ctrl {
-            s.push_str("Ctrl+");
-        }
-        if alt {
-            s.push_str("Alt+");
-        }
-        if shift {
-            s.push_str("Shift+");
-        }
-        s.push_str(key_name);
+        Self::format_hotkey_into(&mut s, ctrl, alt, shift, key_name);
         s
     }
 
@@ -605,12 +616,9 @@ pub fn render_settings_bar(
     let s = dpi_scale.clamp(1.0, 4.0);
 
     // Clear with opaque bar surface color so clipped rounded corners never show fringes.
-    for px in buf.iter_mut() {
-        *px = 0xFF18_1A1F;
-    }
+    buf.fill(0xFF18_1A1F);
 
-    // Outer pill surface & 1px border (`radius = 12px`).
-    draw_rounded_rect_fill_aa(buf, band, 0.5, 0.5, w as f32 - 1.0, h as f32 - 1.0, 12.0 * s, COL_BAR_BG);
+    // Outer 1px border (`radius = 12px`).
     draw_rounded_rect_stroke_aa(
         buf,
         band,

@@ -5,7 +5,6 @@
 
 use alloc::boxed::Box;
 use alloc::vec;
-use alloc::vec::Vec;
 use core::ffi::c_void;
 use core::ptr;
 
@@ -14,7 +13,7 @@ use windows_sys::Win32::Foundation::SIZE;
 use windows_sys::Win32::Graphics::Gdi::{
     CreateCompatibleDC, CreateDIBSection, CreateFontW, DeleteDC, DeleteObject,
     GetTextExtentPoint32W, SelectObject, SetBkColor, SetBkMode, SetTextColor, TextOutW,
-    ANTIALIASED_QUALITY, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, CLIP_DEFAULT_PRECIS,
+    ANTIALIASED_QUALITY, CLIP_DEFAULT_PRECIS,
     DEFAULT_CHARSET, DEFAULT_PITCH, DIB_RGB_COLORS, FF_DONTCARE, FW_BOLD, FW_NORMAL,
     OUT_DEFAULT_PRECIS, TRANSPARENT,
 };
@@ -48,7 +47,7 @@ pub fn rasterize_text_entry(entry: &mut TextGlyphEntry) {
         return;
     }
 
-    let wide: Vec<u16> = entry.text.encode_utf16().collect();
+    let wide = super::to_wide(&entry.text);
     if wide.is_empty() {
         return;
     }
@@ -97,20 +96,7 @@ pub fn rasterize_text_entry(entry: &mut TextGlyphEntry) {
         let w = (sz.cx as u32).saturating_add(4).min(4096);
         let h = (sz.cy as u32).saturating_add(4).min(1024);
 
-        let mut bmi: BITMAPINFO = core::mem::zeroed();
-        bmi.bmiHeader = BITMAPINFOHEADER {
-            biSize: core::mem::size_of::<BITMAPINFOHEADER>() as u32,
-            biWidth: w as i32,
-            biHeight: -(h as i32),
-            biPlanes: 1,
-            biBitCount: 32,
-            biCompression: BI_RGB,
-            biSizeImage: 0,
-            biXPelsPerMeter: 0,
-            biYPelsPerMeter: 0,
-            biClrUsed: 0,
-            biClrImportant: 0,
-        };
+        let bmi = super::top_down_bmi(w, h);
 
         let mut bits: *mut c_void = ptr::null_mut();
         let bmp = CreateDIBSection(dc, &bmi, DIB_RGB_COLORS, &mut bits, ptr::null_mut(), 0);

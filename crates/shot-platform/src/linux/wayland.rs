@@ -56,38 +56,7 @@ type WlProxyAddListenerFn =
     unsafe extern "C" fn(*mut c_void, *const *const c_void, *mut c_void) -> c_int;
 type WlProxyDestroyFn = unsafe extern "C" fn(*mut c_void);
 
-#[repr(C)]
-struct WlMessage {
-    name: *const c_char,
-    signature: *const c_char,
-    types: *const *const WlInterface,
-}
-
-#[repr(C)]
-struct WlInterface {
-    name: *const c_char,
-    version: c_int,
-    method_count: c_int,
-    methods: *const WlMessage,
-    event_count: c_int,
-    events: *const WlMessage,
-}
-
-// SAFETY: `WlMessage` and `WlInterface` contain static read-only protocol descriptors.
-unsafe impl Sync for WlMessage {}
-unsafe impl Sync for WlInterface {}
-
-#[repr(transparent)]
-struct SyncIfacePtr(*const WlInterface);
-// SAFETY: Points only to static immutable `WlInterface` protocol descriptors.
-unsafe impl Sync for SyncIfacePtr {}
-
-static NULL_TYPES: [SyncIfacePtr; 4] = [
-    SyncIfacePtr(ptr::null()),
-    SyncIfacePtr(ptr::null()),
-    SyncIfacePtr(ptr::null()),
-    SyncIfacePtr(ptr::null()),
-];
+use super::wl_proto::{SyncIfacePtr, WlInterface, WlMessage, NULL_TYPES};
 
 static WLR_FRAME_METHODS: [WlMessage; 2] = [
     WlMessage {
@@ -636,7 +605,7 @@ unsafe fn convert_shm_to_raw(base: *const u8, f: &FrameState) -> Result<RawImage
     let w = f.width as usize;
     let h = f.height as usize;
     let total = w.checked_mul(h).ok_or(err::ERR_ALLOC_FAILED)?;
-    let mut pixels = vec![0xFF00_0000u32; total].into_boxed_slice();
+    let mut pixels = Vec::with_capacity(total);
     let stride = f.stride as usize;
     let y_invert = (f.flags & WLR_SCREENCOPY_FLAG_Y_INVERT) != 0;
     let swap_rb = matches!(f.format, WL_SHM_FORMAT_ABGR8888 | WL_SHM_FORMAT_XBGR8888);
@@ -645,19 +614,19 @@ unsafe fn convert_shm_to_raw(base: *const u8, f: &FrameState) -> Result<RawImage
     for y in 0..h {
         let src_y = if y_invert { h - 1 - y } else { y };
         let src_row = base.add(src_y * stride).cast::<u32>();
-        let dst_row = &mut pixels[y * w..(y + 1) * w];
         for x in 0..w {
             let px = ptr::read_unaligned(src_row.add(x));
-            dst_row[x] = if swap_rb {
+            pixels.push(if swap_rb {
                 let r = px & 0xFF;
                 let g = (px >> 8) & 0xFF;
                 let b = (px >> 16) & 0xFF;
                 0xFF00_0000 | (r << 16) | (g << 8) | b
             } else {
                 px | 0xFF00_0000
-            };
+            });
         }
     }
+    let pixels = pixels.into_boxed_slice();
 
     Ok(RawImage::new(f.width, f.height, pixels))
 }

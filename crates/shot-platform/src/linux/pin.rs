@@ -3,7 +3,6 @@
 //! - 100% Event-Driven (`poll()` on X11 socket, 0.0% idle CPU).
 //! - Left-drag to move, mouse wheel (buttons 4/5) to zoom, `Esc` or right-click to close.
 
-use alloc::vec;
 use core::ffi::{c_char, c_int, c_long, c_short, c_uint, c_ulong, c_void};
 use core::ptr;
 
@@ -276,17 +275,17 @@ pub fn open_pin_window(img: RawImage, pos: (i32, i32)) -> Result<(), i32> {
         let mut zoom_pct: u32 = 100;
         let mut cur_w = img.width;
         let mut cur_h = img.height;
-        let mut scaled = vec![0u32; (cur_w as usize) * (cur_h as usize)];
-        scaled.copy_from_slice(&img.pixels);
+        // Lazily allocate `scaled` only when zoom != 100% (saves a full duplicate copy at 100%).
+        let mut scaled: Vec<u32> = Vec::new();
 
-        let redraw = |buf: &mut [u32], w: u32, h: u32| {
+        let redraw = |buf: &[u32], w: u32, h: u32| {
             let ximg = x_create_img(
                 dpy,
                 visual,
                 depth as c_uint,
                 ZPIXMAP,
                 0,
-                buf.as_mut_ptr().cast::<c_char>(),
+                buf.as_ptr() as *mut c_char,
                 w,
                 h,
                 32,
@@ -302,7 +301,7 @@ pub fn open_pin_window(img: RawImage, pos: (i32, i32)) -> Result<(), i32> {
             let _ = x_flush(dpy);
         };
 
-        redraw(&mut scaled, cur_w, cur_h);
+        redraw(&img.pixels, cur_w, cur_h);
 
         let mut dragging = false;
         let mut drag_off_x = 0i32;
@@ -315,7 +314,10 @@ pub fn open_pin_window(img: RawImage, pos: (i32, i32)) -> Result<(), i32> {
                 let mut ev: XEvent = core::mem::zeroed();
                 let _ = x_next_ev(dpy, &mut ev);
                 match ev.ev_type {
-                    EV_EXPOSE => redraw(&mut scaled, cur_w, cur_h),
+                    EV_EXPOSE => {
+                        let buf: &[u32] = if zoom_pct == 100 { &img.pixels } else { &scaled };
+                        redraw(buf, cur_w, cur_h);
+                    }
                     EV_BUTTON_PRESS => {
                         let b = ev.button;
                         if b.button == 3 {
@@ -336,18 +338,27 @@ pub fn open_pin_window(img: RawImage, pos: (i32, i32)) -> Result<(), i32> {
                                 cur_w = ((img.width as u64 * zoom_pct as u64) / 100).max(16) as u32;
                                 cur_h =
                                     ((img.height as u64 * zoom_pct as u64) / 100).max(16) as u32;
-                                scaled.resize((cur_w as usize) * (cur_h as usize), 0xFF00_0000);
-                                // Nearest-neighbor integer scaling.
-                                for y in 0..cur_h as usize {
-                                    let sy = (y * img.height as usize) / cur_h as usize;
-                                    for x in 0..cur_w as usize {
-                                        let sx = (x * img.width as usize) / cur_w as usize;
-                                        scaled[y * cur_w as usize + x] =
-                                            img.pixels[sy * img.width as usize + sx];
+                                if zoom_pct == 100 {
+                                    cur_w = img.width;
+                                    cur_h = img.height;
+                                    scaled.clear();
+                                    scaled.shrink_to_fit();
+                                    let _ = x_resize_win(dpy, win, cur_w, cur_h);
+                                    redraw(&img.pixels, cur_w, cur_h);
+                                } else {
+                                    scaled.resize((cur_w as usize) * (cur_h as usize), 0xFF00_0000);
+                                    // Nearest-neighbor integer scaling.
+                                    for y in 0..cur_h as usize {
+                                        let sy = (y * img.height as usize) / cur_h as usize;
+                                        for x in 0..cur_w as usize {
+                                            let sx = (x * img.width as usize) / cur_w as usize;
+                                            scaled[y * cur_w as usize + x] =
+                                                img.pixels[sy * img.width as usize + sx];
+                                        }
                                     }
+                                    let _ = x_resize_win(dpy, win, cur_w, cur_h);
+                                    redraw(&scaled, cur_w, cur_h);
                                 }
-                                let _ = x_resize_win(dpy, win, cur_w, cur_h);
-                                redraw(&mut scaled, cur_w, cur_h);
                             }
                         }
                     }

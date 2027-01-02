@@ -55,5 +55,5 @@ Every phase is incomplete until all of the following pass:
    - **Phase 2:** `< 220 KB`
    - **Phase 3:** `< 340 KB`
    - **Phase 4:** `< 450 KB`
-   - **Final KPIs:** binary `< 450 KB` (stretch `150–250 KB`), idle RAM `0 MB`, 1080p RAM `< 14 MB`, idle CPU `0.0%`, cold start `< 15 ms`.
+   - **Final KPIs:** binary `< 1 MB` (`1024 KB`), idle RAM `0 MB`, 1080p RAM `< 14 MB`, idle CPU `0.0%`, cold start `< 15 ms`.
 

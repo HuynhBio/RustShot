@@ -606,18 +606,17 @@ fn screencast_token_path() -> alloc::string::String {
 }
 
 fn load_screencast_token() -> Option<Vec<u8>> {
-    let raw = std::fs::read(screencast_token_path()).ok()?;
-    let trimmed = raw
+    let mut raw = std::fs::read(screencast_token_path()).ok()?;
+    let end = raw
         .iter()
-        .copied()
-        .take_while(|&b| b != 0 && b != b'\n' && b != b'\r')
-        .collect::<Vec<u8>>();
-    if trimmed.is_empty() {
+        .position(|&b| b == 0 || b == b'\n' || b == b'\r')
+        .unwrap_or(raw.len());
+    if end == 0 {
         return None;
     }
-    let mut nul = trimmed;
-    nul.push(0);
-    Some(nul)
+    raw.truncate(end);
+    raw.push(0);
+    Some(raw)
 }
 
 fn save_screencast_token(token: &[u8]) {
@@ -1546,162 +1545,6 @@ impl Drop for ScreenCastSession {
             }
             self.conn = ptr::null_mut();
         }
-    }
-}
-
-/// Captures a specific screen region silently via compositor D-Bus (`ScreenshotArea`) for
-/// Wayland screen recording on Cinnamon (`iiiibsb`) and GNOME (`iiiibs`), with zero OS dialog.
-pub fn capture_area_silent(region: Rect) -> Result<RawImage, i32> {
-    if region.is_empty() {
-        return Err(err::ERR_INVALID_ARG);
-    }
-    let dbus = DynLib::open_any(&[b"libdbus-1.so.3\0", b"libdbus-1.so\0"])?;
-
-    // SAFETY: Standard `libdbus-1.so.3` C ABI; cleans up message, reply, error, and temp file.
-    unsafe {
-        let err_init: DBusErrorInitFn = dbus.symbol(b"dbus_error_init\0")?;
-        let err_free: DBusErrorFreeFn = dbus.symbol(b"dbus_error_free\0")?;
-        let err_is_set: DBusErrorIsSetFn = dbus.symbol(b"dbus_error_is_set\0")?;
-        let bus_get: DBusBusGetFn = dbus.symbol(b"dbus_bus_get\0")?;
-        let conn_send_block: DBusConnectionSendReplyBlockFn =
-            dbus.symbol(b"dbus_connection_send_with_reply_and_block\0")?;
-        let conn_unref: DBusConnectionUnrefFn = dbus.symbol(b"dbus_connection_unref\0")?;
-        let msg_new_call: DBusMessageNewMethodCallFn =
-            dbus.symbol(b"dbus_message_new_method_call\0")?;
-        let msg_unref: DBusMessageUnrefFn = dbus.symbol(b"dbus_message_unref\0")?;
-        let iter_init_append: DBusMessageIterInitAppendFn =
-            dbus.symbol(b"dbus_message_iter_init_append\0")?;
-        let iter_append_basic: DBusMessageIterAppendBasicFn =
-            dbus.symbol(b"dbus_message_iter_append_basic\0")?;
-        let iter_init: DBusMessageIterInitFn = dbus.symbol(b"dbus_message_iter_init\0")?;
-        let iter_get_type: DBusMessageIterGetArgTypeFn =
-            dbus.symbol(b"dbus_message_iter_get_arg_type\0")?;
-        let iter_get_basic: DBusMessageIterGetBasicFn =
-            dbus.symbol(b"dbus_message_iter_get_basic\0")?;
-        let iter_next: DBusMessageIterNextFn = dbus.symbol(b"dbus_message_iter_next\0")?;
-
-        let mut derr = DBusErrorBuf([0; 8]);
-        err_init(&mut derr);
-        let conn = bus_get(DBUS_BUS_SESSION, &mut derr);
-        if conn.is_null() || err_is_set(&derr) != 0 {
-            err_free(&mut derr);
-            if !conn.is_null() {
-                conn_unref(conn);
-            }
-            return Err(err::ERR_UNSUPPORTED);
-        }
-
-        let tmp_path = b"/tmp/rustshot_wl_rec.png\0";
-        let targets: [(&[u8], &[u8], &[u8], bool); 2] = [
-            (
-                b"org.cinnamon.Screenshot\0",
-                b"/org/cinnamon/Screenshot\0",
-                b"org.cinnamon.Screenshot\0",
-                true,
-            ),
-            (
-                b"org.gnome.Shell.Screenshot\0",
-                b"/org/gnome/Shell/Screenshot\0",
-                b"org.gnome.Shell.Screenshot\0",
-                false,
-            ),
-        ];
-
-        let mut saved_path: Option<Vec<u8>> = None;
-        for &(dest, obj_path, iface, is_cinnamon) in &targets {
-            let msg = msg_new_call(
-                dest.as_ptr().cast::<c_char>(),
-                obj_path.as_ptr().cast::<c_char>(),
-                iface.as_ptr().cast::<c_char>(),
-                b"ScreenshotArea\0".as_ptr().cast::<c_char>(),
-            );
-            if msg.is_null() {
-                continue;
-            }
-            let mut it = DBusIterBuf([0; 16]);
-            iter_init_append(msg, &mut it);
-            let x_v: i32 = region.x;
-            let y_v: i32 = region.y;
-            let w_v: i32 = region.w as i32;
-            let h_v: i32 = region.h as i32;
-            let false_v: u32 = 0;
-            let fname_ptr: *const c_char = tmp_path.as_ptr().cast::<c_char>();
-
-            let _ = iter_append_basic(&mut it, DBUS_TYPE_INT32, (&x_v as *const i32).cast::<c_void>());
-            let _ = iter_append_basic(&mut it, DBUS_TYPE_INT32, (&y_v as *const i32).cast::<c_void>());
-            let _ = iter_append_basic(&mut it, DBUS_TYPE_INT32, (&w_v as *const i32).cast::<c_void>());
-            let _ = iter_append_basic(&mut it, DBUS_TYPE_INT32, (&h_v as *const i32).cast::<c_void>());
-            if is_cinnamon {
-                // Pass `false` for both boolean flags (`iiiibsb`) so Cinnamon's white flash animation
-                // is guaranteed disabled across all Cinnamon versions.
-                let _ = iter_append_basic(
-                    &mut it,
-                    DBUS_TYPE_BOOLEAN,
-                    (&false_v as *const u32).cast::<c_void>(),
-                );
-                let _ = iter_append_basic(
-                    &mut it,
-                    DBUS_TYPE_STRING,
-                    (&fname_ptr as *const *const c_char).cast::<c_void>(),
-                );
-                let _ = iter_append_basic(
-                    &mut it,
-                    DBUS_TYPE_BOOLEAN,
-                    (&false_v as *const u32).cast::<c_void>(),
-                );
-            } else {
-                // GNOME `ScreenshotArea(i x, i y, i w, i h, b flash, s filename)`
-                let _ = iter_append_basic(
-                    &mut it,
-                    DBUS_TYPE_BOOLEAN,
-                    (&false_v as *const u32).cast::<c_void>(),
-                );
-                let _ = iter_append_basic(
-                    &mut it,
-                    DBUS_TYPE_STRING,
-                    (&fname_ptr as *const *const c_char).cast::<c_void>(),
-                );
-            }
-
-            err_init(&mut derr);
-            let reply = conn_send_block(conn, msg, 1500, &mut derr);
-            msg_unref(msg);
-            if reply.is_null() || err_is_set(&derr) != 0 {
-                err_free(&mut derr);
-                if !reply.is_null() {
-                    msg_unref(reply);
-                }
-                continue;
-            }
-
-            let mut rit = DBusIterBuf([0; 16]);
-            if iter_init(reply, &mut rit) != 0 && iter_get_type(&mut rit) == DBUS_TYPE_BOOLEAN {
-                let mut ok_flag: u32 = 0;
-                iter_get_basic(&mut rit, (&mut ok_flag as *mut u32).cast::<c_void>());
-                if ok_flag != 0 {
-                    if iter_next(&mut rit) != 0 && iter_get_type(&mut rit) == DBUS_TYPE_STRING {
-                        let mut p: *const c_char = ptr::null();
-                        iter_get_basic(&mut rit, (&mut p as *mut *const c_char).cast::<c_void>());
-                        let mut v = cstr_bytes(p).to_vec();
-                        v.push(0);
-                        saved_path = Some(v);
-                    } else {
-                        saved_path = Some(tmp_path.to_vec());
-                    }
-                }
-            }
-            msg_unref(reply);
-            if saved_path.is_some() {
-                break;
-            }
-        }
-
-        conn_unref(conn);
-
-        let path_nul = saved_path.ok_or(err::ERR_UNSUPPORTED)?;
-        let data = read_all_file_cstr(&path_nul);
-        let _ = unlink(path_nul.as_ptr().cast::<c_char>());
-        decode_png(&data?)
     }
 }
 

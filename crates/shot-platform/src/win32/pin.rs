@@ -12,8 +12,8 @@ use shot_core::{err, RawImage};
 use windows_sys::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
     BeginPaint, CreateSolidBrush, DeleteObject, EndPaint, FrameRect, InvalidateRect,
-    SetBrushOrgEx, SetStretchBltMode, StretchDIBits, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
-    DIB_RGB_COLORS, HALFTONE, PAINTSTRUCT, SRCCOPY,
+    SetBrushOrgEx, SetStretchBltMode, StretchDIBits, DIB_RGB_COLORS, HALFTONE, PAINTSTRUCT,
+    SRCCOPY,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
@@ -176,20 +176,7 @@ unsafe extern "system" fn pin_wnd_proc(
                 let dst_w = (rc.right - rc.left).max(1);
                 let dst_h = (rc.bottom - rc.top).max(1);
 
-                let mut bmi: BITMAPINFO = core::mem::zeroed();
-                bmi.bmiHeader = BITMAPINFOHEADER {
-                    biSize: core::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                    biWidth: ctx.img.width as i32,
-                    biHeight: -(ctx.img.height as i32),
-                    biPlanes: 1,
-                    biBitCount: 32,
-                    biCompression: BI_RGB,
-                    biSizeImage: 0,
-                    biXPelsPerMeter: 0,
-                    biYPelsPerMeter: 0,
-                    biClrUsed: 0,
-                    biClrImportant: 0,
-                };
+                let bmi = super::top_down_bmi(ctx.img.width, ctx.img.height);
                 SetStretchBltMode(hdc, HALFTONE);
                 SetBrushOrgEx(hdc, 0, 0, ptr::null_mut());
                 StretchDIBits(

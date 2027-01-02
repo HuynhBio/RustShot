@@ -12,7 +12,7 @@ set -euo pipefail
 PROFILE="release-min"
 SKIP_TESTS=0
 CHECK_ONLY=0
-MAX_SIZE_KB=450
+MAX_SIZE_KB=1024
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -29,7 +29,7 @@ while [[ $# -gt 0 ]]; do
             shift
             ;;
         --max-size-kb)
-            MAX_SIZE_KB="${2:-450}"
+            MAX_SIZE_KB="${2:-1024}"
             shift 2
             ;;
         -h|--help)

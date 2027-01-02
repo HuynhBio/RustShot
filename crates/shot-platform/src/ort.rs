@@ -4,7 +4,6 @@
 //! 0 MB idle RAM) and calls the stable `OrtApi` vtable (`ORT_API_VERSION = 17`).
 
 use alloc::string::String;
-use alloc::vec;
 use alloc::vec::Vec;
 use core::ffi::{c_char, c_int, c_void};
 use core::ptr;
@@ -216,36 +215,18 @@ impl Drop for OrtLibHandle {
     }
 }
 
-/// RAII wrapper around an ONNX Runtime CPU session (dynamically loaded, zero static deps).
-pub struct OrtSessionRunner {
+/// Shared RAII handle to the dynamically loaded ONNX Runtime library and `OrtEnv`.
+/// Reused across detection + recognition sessions during a single OCR call, then dropped immediately.
+pub struct OrtRuntime {
     _lib: OrtLibHandle,
     api: *const *const c_void,
     env: *mut c_void,
-    opts: *mut c_void,
-    session: *mut c_void,
-    mem_info: *mut c_void,
-    input_name_c: Vec<u8>,
-    output_name_c: Vec<u8>,
-    input_elem_type: c_int,
-    input_dims: Vec<i64>,
 }
 
-impl Drop for OrtSessionRunner {
+impl Drop for OrtRuntime {
     fn drop(&mut self) {
-        // SAFETY: Every pointer was created by `self.api` and released in reverse order.
+        // SAFETY: `self.env` was created by `self.api`.
         unsafe {
-            if !self.mem_info.is_null() {
-                let rel: FnRelease = slot(self.api, SLOT_RELEASE_MEMORY_INFO);
-                rel(self.mem_info);
-            }
-            if !self.session.is_null() {
-                let rel: FnRelease = slot(self.api, SLOT_RELEASE_SESSION);
-                rel(self.session);
-            }
-            if !self.opts.is_null() {
-                let rel: FnRelease = slot(self.api, SLOT_RELEASE_SESSION_OPTIONS);
-                rel(self.opts);
-            }
             if !self.env.is_null() {
                 let rel: FnRelease = slot(self.api, SLOT_RELEASE_ENV);
                 rel(self.env);
@@ -254,10 +235,9 @@ impl Drop for OrtSessionRunner {
     }
 }
 
-impl OrtSessionRunner {
-    /// Dynamically loads `ort_lib_path`, opens `model_path` on CPU (`1..=4` threads, arena off),
-    /// and queries the model's primary input & output tensor names.
-    pub fn load(ort_lib_path: &str, model_path: &str, threads: u32) -> Result<Self, i32> {
+impl OrtRuntime {
+    /// Dynamically loads `ort_lib_path` and creates one shared `OrtEnv`.
+    pub fn open(ort_lib_path: &str) -> Result<Self, i32> {
         let lib = OrtLibHandle::open(ort_lib_path)?;
         // SAFETY: `api` is validated non-null from `OrtGetApiBase()->GetApi(ORT_API_VERSION)`.
         unsafe {
@@ -274,20 +254,26 @@ impl OrtSessionRunner {
             let create_env: FnCreateEnv = slot(api, SLOT_CREATE_ENV);
             check_status(
                 api,
-                create_env(
-                    ORT_LOGGING_LEVEL_ERROR,
-                    c"RustShot".as_ptr(),
-                    &mut env,
-                ),
+                create_env(ORT_LOGGING_LEVEL_ERROR, c"RustShot".as_ptr(), &mut env),
             )?;
 
+            Ok(Self {
+                _lib: lib,
+                api,
+                env,
+            })
+        }
+    }
+
+    /// Opens `model_path` on CPU (`1..=4` threads, arena off) sharing this runtime's library & `OrtEnv`.
+    pub fn create_session(&self, model_path: &str, threads: u32) -> Result<OrtSession<'_>, i32> {
+        let api = self.api;
+        let env = self.env;
+        // SAFETY: `self.api` and `self.env` outlive the returned `OrtSession<'_>`.
+        unsafe {
             let mut opts: *mut c_void = ptr::null_mut();
             let create_opts: FnCreateSessionOptions = slot(api, SLOT_CREATE_SESSION_OPTIONS);
-            if let Err(e) = check_status(api, create_opts(&mut opts)) {
-                let rel: FnRelease = slot(api, SLOT_RELEASE_ENV);
-                rel(env);
-                return Err(e);
-            }
+            check_status(api, create_opts(&mut opts))?;
 
             // Configure CPU execution: disable persistent arena (frees RAM right away) + cap threads.
             let disable_arena: FnDisableCpuMemArena = slot(api, SLOT_DISABLE_CPU_MEM_ARENA);
@@ -302,7 +288,8 @@ impl OrtSessionRunner {
             let create_sess: FnCreateSession = slot(api, SLOT_CREATE_SESSION);
             #[cfg(windows)]
             let model_path_os: Vec<u16> = {
-                let mut wide: Vec<u16> = model_path.encode_utf16().collect();
+                let mut wide = Vec::with_capacity(model_path.len() + 1);
+                wide.extend(model_path.encode_utf16());
                 wide.push(0);
                 wide
             };
@@ -344,9 +331,7 @@ impl OrtSessionRunner {
             }
             if last_err != 0 || session.is_null() {
                 let rel_o: FnRelease = slot(api, SLOT_RELEASE_SESSION_OPTIONS);
-                let rel_e: FnRelease = slot(api, SLOT_RELEASE_ENV);
                 rel_o(opts);
-                rel_e(env);
                 return Err(last_err);
             }
 
@@ -358,93 +343,102 @@ impl OrtSessionRunner {
             ) {
                 let rel_s: FnRelease = slot(api, SLOT_RELEASE_SESSION);
                 let rel_o: FnRelease = slot(api, SLOT_RELEASE_SESSION_OPTIONS);
-                let rel_e: FnRelease = slot(api, SLOT_RELEASE_ENV);
                 rel_s(session);
                 rel_o(opts);
-                rel_e(env);
                 return Err(e);
             }
 
-            let mut runner = Self {
-                _lib: lib,
-                api,
-                env,
+            let mut sess = OrtSession {
+                rt: self,
                 opts,
                 session,
                 mem_info,
                 input_name_c: Vec::new(),
                 output_name_c: Vec::new(),
                 input_elem_type: ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT,
-                input_dims: Vec::new(),
             };
-            runner.input_name_c = runner.query_io_name(true)?;
-            runner.output_name_c = runner.query_io_name(false)?;
-            runner.query_input_type_and_shape();
-            Ok(runner)
+            sess.input_name_c = sess.query_io_name(true)?;
+            sess.output_name_c = sess.query_io_name(false)?;
+            sess.query_input_elem_type();
+            Ok(sess)
         }
     }
+}
 
-    /// Returns fixed `(width, height)` required by the model's primary NCHW input tensor,
-    /// or `None` when spatial dimensions are dynamic (`<= 0`).
-    #[must_use]
-    pub fn input_fixed_wh(&self) -> Option<(u32, u32)> {
-        if self.input_dims.len() == 4 && self.input_dims[2] > 0 && self.input_dims[3] > 0 {
-            Some((self.input_dims[3] as u32, self.input_dims[2] as u32))
-        } else {
-            None
+/// RAII wrapper around an ONNX Runtime CPU session borrowing a shared `OrtRuntime`.
+pub struct OrtSession<'a> {
+    rt: &'a OrtRuntime,
+    opts: *mut c_void,
+    session: *mut c_void,
+    mem_info: *mut c_void,
+    input_name_c: Vec<u8>,
+    output_name_c: Vec<u8>,
+    input_elem_type: c_int,
+}
+
+impl Drop for OrtSession<'_> {
+    fn drop(&mut self) {
+        let api = self.rt.api;
+        // SAFETY: Every pointer was created by `api` and released in reverse order.
+        unsafe {
+            if !self.mem_info.is_null() {
+                let rel: FnRelease = slot(api, SLOT_RELEASE_MEMORY_INFO);
+                rel(self.mem_info);
+            }
+            if !self.session.is_null() {
+                let rel: FnRelease = slot(api, SLOT_RELEASE_SESSION);
+                rel(self.session);
+            }
+            if !self.opts.is_null() {
+                let rel: FnRelease = slot(api, SLOT_RELEASE_SESSION_OPTIONS);
+                rel(self.opts);
+            }
         }
     }
+}
 
-    unsafe fn query_input_type_and_shape(&mut self) {
+impl OrtSession<'_> {
+    unsafe fn query_input_elem_type(&mut self) {
+        let api = self.rt.api;
         let mut type_info: *mut c_void = ptr::null_mut();
-        let get_ti: FnSessionGetInputTypeInfo = slot(self.api, SLOT_SESSION_GET_INPUT_TYPE_INFO);
-        if check_status(self.api, get_ti(self.session, 0, &mut type_info)).is_err()
+        let get_ti: FnSessionGetInputTypeInfo = slot(api, SLOT_SESSION_GET_INPUT_TYPE_INFO);
+        if check_status(api, get_ti(self.session, 0, &mut type_info)).is_err()
             || type_info.is_null()
         {
             return;
         }
         let mut tensor_info: *const c_void = ptr::null();
         let cast_ti: FnCastTypeInfoToTensorInfo =
-            slot(self.api, SLOT_CAST_TYPE_INFO_TO_TENSOR_INFO);
-        if check_status(self.api, cast_ti(type_info, &mut tensor_info)).is_ok()
+            slot(api, SLOT_CAST_TYPE_INFO_TO_TENSOR_INFO);
+        if check_status(api, cast_ti(type_info, &mut tensor_info)).is_ok()
             && !tensor_info.is_null()
         {
             let mut elem_type: c_int = ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT;
-            let get_et: FnGetTensorElementType = slot(self.api, SLOT_GET_TENSOR_ELEMENT_TYPE);
-            if check_status(self.api, get_et(tensor_info, &mut elem_type)).is_ok() {
+            let get_et: FnGetTensorElementType = slot(api, SLOT_GET_TENSOR_ELEMENT_TYPE);
+            if check_status(api, get_et(tensor_info, &mut elem_type)).is_ok() {
                 self.input_elem_type = elem_type;
             }
-            let mut ndims: usize = 0;
-            let get_ndims: FnGetDimensionsCount = slot(self.api, SLOT_GET_DIMENSIONS_COUNT);
-            if check_status(self.api, get_ndims(tensor_info, &mut ndims)).is_ok() && ndims > 0 {
-                let mut dims = vec![0i64; ndims.min(8)];
-                let get_dims: FnGetDimensions = slot(self.api, SLOT_GET_DIMENSIONS);
-                if check_status(self.api, get_dims(tensor_info, dims.as_mut_ptr(), dims.len()))
-                    .is_ok()
-                {
-                    self.input_dims = dims;
-                }
-            }
         }
-        let rel_ti: FnRelease = slot(self.api, SLOT_RELEASE_TYPE_INFO);
+        let rel_ti: FnRelease = slot(api, SLOT_RELEASE_TYPE_INFO);
         rel_ti(type_info);
     }
 
     unsafe fn query_io_name(&self, is_input: bool) -> Result<Vec<u8>, i32> {
+        let api = self.rt.api;
         let mut alloc_ptr: *mut c_void = ptr::null_mut();
-        let get_alloc: FnGetAllocatorDefault = slot(self.api, SLOT_GET_ALLOCATOR_DEFAULT);
-        check_status(self.api, get_alloc(&mut alloc_ptr))?;
+        let get_alloc: FnGetAllocatorDefault = slot(api, SLOT_GET_ALLOCATOR_DEFAULT);
+        check_status(api, get_alloc(&mut alloc_ptr))?;
 
         let mut name_ptr: *mut c_char = ptr::null_mut();
         let get_name: FnSessionGetIoName = slot(
-            self.api,
+            api,
             if is_input {
                 SLOT_SESSION_GET_INPUT_NAME
             } else {
                 SLOT_SESSION_GET_OUTPUT_NAME
             },
         );
-        check_status(self.api, get_name(self.session, 0, alloc_ptr, &mut name_ptr))?;
+        check_status(api, get_name(self.session, 0, alloc_ptr, &mut name_ptr))?;
         if name_ptr.is_null() {
             return Err(err::ERR_ENCODE_FAILED);
         }
@@ -457,20 +451,23 @@ impl OrtSessionRunner {
         out.extend_from_slice(core::slice::from_raw_parts(name_ptr.cast::<u8>(), len));
         out.push(0);
 
-        let free_fn: FnAllocatorFree = slot(self.api, SLOT_ALLOCATOR_FREE);
-        let _ = check_status(self.api, free_fn(alloc_ptr, name_ptr.cast::<c_void>()));
+        let free_fn: FnAllocatorFree = slot(api, SLOT_ALLOCATOR_FREE);
+        let _ = check_status(api, free_fn(alloc_ptr, name_ptr.cast::<c_void>()));
         Ok(out)
     }
 
-    /// Runs a single input tensor (auto-converting to `f16` if required by the model) and returns
-    /// `(output_shape, output_f32_data)` (auto-converting `f16` / `u8` / `f64` outputs to `f32`).
-    pub fn run_f32_1in_1out(
+    /// Runs a single input tensor (auto-converting to `f16` if required) and passes the borrowed
+    /// `(output_dims, &[f32])` directly to `consumer` before releasing the ORT output tensor —
+    /// zero `.to_vec()` copy on `f32` outputs and zero heap allocation for output dimensions.
+    pub fn run_f32_1in_1out_with<R>(
         &mut self,
         shape: &[i64],
         data: &mut [f32],
-    ) -> Result<(Vec<i64>, Vec<f32>), i32> {
+        consumer: impl FnOnce(&[i64], &[f32]) -> R,
+    ) -> Result<R, i32> {
+        let api = self.rt.api;
         // SAFETY: Input tensor wraps `data` (or `in_f16`) for the duration of `Run`;
-        // output tensor element type is inspected before reading and released before return.
+        // output tensor is borrowed only inside `consumer` and released before return.
         unsafe {
             let mut in_f16: Vec<u16> = Vec::new();
             let (in_ptr, in_bytes, in_dtype) =
@@ -493,9 +490,9 @@ impl OrtSessionRunner {
                 };
 
             let mut in_val: *mut c_void = ptr::null_mut();
-            let create_tensor: FnCreateTensorWithData = slot(self.api, SLOT_CREATE_TENSOR_WITH_DATA);
+            let create_tensor: FnCreateTensorWithData = slot(api, SLOT_CREATE_TENSOR_WITH_DATA);
             check_status(
-                self.api,
+                api,
                 create_tensor(
                     self.mem_info,
                     in_ptr,
@@ -512,9 +509,9 @@ impl OrtSessionRunner {
             let out_names = [self.output_name_c.as_ptr().cast::<c_char>()];
             let mut out_vals: [*mut c_void; 1] = [ptr::null_mut()];
 
-            let run_fn: FnRun = slot(self.api, SLOT_RUN);
+            let run_fn: FnRun = slot(api, SLOT_RUN);
             let run_res = check_status(
-                self.api,
+                api,
                 run_fn(
                     self.session,
                     ptr::null_mut(),
@@ -526,7 +523,7 @@ impl OrtSessionRunner {
                     out_vals.as_mut_ptr(),
                 ),
             );
-            let rel_val: FnRelease = slot(self.api, SLOT_RELEASE_VALUE);
+            let rel_val: FnRelease = slot(api, SLOT_RELEASE_VALUE);
             rel_val(in_val);
             drop(in_f16);
             if let Err(e) = run_res {
@@ -542,52 +539,55 @@ impl OrtSessionRunner {
             }
 
             let mut info: *mut c_void = ptr::null_mut();
-            let get_info: FnGetTensorTypeAndShape =
-                slot(self.api, SLOT_GET_TENSOR_TYPE_AND_SHAPE);
-            if let Err(e) = check_status(self.api, get_info(out_val, &mut info)) {
+            let get_info: FnGetTensorTypeAndShape = slot(api, SLOT_GET_TENSOR_TYPE_AND_SHAPE);
+            if let Err(e) = check_status(api, get_info(out_val, &mut info)) {
                 rel_val(out_val);
                 return Err(e);
             }
 
             let mut out_elem_type: c_int = ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT;
-            let get_et: FnGetTensorElementType = slot(self.api, SLOT_GET_TENSOR_ELEMENT_TYPE);
-            let et_res = check_status(self.api, get_et(info, &mut out_elem_type));
+            let get_et: FnGetTensorElementType = slot(api, SLOT_GET_TENSOR_ELEMENT_TYPE);
+            let et_res = check_status(api, get_et(info, &mut out_elem_type));
 
             let mut ndims: usize = 0;
-            let get_ndims: FnGetDimensionsCount = slot(self.api, SLOT_GET_DIMENSIONS_COUNT);
+            let get_ndims: FnGetDimensionsCount = slot(api, SLOT_GET_DIMENSIONS_COUNT);
             let ndims_res = if et_res.is_ok() {
-                check_status(self.api, get_ndims(info, &mut ndims))
+                check_status(api, get_ndims(info, &mut ndims))
             } else {
                 et_res
             };
-            let mut dims = vec![0i64; ndims.min(8)];
-            let dims_res = if ndims_res.is_ok() && !dims.is_empty() {
-                let get_dims: FnGetDimensions = slot(self.api, SLOT_GET_DIMENSIONS);
-                check_status(self.api, get_dims(info, dims.as_mut_ptr(), dims.len()))
+            let mut dims_buf = [0i64; 8];
+            let nd = ndims.min(8);
+            let dims_res = if ndims_res.is_ok() && nd > 0 {
+                let get_dims: FnGetDimensions = slot(api, SLOT_GET_DIMENSIONS);
+                check_status(api, get_dims(info, dims_buf.as_mut_ptr(), nd))
             } else {
                 ndims_res
             };
-            let rel_info: FnRelease = slot(self.api, SLOT_RELEASE_TENSOR_TYPE_AND_SHAPE_INFO);
+            let rel_info: FnRelease = slot(api, SLOT_RELEASE_TENSOR_TYPE_AND_SHAPE_INFO);
             rel_info(info);
             if let Err(e) = dims_res {
                 rel_val(out_val);
                 return Err(e);
             }
 
+            let dims = &dims_buf[..nd];
             let mut elem_count = 1usize;
-            for &d in &dims {
+            for &d in dims {
                 if d <= 0 {
                     rel_val(out_val);
                     return Err(err::ERR_ENCODE_FAILED);
                 }
-                elem_count = elem_count
-                    .checked_mul(d as usize)
-                    .ok_or(err::ERR_ALLOC_FAILED)?;
+                let Some(next) = elem_count.checked_mul(d as usize) else {
+                    rel_val(out_val);
+                    return Err(err::ERR_ALLOC_FAILED);
+                };
+                elem_count = next;
             }
 
             let mut raw_ptr: *mut c_void = ptr::null_mut();
-            let get_data: FnGetTensorMutableData = slot(self.api, SLOT_GET_TENSOR_MUTABLE_DATA);
-            if let Err(e) = check_status(self.api, get_data(out_val, &mut raw_ptr)) {
+            let get_data: FnGetTensorMutableData = slot(api, SLOT_GET_TENSOR_MUTABLE_DATA);
+            if let Err(e) = check_status(api, get_data(out_val, &mut raw_ptr)) {
                 rel_val(out_val);
                 return Err(e);
             }
@@ -596,9 +596,10 @@ impl OrtSessionRunner {
                 return Err(err::ERR_ENCODE_FAILED);
             }
 
-            let out_vec = match out_elem_type {
+            let out = match out_elem_type {
                 ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT => {
-                    core::slice::from_raw_parts(raw_ptr.cast::<f32>(), elem_count).to_vec()
+                    let slice = core::slice::from_raw_parts(raw_ptr.cast::<f32>(), elem_count);
+                    Ok(consumer(dims, slice))
                 }
                 ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16 => {
                     let src = core::slice::from_raw_parts(raw_ptr.cast::<u16>(), elem_count);
@@ -606,7 +607,7 @@ impl OrtSessionRunner {
                     for &h in src {
                         v.push(shot_core::ai::f16_to_f32(h));
                     }
-                    v
+                    Ok(consumer(dims, &v))
                 }
                 ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8 => {
                     let src = core::slice::from_raw_parts(raw_ptr.cast::<u8>(), elem_count);
@@ -614,7 +615,7 @@ impl OrtSessionRunner {
                     for &b in src {
                         v.push((b as f32) * (1.0 / 255.0));
                     }
-                    v
+                    Ok(consumer(dims, &v))
                 }
                 ONNX_TENSOR_ELEMENT_DATA_TYPE_DOUBLE => {
                     let src = core::slice::from_raw_parts(raw_ptr.cast::<f64>(), elem_count);
@@ -622,15 +623,12 @@ impl OrtSessionRunner {
                     for &d in src {
                         v.push(d as f32);
                     }
-                    v
+                    Ok(consumer(dims, &v))
                 }
-                _ => {
-                    rel_val(out_val);
-                    return Err(err::ERR_UNSUPPORTED);
-                }
+                _ => Err(err::ERR_UNSUPPORTED),
             };
             rel_val(out_val);
-            Ok((dims, out_vec))
+            out
         }
     }
 }
@@ -669,11 +667,7 @@ mod tests {
 
     #[test]
     fn missing_ort_library_returns_clean_error_without_panic() {
-        let res = OrtSessionRunner::load(
-            "nonexistent_onnxruntime_path_12345.dll",
-            "nonexistent_model.onnx",
-            2,
-        );
+        let res = OrtRuntime::open("nonexistent_onnxruntime_path_12345.dll");
         assert_eq!(res.err(), Some(err::ERR_LIBRARY_LOAD));
     }
 }

@@ -26,7 +26,7 @@ use super::dl::DynLib;
 use super::io::{monotonic_micros, write_file_bytes};
 use super::portal::ScreenCastSession;
 use super::wayland;
-use super::x11::capture_region;
+use super::x11::{capture_region, X11RegionCapturer};
 
 const POLLIN: c_short = 0x0001;
 const ZPIXMAP: c_int = 2;
@@ -210,9 +210,112 @@ impl PipeWireFrameReader {
     pub(super) fn try_open(region: Rect, canvas: Rect) -> Option<Self> {
         let session = ScreenCastSession::open_area(region).ok()?;
         let area_cropped = session.area_cropped;
+
+        // Build all argument strings and `argv` BEFORE `fork()` so the forked child performs
+        // strictly async-signal-safe syscalls (zero heap allocations after `fork()`).
+        let mut nb = [0u8; 20];
+        let mut path_arg = String::from("path=");
+        if let Ok(s) = core::str::from_utf8(format_u64(session.node_id as u64, &mut nb)) {
+            path_arg.push_str(s);
+        }
+        path_arg.push('\0');
+
+        // Normalize the full monitor stream to exact `canvas` dimensions BEFORE `videocrop`
+        // so HiDPI logical/physical scaling mismatches (e.g. KDE Plasma 6 Wayland) never
+        // shift or stretch the cropped region!
+        let canvas_w = canvas.w.max((region.x.max(0) as u32) + region.w);
+        let canvas_h = canvas.h.max((region.y.max(0) as u32) + region.h);
+
+        let mut full_caps = String::from("video/x-raw,format=BGRA,width=");
+        if let Ok(s) = core::str::from_utf8(format_u64(canvas_w as u64, &mut nb)) {
+            full_caps.push_str(s);
+        }
+        full_caps.push_str(",height=");
+        if let Ok(s) = core::str::from_utf8(format_u64(canvas_h as u64, &mut nb)) {
+            full_caps.push_str(s);
+        }
+        full_caps.push('\0');
+
+        let mut out_caps = String::from("video/x-raw,format=BGRA,width=");
+        if let Ok(s) = core::str::from_utf8(format_u64(region.w as u64, &mut nb)) {
+            out_caps.push_str(s);
+        }
+        out_caps.push_str(",height=");
+        if let Ok(s) = core::str::from_utf8(format_u64(region.h as u64, &mut nb)) {
+            out_caps.push_str(s);
+        }
+        out_caps.push('\0');
+
+        let left = region.x.max(0) as u64;
+        let top = region.y.max(0) as u64;
+        let right = (canvas_w as i32 - region.x - region.w as i32).max(0) as u64;
+        let bottom = (canvas_h as i32 - region.y - region.h as i32).max(0) as u64;
+
+        let mut l_arg = String::from("left=");
+        if let Ok(s) = core::str::from_utf8(format_u64(left, &mut nb)) { l_arg.push_str(s); }
+        l_arg.push('\0');
+        let mut t_arg = String::from("top=");
+        if let Ok(s) = core::str::from_utf8(format_u64(top, &mut nb)) { t_arg.push_str(s); }
+        t_arg.push('\0');
+        let mut r_arg = String::from("right=");
+        if let Ok(s) = core::str::from_utf8(format_u64(right, &mut nb)) { r_arg.push_str(s); }
+        r_arg.push('\0');
+        let mut b_arg = String::from("bottom=");
+        if let Ok(s) = core::str::from_utf8(format_u64(bottom, &mut nb)) { b_arg.push_str(s); }
+        b_arg.push('\0');
+
+        let mut fd_arg = String::from("fd=");
+        if session.pw_fd >= 0 {
+            if let Ok(s) = core::str::from_utf8(format_u64(session.pw_fd as u64, &mut nb)) {
+                fd_arg.push_str(s);
+            }
+            fd_arg.push('\0');
+        }
+
+        let mut argv: alloc::vec::Vec<*const c_char> = alloc::vec::Vec::with_capacity(36);
+        let mut push = |s: &[u8]| argv.push(s.as_ptr().cast::<c_char>());
+        push(b"gst-launch-1.0\0");
+        push(b"-q\0");
+        push(b"pipewiresrc\0");
+        if session.pw_fd >= 0 {
+            push(fd_arg.as_bytes());
+        }
+        push(path_arg.as_bytes());
+        push(b"do-timestamp=true\0");
+        push(b"always-copy=true\0");
+        push(b"keepalive-time=33\0");
+        // Force CPU-readable system-memory buffers (avoids black DMABuf frames on VMs/virtio-gpu).
+        push(b"!\0");
+        push(b"video/x-raw\0");
+        push(b"!\0");
+        push(b"videoconvert\0");
+        if area_cropped {
+            push(b"!\0");
+            push(b"videoscale\0");
+            push(b"!\0");
+            push(out_caps.as_bytes());
+        } else {
+            push(b"!\0");
+            push(b"videoscale\0");
+            push(b"!\0");
+            push(full_caps.as_bytes());
+            if left > 0 || top > 0 || right > 0 || bottom > 0 {
+                push(b"!\0");
+                push(b"videocrop\0");
+                push(l_arg.as_bytes());
+                push(t_arg.as_bytes());
+                push(r_arg.as_bytes());
+                push(b_arg.as_bytes());
+            }
+        }
+        push(b"!\0");
+        push(b"fdsink\0");
+        push(b"fd=1\0");
+        argv.push(ptr::null());
+
         let mut fds = [0 as c_int; 2];
         // SAFETY: Spawns `gst-launch-1.0 -q pipewiresrc ... ! fdsink fd=1`
-        // reading raw BGRA frames non-blockingly over stdout pipe.
+        // with strictly async-signal-safe syscalls between `fork()` and `execvp()`.
         unsafe {
             if pipe(fds.as_mut_ptr()) != 0 {
                 return None;
@@ -228,109 +331,10 @@ impl PipeWireFrameReader {
                 let _ = close(fds[0]);
                 let _ = dup2(fds[1], 1);
                 let _ = close(fds[1]);
-
-                let mut nb = [0u8; 20];
-                let mut path_arg = String::from("path=");
-                if let Ok(s) = core::str::from_utf8(format_u64(session.node_id as u64, &mut nb)) {
-                    path_arg.push_str(s);
-                }
-                path_arg.push('\0');
-
-                // Normalize the full monitor stream to exact `canvas` dimensions BEFORE `videocrop`
-                // so HiDPI logical/physical scaling mismatches (e.g. KDE Plasma 6 Wayland) never
-                // shift or stretch the cropped region!
-                let canvas_w = canvas.w.max((region.x.max(0) as u32) + region.w);
-                let canvas_h = canvas.h.max((region.y.max(0) as u32) + region.h);
-
-                let mut full_caps = String::from("video/x-raw,format=BGRA,width=");
-                if let Ok(s) = core::str::from_utf8(format_u64(canvas_w as u64, &mut nb)) {
-                    full_caps.push_str(s);
-                }
-                full_caps.push_str(",height=");
-                if let Ok(s) = core::str::from_utf8(format_u64(canvas_h as u64, &mut nb)) {
-                    full_caps.push_str(s);
-                }
-                full_caps.push('\0');
-
-                let mut out_caps = String::from("video/x-raw,format=BGRA,width=");
-                if let Ok(s) = core::str::from_utf8(format_u64(region.w as u64, &mut nb)) {
-                    out_caps.push_str(s);
-                }
-                out_caps.push_str(",height=");
-                if let Ok(s) = core::str::from_utf8(format_u64(region.h as u64, &mut nb)) {
-                    out_caps.push_str(s);
-                }
-                out_caps.push('\0');
-
-                let left = region.x.max(0) as u64;
-                let top = region.y.max(0) as u64;
-                let right = (canvas_w as i32 - region.x - region.w as i32).max(0) as u64;
-                let bottom = (canvas_h as i32 - region.y - region.h as i32).max(0) as u64;
-
-                let mut l_arg = String::from("left=");
-                if let Ok(s) = core::str::from_utf8(format_u64(left, &mut nb)) { l_arg.push_str(s); }
-                l_arg.push('\0');
-                let mut t_arg = String::from("top=");
-                if let Ok(s) = core::str::from_utf8(format_u64(top, &mut nb)) { t_arg.push_str(s); }
-                t_arg.push('\0');
-                let mut r_arg = String::from("right=");
-                if let Ok(s) = core::str::from_utf8(format_u64(right, &mut nb)) { r_arg.push_str(s); }
-                r_arg.push('\0');
-                let mut b_arg = String::from("bottom=");
-                if let Ok(s) = core::str::from_utf8(format_u64(bottom, &mut nb)) { b_arg.push_str(s); }
-                b_arg.push('\0');
-
-                let mut fd_arg = String::from("fd=");
                 if session.pw_fd >= 0 {
                     // Clear FD_CLOEXEC so `gst-launch-1.0` inherits the authorized PipeWire FD.
                     let _ = fcntl(session.pw_fd, F_SETFD, 0);
-                    if let Ok(s) = core::str::from_utf8(format_u64(session.pw_fd as u64, &mut nb)) {
-                        fd_arg.push_str(s);
-                    }
-                    fd_arg.push('\0');
                 }
-
-                let mut argv: alloc::vec::Vec<*const c_char> = alloc::vec::Vec::with_capacity(36);
-                let mut push = |s: &[u8]| argv.push(s.as_ptr().cast::<c_char>());
-                push(b"gst-launch-1.0\0");
-                push(b"-q\0");
-                push(b"pipewiresrc\0");
-                if session.pw_fd >= 0 {
-                    push(fd_arg.as_bytes());
-                }
-                push(path_arg.as_bytes());
-                push(b"do-timestamp=true\0");
-                push(b"always-copy=true\0");
-                push(b"keepalive-time=33\0");
-                // Force CPU-readable system-memory buffers (avoids black DMABuf frames on VMs/virtio-gpu).
-                push(b"!\0");
-                push(b"video/x-raw\0");
-                push(b"!\0");
-                push(b"videoconvert\0");
-                if area_cropped {
-                    push(b"!\0");
-                    push(b"videoscale\0");
-                    push(b"!\0");
-                    push(out_caps.as_bytes());
-                } else {
-                    push(b"!\0");
-                    push(b"videoscale\0");
-                    push(b"!\0");
-                    push(full_caps.as_bytes());
-                    if left > 0 || top > 0 || right > 0 || bottom > 0 {
-                        push(b"!\0");
-                        push(b"videocrop\0");
-                        push(l_arg.as_bytes());
-                        push(t_arg.as_bytes());
-                        push(r_arg.as_bytes());
-                        push(b_arg.as_bytes());
-                    }
-                }
-                push(b"!\0");
-                push(b"fdsink\0");
-                push(b"fd=1\0");
-                argv.push(ptr::null());
-
                 execvp(b"gst-launch-1.0\0".as_ptr().cast::<c_char>(), argv.as_ptr());
                 _exit(127);
             }
@@ -577,9 +581,81 @@ impl FfmpegPipe {
         want_sys_audio: bool,
         want_mic: bool,
     ) -> Option<Self> {
+        // Construct all argument strings and `argv` BEFORE `fork()` (async-signal-safe child).
+        let mut sb = [0u8; 20];
+        let mut size_arg = String::with_capacity(16);
+        if let Ok(sw) = core::str::from_utf8(format_u64(w as u64, &mut sb)) {
+            size_arg.push_str(sw);
+        }
+        size_arg.push('x');
+        if let Ok(sh) = core::str::from_utf8(format_u64(h as u64, &mut sb)) {
+            size_arg.push_str(sh);
+        }
+        size_arg.push('\0');
+
+        let mut fps_arg = String::with_capacity(8);
+        if let Ok(sf) = core::str::from_utf8(format_u64(fps as u64, &mut sb)) {
+            fps_arg.push_str(sf);
+        }
+        fps_arg.push('\0');
+
+        let mut out_arg = String::with_capacity(path.len() + 1);
+        out_arg.push_str(&path);
+        out_arg.push('\0');
+
+        let mut argv: alloc::vec::Vec<*const c_char> = alloc::vec::Vec::with_capacity(44);
+        let mut push = |s: &[u8]| argv.push(s.as_ptr().cast::<c_char>());
+        push(b"ffmpeg\0");
+        push(b"-y\0");
+        push(b"-loglevel\0");
+        push(b"error\0");
+        // Input 0: raw BGRA video frames
+        push(b"-f\0");
+        push(b"rawvideo\0");
+        push(b"-pix_fmt\0");
+        push(b"bgra\0");
+        push(b"-s\0");
+        push(size_arg.as_bytes());
+        push(b"-r\0");
+        push(fps_arg.as_bytes());
+        push(b"-i\0");
+        push(b"pipe:0\0");
+        // Input 1: live-mixed 48 kHz stereo PCM audio (allows mid-recording mute/unmute!)
+        push(b"-f\0");
+        push(b"s16le\0");
+        push(b"-ar\0");
+        push(b"48000\0");
+        push(b"-ac\0");
+        push(b"2\0");
+        push(b"-i\0");
+        push(b"pipe:3\0");
+
+        push(b"-map\0");
+        push(b"0:v\0");
+        push(b"-map\0");
+        push(b"1:a\0");
+        push(b"-c:v\0");
+        push(b"libx264\0");
+        push(b"-preset\0");
+        push(b"ultrafast\0");
+        push(b"-tune\0");
+        push(b"zerolatency\0");
+        push(b"-pix_fmt\0");
+        push(b"yuv420p\0");
+        push(b"-c:a\0");
+        push(b"aac\0");
+        push(b"-b:a\0");
+        push(b"128k\0");
+        push(b"-movflags\0");
+        push(b"+faststart\0");
+        push(b"-shortest\0");
+        push(out_arg.as_bytes());
+        argv.push(ptr::null());
+
         let mut fds = [0 as c_int; 2];
         let mut afds = [0 as c_int; 2];
-        // SAFETY: Dual POSIX pipes (video `pipe:0`, stereo 48kHz PCM `pipe:3`) to `ffmpeg`.
+        // SAFETY: Dual POSIX pipes (video `pipe:0`, stereo 48kHz PCM `pipe:3`) to `ffmpeg`;
+        // strictly async-signal-safe syscalls between `fork()` and `execvp()`.
         unsafe {
             let _ = signal(SIGPIPE, SIG_IGN);
             if pipe(fds.as_mut_ptr()) != 0 {
@@ -608,77 +684,6 @@ impl FfmpegPipe {
                 if afds[0] != 3 {
                     let _ = close(afds[0]);
                 }
-
-                let mut sb = [0u8; 20];
-                let mut size_arg = String::with_capacity(16);
-                if let Ok(sw) = core::str::from_utf8(format_u64(w as u64, &mut sb)) {
-                    size_arg.push_str(sw);
-                }
-                size_arg.push('x');
-                if let Ok(sh) = core::str::from_utf8(format_u64(h as u64, &mut sb)) {
-                    size_arg.push_str(sh);
-                }
-                size_arg.push('\0');
-
-                let mut fps_arg = String::with_capacity(8);
-                if let Ok(sf) = core::str::from_utf8(format_u64(fps as u64, &mut sb)) {
-                    fps_arg.push_str(sf);
-                }
-                fps_arg.push('\0');
-
-                let mut out_arg = String::with_capacity(path.len() + 1);
-                out_arg.push_str(&path);
-                out_arg.push('\0');
-
-                let mut argv: alloc::vec::Vec<*const c_char> = alloc::vec::Vec::with_capacity(44);
-                let mut push = |s: &[u8]| argv.push(s.as_ptr().cast::<c_char>());
-                push(b"ffmpeg\0");
-                push(b"-y\0");
-                push(b"-loglevel\0");
-                push(b"error\0");
-                // Input 0: raw BGRA video frames
-                push(b"-f\0");
-                push(b"rawvideo\0");
-                push(b"-pix_fmt\0");
-                push(b"bgra\0");
-                push(b"-s\0");
-                push(size_arg.as_bytes());
-                push(b"-r\0");
-                push(fps_arg.as_bytes());
-                push(b"-i\0");
-                push(b"pipe:0\0");
-                // Input 1: live-mixed 48 kHz stereo PCM audio (allows mid-recording mute/unmute!)
-                push(b"-f\0");
-                push(b"s16le\0");
-                push(b"-ar\0");
-                push(b"48000\0");
-                push(b"-ac\0");
-                push(b"2\0");
-                push(b"-i\0");
-                push(b"pipe:3\0");
-
-                push(b"-map\0");
-                push(b"0:v\0");
-                push(b"-map\0");
-                push(b"1:a\0");
-                push(b"-c:v\0");
-                push(b"libx264\0");
-                push(b"-preset\0");
-                push(b"ultrafast\0");
-                push(b"-tune\0");
-                push(b"zerolatency\0");
-                push(b"-pix_fmt\0");
-                push(b"yuv420p\0");
-                push(b"-c:a\0");
-                push(b"aac\0");
-                push(b"-b:a\0");
-                push(b"128k\0");
-                push(b"-movflags\0");
-                push(b"+faststart\0");
-                push(b"-shortest\0");
-                push(out_arg.as_bytes());
-                argv.push(ptr::null());
-
                 execvp(b"ffmpeg\0".as_ptr().cast::<c_char>(), argv.as_ptr());
                 _exit(127);
             }
@@ -1182,6 +1187,12 @@ pub fn run_recording_session(
     let mut session = RecordSessionState::idle(initial_format);
     let mut enc: Option<LinuxEncoder> = None;
     let mut pw_reader: Option<PipeWireFrameReader> = None;
+    let mut x11_cap: Option<X11RegionCapturer> = if !on_wayland {
+        X11RegionCapturer::open(region).ok()
+    } else {
+        None
+    };
+    let mut frame_scratch: alloc::vec::Vec<u32> = alloc::vec::Vec::new();
     let mut last_frame_elapsed_us: u64 = 0;
 
     let start_enc = |session: &mut RecordSessionState,
@@ -1482,57 +1493,104 @@ pub fn run_recording_session(
                 }
             }
             if session.tick(now) {
-                let mut captured_pixels: Option<alloc::vec::Vec<u32>> = if let Some(ref mut pw) = pw_reader {
-                    pw.drain_latest();
+                let needs_mutate = !session.live_draw.store.is_empty()
+                    || session.mouse_fx.any_enabled();
+                let mut fallback_owned: Option<RawImage> = None;
+                let frame_ready: bool = if let Some(ref pw) = pw_reader {
                     if pw.has_frame {
-                        Some(pw.latest.clone())
+                        if needs_mutate {
+                            frame_scratch.resize(pw.latest.len(), 0);
+                            frame_scratch.copy_from_slice(&pw.latest);
+                        }
+                        true
                     } else {
-                        None
+                        false
                     }
+                } else if let Some(ref mut cap) = x11_cap {
+                    cap.capture_into(&mut frame_scratch).is_ok()
                 } else {
-                    capture_record_frame(region, on_wayland)
-                        .ok()
-                        .map(|f| f.pixels.into_vec())
+                    fallback_owned = capture_record_frame(region, on_wayland).ok();
+                    fallback_owned.is_some()
                 };
-                if let (Some(ref mut pixels), Some(ref mut e)) = (&mut captured_pixels, &mut enc) {
-                    session.live_draw.render_on_frame(pixels, region.w, region.h);
-                    // On Linux, spotlight, large cursor, click ripples, mouse HUD, and magnifier
-                    // are composited strictly into the recorded video frames.
-                    render_mouse_effects_on_frame(
-                        pixels,
-                        region.w,
-                        region.h,
-                        region.x,
-                        region.y,
-                        &session.mouse_fx,
-                        &mut fx_rt,
-                        now,
-                        true,
-                    );
-                    let dt_us = session.elapsed_us.saturating_sub(last_frame_elapsed_us);
-                    last_frame_elapsed_us = session.elapsed_us;
-                    match e.actual_format() {
-                        RecordFormat::Mp4 => {
-                            let interval = session.frame_interval_us().max(1);
-                            let repeats = ((dt_us + interval / 2) / interval).clamp(1, 30);
-                            for _ in 0..repeats {
-                                e.push_frame(
-                                    pixels,
-                                    session.gif_delay_cs(),
-                                    output_base_no_ext,
-                                    region,
+                if frame_ready {
+                    if let Some(ref mut e) = enc {
+                        let pixels: &[u32] = if let Some(ref pw) = pw_reader {
+                            if needs_mutate {
+                                session.live_draw.render_on_frame(&mut frame_scratch, region.w, region.h);
+                                render_mouse_effects_on_frame(
+                                    &mut frame_scratch,
+                                    region.w,
+                                    region.h,
+                                    region.x,
+                                    region.y,
+                                    &session.mouse_fx,
+                                    &mut fx_rt,
+                                    now,
+                                    true,
                                 );
-                                if e.actual_format() != RecordFormat::Mp4 {
-                                    break;
+                                &frame_scratch
+                            } else {
+                                &pw.latest
+                            }
+                        } else if x11_cap.is_some() {
+                            if needs_mutate {
+                                session.live_draw.render_on_frame(&mut frame_scratch, region.w, region.h);
+                                render_mouse_effects_on_frame(
+                                    &mut frame_scratch,
+                                    region.w,
+                                    region.h,
+                                    region.x,
+                                    region.y,
+                                    &session.mouse_fx,
+                                    &mut fx_rt,
+                                    now,
+                                    true,
+                                );
+                            }
+                            &frame_scratch
+                        } else {
+                            let f = fallback_owned.as_mut().unwrap();
+                            if needs_mutate {
+                                session.live_draw.render_on_frame(&mut f.pixels, region.w, region.h);
+                                render_mouse_effects_on_frame(
+                                    &mut f.pixels,
+                                    region.w,
+                                    region.h,
+                                    region.x,
+                                    region.y,
+                                    &session.mouse_fx,
+                                    &mut fx_rt,
+                                    now,
+                                    true,
+                                );
+                            }
+                            &f.pixels
+                        };
+                        let dt_us = session.elapsed_us.saturating_sub(last_frame_elapsed_us);
+                        last_frame_elapsed_us = session.elapsed_us;
+                        match e.actual_format() {
+                            RecordFormat::Mp4 => {
+                                let interval = session.frame_interval_us().max(1);
+                                let repeats = ((dt_us + interval / 2) / interval).clamp(1, 30);
+                                for _ in 0..repeats {
+                                    e.push_frame(
+                                        pixels,
+                                        session.gif_delay_cs(),
+                                        output_base_no_ext,
+                                        region,
+                                    );
+                                    if e.actual_format() != RecordFormat::Mp4 {
+                                        break;
+                                    }
                                 }
                             }
+                            RecordFormat::Gif => {
+                                let delay_cs = ((dt_us + 5_000) / 10_000).clamp(2, 500) as u16;
+                                e.push_frame(pixels, delay_cs, output_base_no_ext, region);
+                            }
                         }
-                        RecordFormat::Gif => {
-                            let delay_cs = ((dt_us + 5_000) / 10_000).clamp(2, 500) as u16;
-                            e.push_frame(pixels, delay_cs, output_base_no_ext, region);
-                        }
+                        session.format = e.actual_format();
                     }
-                    session.format = e.actual_format();
                 }
                 needs_redraw = true;
             }

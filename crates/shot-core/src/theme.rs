@@ -43,15 +43,7 @@ pub const WHITE: u32 = 0xFFFF_FFFF;
 /// Alpha-blends a single pixel inside `scratch` clipped strictly to `band`.
 #[inline]
 pub fn put_blend(scratch: &mut [u32], band: Rect, x: i32, y: i32, color: u32) {
-    if x < band.x || y < band.y {
-        return;
-    }
-    let lx = (x - band.x) as u32;
-    let ly = (y - band.y) as u32;
-    if lx < band.w && ly < band.h {
-        let idx = (ly as usize) * (band.w as usize) + (lx as usize);
-        scratch[idx] = blend_pixel(scratch[idx], color);
-    }
+    crate::raster::put_blend(scratch, band, x, y, color);
 }
 
 /// Fills a rounded rectangle using integer corner-circle SDF, clipped strictly to `band`.
@@ -177,19 +169,6 @@ pub fn fill_circle_clipped(
     r: i32,
     color: u32,
 ) {
-    let r2 = r * r;
-    let y0 = (cy - r).max(band.y);
-    let y1 = (cy + r).min(band.y + band.h as i32 - 1);
-    let x0 = (cx - r).max(band.x);
-    let x1 = (cx + r).min(band.x + band.w as i32 - 1);
-    for y in y0..=y1 {
-        let dy = y - cy;
-        for x in x0..=x1 {
-            let dx = x - cx;
-            if dx * dx + dy * dy <= r2 {
-                put_blend(scratch, band, x, y, color);
-            }
-        }
-    }
+    crate::raster::fill_disc(scratch, band, cx, cy, r, color);
 }
 

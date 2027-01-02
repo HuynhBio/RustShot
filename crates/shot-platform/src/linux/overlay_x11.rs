@@ -692,8 +692,11 @@ pub fn run_overlay(bg: &RawImage, state: &mut AppState) -> Result<OverlayAction,
             }
             *last = Some(desired);
             if let Some(define_fn) = x_define_cursor {
-                let new_c = if matches!(desired, CursorKind::Pencil | CursorKind::Highlighter) {
-                    // Blank 1×1 cursor so the SDF Pencil/Highlighter drawn by `shot-core` is the sole pointer.
+                let new_c = if matches!(
+                    desired,
+                    CursorKind::Pencil | CursorKind::Highlighter | CursorKind::Eraser
+                ) {
+                    // Blank 1×1 cursor so the SDF Pencil/Highlighter/Eraser drawn by `shot-core` is the sole pointer.
                     if let (Some(mk_pm), Some(mk_cur)) = (x_create_pixmap, x_create_pixmap_cursor) {
                         let pm = mk_pm(dpy, win, 1, 1, 1);
                         if pm != 0 {
@@ -722,7 +725,7 @@ pub fn run_overlay(bg: &RawImage, state: &mut AppState) -> Result<OverlayAction,
                         CursorKind::SizeNeSw => 136, // XC_top_right_corner
                         CursorKind::SizeNs => 116,   // XC_sb_v_double_arrow
                         CursorKind::SizeEw => 108,   // XC_sb_h_double_arrow
-                        CursorKind::Pencil | CursorKind::Highlighter => 86,
+                        CursorKind::Pencil | CursorKind::Highlighter | CursorKind::Eraser => 86,
                     };
                     create_fn(dpy, shape)
                 } else {

@@ -14,7 +14,7 @@ use super::clipboard::copy_bytes_forked;
 use super::io::write_file_bytes;
 
 fn copy_text(s: &str) -> Result<(), i32> {
-    copy_bytes_forked(b"text/plain;charset=utf-8\0", s.as_bytes())
+    copy_bytes_forked(b"UTF8_STRING\0", s.as_bytes())
 }
 
 /// Opens a compact UTF-8 editable OCR result dialog on Linux, then copies any edited result.

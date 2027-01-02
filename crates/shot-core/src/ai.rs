@@ -276,33 +276,44 @@ pub fn f32_to_f16(val: f32) -> u16 {
     }
 }
 
-/// Bilinearly resizes `crop` from BGRA8888 `img` into an NCHW `f32` tensor (`1 × 3 × dst_h × dst_w`)
-/// normalized as `(channel / 255.0 - mean[c]) / std[c]` in RGB channel order.
-#[must_use]
-pub fn preprocess_rgb_nchw(
+/// Bilinearly resizes `crop` from BGRA8888 `img` into a reusable NCHW `f32` buffer
+/// (`1 × 3 × dst_h × dst_w`) normalized as `(channel / 255.0 - mean[c]) / std[c]` in RGB order.
+/// Precomputes the X-axis sampling LUT once per call instead of per output row.
+pub fn preprocess_rgb_nchw_into(
     img: &RawImage,
     crop: Rect,
     dst_w: u32,
     dst_h: u32,
     mean: [f32; 3],
     std: [f32; 3],
-) -> Vec<f32> {
+    out: &mut Vec<f32>,
+) -> bool {
     let Some(vis) = img.clamp_crop(crop) else {
-        return Vec::new();
+        out.clear();
+        return false;
     };
     let dw = dst_w as usize;
     let dh = dst_h as usize;
     let plane = dw.saturating_mul(dh);
     if plane == 0 || vis.w == 0 || vis.h == 0 {
-        return Vec::new();
+        out.clear();
+        return false;
     }
 
-    let mut out = vec![0.0f32; plane * 3];
+    out.clear();
+    out.resize(plane * 3, 0.0);
     let inv_std = [
         if std[0].abs() > 1e-6 { 1.0 / std[0] } else { 1.0 },
         if std[1].abs() > 1e-6 { 1.0 / std[1] } else { 1.0 },
         if std[2].abs() > 1e-6 { 1.0 / std[2] } else { 1.0 },
     ];
+    let scale_r = inv_std[0] * (1.0 / 255.0);
+    let scale_g = inv_std[1] * (1.0 / 255.0);
+    let scale_b = inv_std[2] * (1.0 / 255.0);
+    let bias_r = mean[0] * inv_std[0];
+    let bias_g = mean[1] * inv_std[1];
+    let bias_b = mean[2] * inv_std[2];
+
     let stride = img.width as usize;
     let x0 = vis.x as usize;
     let y0 = vis.y as usize;
@@ -311,6 +322,18 @@ pub fn preprocess_rgb_nchw(
 
     let sx_scale = sw as f32 / dw as f32;
     let sy_scale = sh as f32 / dh as f32;
+
+    let mut x_lut: Vec<(usize, usize, f32)> = Vec::with_capacity(dw);
+    for dx in 0..dw {
+        let fx = ((dx as f32 + 0.5) * sx_scale - 0.5).clamp(0.0, (sw - 1) as f32);
+        let x_lo = fx as usize;
+        let x_hi = (x_lo + 1).min(sw - 1);
+        let wx = fx - x_lo as f32;
+        x_lut.push((x_lo, x_hi, wx));
+    }
+
+    let (r_plane, gb_planes) = out.split_at_mut(plane);
+    let (g_plane, b_plane) = gb_planes.split_at_mut(plane);
 
     for dy in 0..dh {
         let fy = ((dy as f32 + 0.5) * sy_scale - 0.5).clamp(0.0, (sh - 1) as f32);
@@ -322,13 +345,8 @@ pub fn preprocess_rgb_nchw(
         let row_hi = (y0 + y_hi) * stride + x0;
         let dst_row = dy * dw;
 
-        for dx in 0..dw {
-            let fx = ((dx as f32 + 0.5) * sx_scale - 0.5).clamp(0.0, (sw - 1) as f32);
-            let x_lo = fx as usize;
-            let x_hi = (x_lo + 1).min(sw - 1);
-            let wx = fx - x_lo as f32;
+        for (dx, &(x_lo, x_hi, wx)) in x_lut.iter().enumerate() {
             let inv_wx = 1.0 - wx;
-
             let p00 = img.pixels[row_lo + x_lo];
             let p10 = img.pixels[row_lo + x_hi];
             let p01 = img.pixels[row_hi + x_lo];
@@ -339,29 +357,42 @@ pub fn preprocess_rgb_nchw(
             let w01 = inv_wx * wy;
             let w11 = wx * wy;
 
-            let r = (((p00 >> 16) & 0xFF) as f32 * w00
+            let r255 = ((p00 >> 16) & 0xFF) as f32 * w00
                 + ((p10 >> 16) & 0xFF) as f32 * w10
                 + ((p01 >> 16) & 0xFF) as f32 * w01
-                + ((p11 >> 16) & 0xFF) as f32 * w11)
-                * (1.0 / 255.0);
-            let g = (((p00 >> 8) & 0xFF) as f32 * w00
+                + ((p11 >> 16) & 0xFF) as f32 * w11;
+            let g255 = ((p00 >> 8) & 0xFF) as f32 * w00
                 + ((p10 >> 8) & 0xFF) as f32 * w10
                 + ((p01 >> 8) & 0xFF) as f32 * w01
-                + ((p11 >> 8) & 0xFF) as f32 * w11)
-                * (1.0 / 255.0);
-            let b = ((p00 & 0xFF) as f32 * w00
+                + ((p11 >> 8) & 0xFF) as f32 * w11;
+            let b255 = (p00 & 0xFF) as f32 * w00
                 + (p10 & 0xFF) as f32 * w10
                 + (p01 & 0xFF) as f32 * w01
-                + (p11 & 0xFF) as f32 * w11)
-                * (1.0 / 255.0);
+                + (p11 & 0xFF) as f32 * w11;
 
             let idx = dst_row + dx;
-            out[idx] = (r - mean[0]) * inv_std[0];
-            out[plane + idx] = (g - mean[1]) * inv_std[1];
-            out[plane * 2 + idx] = (b - mean[2]) * inv_std[2];
+            r_plane[idx] = r255 * scale_r - bias_r;
+            g_plane[idx] = g255 * scale_g - bias_g;
+            b_plane[idx] = b255 * scale_b - bias_b;
         }
     }
 
+    true
+}
+
+/// Bilinearly resizes `crop` from BGRA8888 `img` into an NCHW `f32` tensor (`1 × 3 × dst_h × dst_w`)
+/// normalized as `(channel / 255.0 - mean[c]) / std[c]` in RGB channel order.
+#[must_use]
+pub fn preprocess_rgb_nchw(
+    img: &RawImage,
+    crop: Rect,
+    dst_w: u32,
+    dst_h: u32,
+    mean: [f32; 3],
+    std: [f32; 3],
+) -> Vec<f32> {
+    let mut out = Vec::new();
+    let _ = preprocess_rgb_nchw_into(img, crop, dst_w, dst_h, mean, std, &mut out);
     out
 }
 
@@ -379,90 +410,95 @@ pub fn extract_dbnet_text_boxes(
     let mw = map_w as usize;
     let mh = map_h as usize;
     let total = mw.saturating_mul(mh);
-    if total == 0 || orig_w == 0 || orig_h == 0 || prob.len() < total {
+    if total == 0 || orig_w == 0 || orig_h == 0 || prob.len() < total || mw > u16::MAX as usize || mh > u16::MAX as usize {
         return Vec::new();
     }
 
     let mut visited = vec![0u8; total];
-    let mut queue = Vec::with_capacity(256);
+    let mut queue: Vec<(u16, u16)> = Vec::with_capacity(256);
     let mut boxes = Vec::new();
     let sx = orig_w as f32 / mw as f32;
     let sy = orig_h as f32 / mh as f32;
 
-    for start in 0..total {
-        if visited[start] != 0 || prob[start] < thresh {
-            continue;
-        }
-        visited[start] = 1;
-        queue.clear();
-        queue.push(start as u32);
+    for sy_i in 0..mh {
+        let srow = sy_i * mw;
+        for sx_i in 0..mw {
+            let start = srow + sx_i;
+            if visited[start] != 0 || prob[start] < thresh {
+                continue;
+            }
+            visited[start] = 1;
+            queue.clear();
+            queue.push((sx_i as u16, sy_i as u16));
 
-        let mut head = 0usize;
-        let mut min_x = mw;
-        let mut min_y = mh;
-        let mut max_x = 0usize;
-        let mut max_y = 0usize;
-        let mut score_sum = 0.0f32;
+            let mut head = 0usize;
+            let mut min_x = mw;
+            let mut min_y = mh;
+            let mut max_x = 0usize;
+            let mut max_y = 0usize;
+            let mut score_sum = 0.0f32;
 
-        while head < queue.len() {
-            let idx = queue[head] as usize;
-            head += 1;
-            let x = idx % mw;
-            let y = idx / mw;
-            min_x = min_x.min(x);
-            min_y = min_y.min(y);
-            max_x = max_x.max(x);
-            max_y = max_y.max(y);
-            score_sum += prob[idx];
+            while head < queue.len() {
+                let (x16, y16) = queue[head];
+                head += 1;
+                let x = x16 as usize;
+                let y = y16 as usize;
+                let idx = y * mw + x;
+                min_x = min_x.min(x);
+                min_y = min_y.min(y);
+                max_x = max_x.max(x);
+                max_y = max_y.max(y);
+                score_sum += prob[idx];
 
-            if x > 0 {
-                let n = idx - 1;
-                if visited[n] == 0 && prob[n] >= thresh {
-                    visited[n] = 1;
-                    queue.push(n as u32);
+                if x > 0 {
+                    let n = idx - 1;
+                    if visited[n] == 0 && prob[n] >= thresh {
+                        visited[n] = 1;
+                        queue.push((x16 - 1, y16));
+                    }
+                }
+                if x + 1 < mw {
+                    let n = idx + 1;
+                    if visited[n] == 0 && prob[n] >= thresh {
+                        visited[n] = 1;
+                        queue.push((x16 + 1, y16));
+                    }
+                }
+                if y > 0 {
+                    let n = idx - mw;
+                    if visited[n] == 0 && prob[n] >= thresh {
+                        visited[n] = 1;
+                        queue.push((x16, y16 - 1));
+                    }
+                }
+                if y + 1 < mh {
+                    let n = idx + mw;
+                    if visited[n] == 0 && prob[n] >= thresh {
+                        visited[n] = 1;
+                        queue.push((x16, y16 + 1));
+                    }
                 }
             }
-            if x + 1 < mw {
-                let n = idx + 1;
-                if visited[n] == 0 && prob[n] >= thresh {
-                    visited[n] = 1;
-                    queue.push(n as u32);
-                }
-            }
-            if y > 0 {
-                let n = idx - mw;
-                if visited[n] == 0 && prob[n] >= thresh {
-                    visited[n] = 1;
-                    queue.push(n as u32);
-                }
-            }
-            if y + 1 < mh {
-                let n = idx + mw;
-                if visited[n] == 0 && prob[n] >= thresh {
-                    visited[n] = 1;
-                    queue.push(n as u32);
-                }
-            }
-        }
 
-        let count = queue.len();
-        let mean_score = score_sum / (count as f32);
-        let bw = max_x - min_x + 1;
-        let bh = max_y - min_y + 1;
-        if count < 4 || bw < 2 || bh < 2 || mean_score < (thresh + 0.15).min(0.6) {
-            continue;
-        }
+            let count = queue.len();
+            let mean_score = score_sum / (count as f32);
+            let bw = max_x - min_x + 1;
+            let bh = max_y - min_y + 1;
+            if count < 4 || bw < 2 || bh < 2 || mean_score < (thresh + 0.15).min(0.6) {
+                continue;
+            }
 
-        // DBNet unclip expansion (~25% of min dimension) so Vietnamese diacritics aren't clipped.
-        let pad = ((bw.min(bh) as f32) * 0.35).max(1.5);
-        let ox0 = ((min_x as f32 - pad) * sx).max(0.0) as i32;
-        let oy0 = ((min_y as f32 - pad) * sy).max(0.0) as i32;
-        let ox1 = (((max_x + 1) as f32 + pad) * sx).min(orig_w as f32) as i32;
-        let oy1 = (((max_y + 1) as f32 + pad) * sy).min(orig_h as f32) as i32;
-        let rw = (ox1 - ox0).max(0) as u32;
-        let rh = (oy1 - oy0).max(0) as u32;
-        if rw >= 4 && rh >= 4 {
-            boxes.push(Rect::new(ox0, oy0, rw, rh));
+            // DBNet unclip expansion (~25% of min dimension) so Vietnamese diacritics aren't clipped.
+            let pad = ((bw.min(bh) as f32) * 0.35).max(1.5);
+            let ox0 = ((min_x as f32 - pad) * sx).max(0.0) as i32;
+            let oy0 = ((min_y as f32 - pad) * sy).max(0.0) as i32;
+            let ox1 = (((max_x + 1) as f32 + pad) * sx).min(orig_w as f32) as i32;
+            let oy1 = (((max_y + 1) as f32 + pad) * sy).min(orig_h as f32) as i32;
+            let rw = (ox1 - ox0).max(0) as u32;
+            let rh = (oy1 - oy0).max(0) as u32;
+            if rw >= 4 && rh >= 4 {
+                boxes.push(Rect::new(ox0, oy0, rw, rh));
+            }
         }
     }
 
@@ -503,7 +539,8 @@ pub fn sort_boxes_reading_order(boxes: &mut [Rect]) {
 /// Joins recognized `(Rect, String)` segments into clean multi-line UTF-8 text.
 #[must_use]
 pub fn join_ocr_lines(items: &[(Rect, String)]) -> String {
-    let mut out = String::new();
+    let cap: usize = items.iter().map(|(_, s)| s.len() + 1).sum();
+    let mut out = String::with_capacity(cap);
     let mut prev_rect: Option<Rect> = None;
     for (r, text) in items {
         let trimmed = text.trim();
@@ -540,7 +577,7 @@ pub fn ctc_greedy_decode_utf8(
         return String::new();
     }
 
-    let mut out = String::new();
+    let mut out = String::with_capacity(time_steps);
     let mut prev_idx: usize = 0;
 
     for t in 0..time_steps {

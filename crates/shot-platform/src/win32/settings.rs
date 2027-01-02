@@ -22,9 +22,9 @@ use windows_sys::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPA
 use windows_sys::Win32::Graphics::Gdi::{
     BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW, CreateRoundRectRgn,
     DeleteDC, DeleteObject, DrawTextW, EndPaint, InvalidateRect, SelectObject, SetBkMode,
-    SetDIBitsToDevice, SetTextColor, SetWindowRgn, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
-    DIB_RGB_COLORS, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_SINGLELINE, DT_VCENTER, HFONT,
-    PAINTSTRUCT, SRCCOPY, TRANSPARENT,
+    SetDIBitsToDevice, SetTextColor, SetWindowRgn, DIB_RGB_COLORS, DT_CENTER, DT_END_ELLIPSIS,
+    DT_LEFT, DT_SINGLELINE, DT_VCENTER, HBITMAP, HDC, HFONT, HGDIOBJ, PAINTSTRUCT, SRCCOPY,
+    TRANSPARENT,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
@@ -64,6 +64,60 @@ const HTCLIENT: LRESULT = 1;
 const HTCAPTION: LRESULT = 2;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 
+/// Reusable offscreen GDI backbuffer (`HDC` + `HBITMAP`) cached across `WM_PAINT` repaints.
+struct GdiBackbuffer {
+    mem_dc: HDC,
+    bmp: HBITMAP,
+    old_bmp: HGDIOBJ,
+}
+
+impl GdiBackbuffer {
+    const fn empty() -> Self {
+        Self {
+            mem_dc: ptr::null_mut(),
+            bmp: ptr::null_mut(),
+            old_bmp: ptr::null_mut(),
+        }
+    }
+
+    /// Lazily allocates the compatible DC + bitmap on first paint and returns the ready `HDC`.
+    unsafe fn ensure(&mut self, hdc: HDC, w: u32, h: u32) -> HDC {
+        if self.mem_dc.is_null() {
+            let mem_dc = CreateCompatibleDC(hdc);
+            if mem_dc.is_null() {
+                return ptr::null_mut();
+            }
+            let bmp = CreateCompatibleBitmap(hdc, w as i32, h as i32);
+            if bmp.is_null() {
+                DeleteDC(mem_dc);
+                return ptr::null_mut();
+            }
+            let old_bmp = SelectObject(mem_dc, bmp);
+            self.mem_dc = mem_dc;
+            self.bmp = bmp;
+            self.old_bmp = old_bmp;
+        }
+        self.mem_dc
+    }
+}
+
+impl Drop for GdiBackbuffer {
+    fn drop(&mut self) {
+        // SAFETY: `mem_dc`/`bmp` were created together in `ensure` and are released once here.
+        unsafe {
+            if !self.mem_dc.is_null() {
+                if !self.old_bmp.is_null() {
+                    SelectObject(self.mem_dc, self.old_bmp);
+                }
+                if !self.bmp.is_null() {
+                    DeleteObject(self.bmp);
+                }
+                DeleteDC(self.mem_dc);
+            }
+        }
+    }
+}
+
 struct BarCtx<'a> {
     cfg: &'a mut AppConfig,
     bar: SettingsBarState,
@@ -74,6 +128,7 @@ struct BarCtx<'a> {
     buf: Vec<u32>,
     font_reg: HFONT,
     font_bold: HFONT,
+    backbuf: GdiBackbuffer,
 }
 
 #[inline]
@@ -129,25 +184,9 @@ unsafe fn paint_bar(hwnd: HWND, ctx: &mut BarCtx<'_>) {
         return;
     }
 
-    let mem_dc = CreateCompatibleDC(hdc);
-    let bmp = CreateCompatibleBitmap(hdc, ctx.w as i32, ctx.h as i32);
-    if !mem_dc.is_null() && !bmp.is_null() {
-        let old_bmp = SelectObject(mem_dc, bmp);
-
-        let mut bmi: BITMAPINFO = core::mem::zeroed();
-        bmi.bmiHeader = BITMAPINFOHEADER {
-            biSize: core::mem::size_of::<BITMAPINFOHEADER>() as u32,
-            biWidth: ctx.w as i32,
-            biHeight: -(ctx.h as i32),
-            biPlanes: 1,
-            biBitCount: 32,
-            biCompression: BI_RGB,
-            biSizeImage: 0,
-            biXPelsPerMeter: 0,
-            biYPelsPerMeter: 0,
-            biClrUsed: 0,
-            biClrImportant: 0,
-        };
+    let mem_dc = ctx.backbuf.ensure(hdc, ctx.w, ctx.h);
+    if !mem_dc.is_null() {
+        let bmi = super::top_down_bmi(ctx.w, ctx.h);
         SetDIBitsToDevice(
             mem_dc,
             0,
@@ -165,6 +204,7 @@ unsafe fn paint_bar(hwnd: HWND, ctx: &mut BarCtx<'_>) {
 
         SetBkMode(mem_dc, TRANSPARENT as i32);
         let labels = ctx.bar.text_labels(ctx.cfg, ctx.dpi_scale);
+        let mut wide: Vec<u16> = Vec::with_capacity(64);
         for lbl in labels {
             if lbl.text.is_empty() {
                 continue;
@@ -176,7 +216,8 @@ unsafe fn paint_bar(hwnd: HWND, ctx: &mut BarCtx<'_>) {
             };
             let old_font = SelectObject(mem_dc, font);
             SetTextColor(mem_dc, argb_to_colorref(lbl.color));
-            let wide: Vec<u16> = lbl.text.encode_utf16().collect();
+            wide.clear();
+            wide.extend(lbl.text.encode_utf16());
             let mut rc = RECT {
                 left: lbl.rect.x,
                 top: lbl.rect.y,
@@ -202,15 +243,8 @@ unsafe fn paint_bar(hwnd: HWND, ctx: &mut BarCtx<'_>) {
             0,
             SRCCOPY,
         );
-        SelectObject(mem_dc, old_bmp);
     }
 
-    if !bmp.is_null() {
-        DeleteObject(bmp);
-    }
-    if !mem_dc.is_null() {
-        DeleteDC(mem_dc);
-    }
     EndPaint(hwnd, &ps);
 }
 
@@ -429,6 +463,7 @@ fn run_bar_dialog(cfg: &mut AppConfig, variant: BarVariant) -> Result<bool, i32>
             buf: vec![0xFF18_1A1Fu32; (w as usize) * (h as usize)],
             font_reg,
             font_bold,
+            backbuf: GdiBackbuffer::empty(),
         };
 
         let sx = (GetSystemMetrics(SM_CXSCREEN) - w as i32).max(0) / 2;
@@ -518,6 +553,7 @@ struct ShortcutCtx<'a> {
     buf: Vec<u32>,
     font_reg: HFONT,
     font_bold: HFONT,
+    backbuf: GdiBackbuffer,
 }
 
 unsafe fn paint_shortcuts(hwnd: HWND, ctx: &mut ShortcutCtx<'_>) {
@@ -529,29 +565,9 @@ unsafe fn paint_shortcuts(hwnd: HWND, ctx: &mut ShortcutCtx<'_>) {
         return;
     }
 
-    let mem_dc = CreateCompatibleDC(hdc);
-    let bmp = if !mem_dc.is_null() {
-        CreateCompatibleBitmap(hdc, ctx.w as i32, ctx.h as i32)
-    } else {
-        ptr::null_mut()
-    };
-
-    if !mem_dc.is_null() && !bmp.is_null() {
-        let old_bmp = SelectObject(mem_dc, bmp);
-        let mut bmi: BITMAPINFO = core::mem::zeroed();
-        bmi.bmiHeader = BITMAPINFOHEADER {
-            biSize: core::mem::size_of::<BITMAPINFOHEADER>() as u32,
-            biWidth: ctx.w as i32,
-            biHeight: -(ctx.h as i32),
-            biPlanes: 1,
-            biBitCount: 32,
-            biCompression: BI_RGB,
-            biSizeImage: 0,
-            biXPelsPerMeter: 0,
-            biYPelsPerMeter: 0,
-            biClrUsed: 0,
-            biClrImportant: 0,
-        };
+    let mem_dc = ctx.backbuf.ensure(hdc, ctx.w, ctx.h);
+    if !mem_dc.is_null() {
+        let bmi = super::top_down_bmi(ctx.w, ctx.h);
         SetDIBitsToDevice(
             mem_dc,
             0,
@@ -572,9 +588,11 @@ unsafe fn paint_shortcuts(hwnd: HWND, ctx: &mut ShortcutCtx<'_>) {
         let mut wide: Vec<u16> = Vec::with_capacity(64);
         for lbl in labels {
             let font = if lbl.bold { ctx.font_bold } else { ctx.font_reg };
-            if !font.is_null() {
-                SelectObject(mem_dc, font);
-            }
+            let old_font = if !font.is_null() {
+                SelectObject(mem_dc, font)
+            } else {
+                ptr::null_mut()
+            };
             SetTextColor(mem_dc, argb_to_colorref(lbl.color));
             wide.clear();
             wide.extend(lbl.text.encode_utf16());
@@ -592,18 +610,14 @@ unsafe fn paint_shortcuts(hwnd: HWND, ctx: &mut ShortcutCtx<'_>) {
                 &mut rc,
                 align | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
             );
+            if !old_font.is_null() {
+                SelectObject(mem_dc, old_font);
+            }
         }
 
         BitBlt(hdc, 0, 0, ctx.w as i32, ctx.h as i32, mem_dc, 0, 0, SRCCOPY);
-        SelectObject(mem_dc, old_bmp);
     }
 
-    if !bmp.is_null() {
-        DeleteObject(bmp);
-    }
-    if !mem_dc.is_null() {
-        DeleteDC(mem_dc);
-    }
     EndPaint(hwnd, &ps);
 }
 
@@ -771,6 +785,7 @@ pub fn run_shortcuts_dialog(cfg: &mut AppConfig) -> Result<bool, i32> {
             buf: vec![0xFF18_1A1Fu32; (w as usize) * (h as usize)],
             font_reg,
             font_bold,
+            backbuf: GdiBackbuffer::empty(),
         };
 
         let sx = (GetSystemMetrics(SM_CXSCREEN) - w as i32).max(0) / 2;

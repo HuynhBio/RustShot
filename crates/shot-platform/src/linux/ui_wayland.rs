@@ -72,184 +72,9 @@ extern "C" {
     fn close(fd: c_int) -> c_int;
 }
 
-#[repr(C)]
-struct WlMessage {
-    name: *const c_char,
-    signature: *const c_char,
-    types: *const *const WlInterface,
-}
-
-#[repr(C)]
-struct WlInterface {
-    name: *const c_char,
-    version: c_int,
-    method_count: c_int,
-    methods: *const WlMessage,
-    event_count: c_int,
-    events: *const WlMessage,
-}
-
-unsafe impl Sync for WlMessage {}
-unsafe impl Sync for WlInterface {}
-
-#[repr(transparent)]
-struct SyncIfacePtr(*const WlInterface);
-unsafe impl Sync for SyncIfacePtr {}
-
-static NULL_TYPES: [SyncIfacePtr; 8] = [
-    SyncIfacePtr(ptr::null()),
-    SyncIfacePtr(ptr::null()),
-    SyncIfacePtr(ptr::null()),
-    SyncIfacePtr(ptr::null()),
-    SyncIfacePtr(ptr::null()),
-    SyncIfacePtr(ptr::null()),
-    SyncIfacePtr(ptr::null()),
-    SyncIfacePtr(ptr::null()),
-];
-
-static LAYER_SURF_METHODS: [WlMessage; 8] = [
-    WlMessage { name: b"set_size\0".as_ptr().cast(), signature: b"uu\0".as_ptr().cast(), types: NULL_TYPES.as_ptr().cast() },
-    WlMessage { name: b"set_anchor\0".as_ptr().cast(), signature: b"u\0".as_ptr().cast(), types: NULL_TYPES.as_ptr().cast() },
-    WlMessage { name: b"set_exclusive_zone\0".as_ptr().cast(), signature: b"i\0".as_ptr().cast(), types: NULL_TYPES.as_ptr().cast() },
-    WlMessage { name: b"set_margin\0".as_ptr().cast(), signature: b"iiii\0".as_ptr().cast(), types: NULL_TYPES.as_ptr().cast() },
-    WlMessage { name: b"set_keyboard_interactivity\0".as_ptr().cast(), signature: b"u\0".as_ptr().cast(), types: NULL_TYPES.as_ptr().cast() },
-    WlMessage { name: b"get_popup\0".as_ptr().cast(), signature: b"o\0".as_ptr().cast(), types: NULL_TYPES.as_ptr().cast() },
-    WlMessage { name: b"ack_configure\0".as_ptr().cast(), signature: b"u\0".as_ptr().cast(), types: NULL_TYPES.as_ptr().cast() },
-    WlMessage { name: b"destroy\0".as_ptr().cast(), signature: b"\0".as_ptr().cast(), types: NULL_TYPES.as_ptr().cast() },
-];
-static LAYER_SURF_EVENTS: [WlMessage; 2] = [
-    WlMessage { name: b"configure\0".as_ptr().cast(), signature: b"uuu\0".as_ptr().cast(), types: NULL_TYPES.as_ptr().cast() },
-    WlMessage { name: b"closed\0".as_ptr().cast(), signature: b"\0".as_ptr().cast(), types: NULL_TYPES.as_ptr().cast() },
-];
-static LAYER_SURF_IFACE: WlInterface = WlInterface {
-    name: b"zwlr_layer_surface_v1\0".as_ptr().cast(),
-    version: 1,
-    method_count: 8,
-    methods: LAYER_SURF_METHODS.as_ptr(),
-    event_count: 2,
-    events: LAYER_SURF_EVENTS.as_ptr(),
-};
-
-static LAYER_SHELL_RET_TYPES: [SyncIfacePtr; 5] = [
-    SyncIfacePtr(&LAYER_SURF_IFACE as *const WlInterface),
-    SyncIfacePtr(ptr::null()),
-    SyncIfacePtr(ptr::null()),
-    SyncIfacePtr(ptr::null()),
-    SyncIfacePtr(ptr::null()),
-];
-static LAYER_SHELL_METHODS: [WlMessage; 1] = [WlMessage {
-    name: b"get_layer_surface\0".as_ptr().cast(),
-    signature: b"no?ous\0".as_ptr().cast(),
-    types: LAYER_SHELL_RET_TYPES.as_ptr().cast(),
-}];
-static LAYER_SHELL_IFACE: WlInterface = WlInterface {
-    name: b"zwlr_layer_shell_v1\0".as_ptr().cast(),
-    version: 1,
-    method_count: 1,
-    methods: LAYER_SHELL_METHODS.as_ptr(),
-    event_count: 0,
-    events: ptr::null(),
-};
-
-static XDG_TOPLEVEL_METHODS: [WlMessage; 14] = [
-    WlMessage { name: b"destroy\0".as_ptr().cast(), signature: b"\0".as_ptr().cast(), types: NULL_TYPES.as_ptr().cast() },
-    WlMessage { name: b"set_parent\0".as_ptr().cast(), signature: b"?o\0".as_ptr().cast(), types: NULL_TYPES.as_ptr().cast() },
-    WlMessage { name: b"set_title\0".as_ptr().cast(), signature: b"s\0".as_ptr().cast(), types: NULL_TYPES.as_ptr().cast() },
-    WlMessage { name: b"set_app_id\0".as_ptr().cast(), signature: b"s\0".as_ptr().cast(), types: NULL_TYPES.as_ptr().cast() },
-    WlMessage { name: b"show_window_menu\0".as_ptr().cast(), signature: b"ouii\0".as_ptr().cast(), types: NULL_TYPES.as_ptr().cast() },
-    WlMessage { name: b"move\0".as_ptr().cast(), signature: b"ou\0".as_ptr().cast(), types: NULL_TYPES.as_ptr().cast() },
-    WlMessage { name: b"resize\0".as_ptr().cast(), signature: b"ouu\0".as_ptr().cast(), types: NULL_TYPES.as_ptr().cast() },
-    WlMessage { name: b"set_max_size\0".as_ptr().cast(), signature: b"ii\0".as_ptr().cast(), types: NULL_TYPES.as_ptr().cast() },
-    WlMessage { name: b"set_min_size\0".as_ptr().cast(), signature: b"ii\0".as_ptr().cast(), types: NULL_TYPES.as_ptr().cast() },
-    WlMessage { name: b"set_maximized\0".as_ptr().cast(), signature: b"\0".as_ptr().cast(), types: NULL_TYPES.as_ptr().cast() },
-    WlMessage { name: b"unset_maximized\0".as_ptr().cast(), signature: b"\0".as_ptr().cast(), types: NULL_TYPES.as_ptr().cast() },
-    WlMessage { name: b"set_fullscreen\0".as_ptr().cast(), signature: b"?o\0".as_ptr().cast(), types: NULL_TYPES.as_ptr().cast() },
-    WlMessage { name: b"unset_fullscreen\0".as_ptr().cast(), signature: b"\0".as_ptr().cast(), types: NULL_TYPES.as_ptr().cast() },
-    WlMessage { name: b"set_minimized\0".as_ptr().cast(), signature: b"\0".as_ptr().cast(), types: NULL_TYPES.as_ptr().cast() },
-];
-static XDG_TOPLEVEL_EVENTS: [WlMessage; 2] = [
-    WlMessage { name: b"configure\0".as_ptr().cast(), signature: b"iia\0".as_ptr().cast(), types: NULL_TYPES.as_ptr().cast() },
-    WlMessage { name: b"close\0".as_ptr().cast(), signature: b"\0".as_ptr().cast(), types: NULL_TYPES.as_ptr().cast() },
-];
-static XDG_TOPLEVEL_IFACE: WlInterface = WlInterface {
-    name: b"xdg_toplevel\0".as_ptr().cast(),
-    version: 1,
-    method_count: 14,
-    methods: XDG_TOPLEVEL_METHODS.as_ptr(),
-    event_count: 2,
-    events: XDG_TOPLEVEL_EVENTS.as_ptr(),
-};
-
-static XDG_SURF_TL_TYPES: [SyncIfacePtr; 1] = [SyncIfacePtr(&XDG_TOPLEVEL_IFACE as *const WlInterface)];
-static XDG_SURF_METHODS: [WlMessage; 5] = [
-    WlMessage { name: b"destroy\0".as_ptr().cast(), signature: b"\0".as_ptr().cast(), types: NULL_TYPES.as_ptr().cast() },
-    WlMessage { name: b"get_toplevel\0".as_ptr().cast(), signature: b"n\0".as_ptr().cast(), types: XDG_SURF_TL_TYPES.as_ptr().cast() },
-    WlMessage { name: b"get_popup\0".as_ptr().cast(), signature: b"n?oo\0".as_ptr().cast(), types: NULL_TYPES.as_ptr().cast() },
-    WlMessage { name: b"set_window_geometry\0".as_ptr().cast(), signature: b"iiii\0".as_ptr().cast(), types: NULL_TYPES.as_ptr().cast() },
-    WlMessage { name: b"ack_configure\0".as_ptr().cast(), signature: b"u\0".as_ptr().cast(), types: NULL_TYPES.as_ptr().cast() },
-];
-static XDG_SURF_EVENTS: [WlMessage; 1] = [
-    WlMessage { name: b"configure\0".as_ptr().cast(), signature: b"u\0".as_ptr().cast(), types: NULL_TYPES.as_ptr().cast() },
-];
-static XDG_SURF_IFACE: WlInterface = WlInterface {
-    name: b"xdg_surface\0".as_ptr().cast(),
-    version: 1,
-    method_count: 5,
-    methods: XDG_SURF_METHODS.as_ptr(),
-    event_count: 1,
-    events: XDG_SURF_EVENTS.as_ptr(),
-};
-
-static XDG_WM_SURF_TYPES: [SyncIfacePtr; 2] = [
-    SyncIfacePtr(&XDG_SURF_IFACE as *const WlInterface),
-    SyncIfacePtr(ptr::null()),
-];
-static XDG_WM_METHODS: [WlMessage; 4] = [
-    WlMessage { name: b"destroy\0".as_ptr().cast(), signature: b"\0".as_ptr().cast(), types: NULL_TYPES.as_ptr().cast() },
-    WlMessage { name: b"create_positioner\0".as_ptr().cast(), signature: b"n\0".as_ptr().cast(), types: NULL_TYPES.as_ptr().cast() },
-    WlMessage { name: b"get_xdg_surface\0".as_ptr().cast(), signature: b"no\0".as_ptr().cast(), types: XDG_WM_SURF_TYPES.as_ptr().cast() },
-    WlMessage { name: b"pong\0".as_ptr().cast(), signature: b"u\0".as_ptr().cast(), types: NULL_TYPES.as_ptr().cast() },
-];
-static XDG_WM_EVENTS: [WlMessage; 1] = [
-    WlMessage { name: b"ping\0".as_ptr().cast(), signature: b"u\0".as_ptr().cast(), types: NULL_TYPES.as_ptr().cast() },
-];
-static XDG_WM_BASE_IFACE: WlInterface = WlInterface {
-    name: b"xdg_wm_base\0".as_ptr().cast(),
-    version: 1,
-    method_count: 4,
-    methods: XDG_WM_METHODS.as_ptr(),
-    event_count: 1,
-    events: XDG_WM_EVENTS.as_ptr(),
-};
-
-static WP_VIEWPORT_METHODS: [WlMessage; 3] = [
-    WlMessage { name: b"destroy\0".as_ptr().cast(), signature: b"\0".as_ptr().cast(), types: NULL_TYPES.as_ptr().cast() },
-    WlMessage { name: b"set_source\0".as_ptr().cast(), signature: b"ffff\0".as_ptr().cast(), types: NULL_TYPES.as_ptr().cast() },
-    WlMessage { name: b"set_destination\0".as_ptr().cast(), signature: b"ii\0".as_ptr().cast(), types: NULL_TYPES.as_ptr().cast() },
-];
-static WP_VIEWPORT_IFACE: WlInterface = WlInterface {
-    name: b"wp_viewport\0".as_ptr().cast(),
-    version: 1,
-    method_count: 3,
-    methods: WP_VIEWPORT_METHODS.as_ptr(),
-    event_count: 0,
-    events: ptr::null(),
-};
-static WP_VP_RET_TYPES: [SyncIfacePtr; 2] = [
-    SyncIfacePtr(&WP_VIEWPORT_IFACE as *const WlInterface),
-    SyncIfacePtr(ptr::null()),
-];
-static WP_VIEWPORTER_METHODS: [WlMessage; 2] = [
-    WlMessage { name: b"destroy\0".as_ptr().cast(), signature: b"\0".as_ptr().cast(), types: NULL_TYPES.as_ptr().cast() },
-    WlMessage { name: b"get_viewport\0".as_ptr().cast(), signature: b"no\0".as_ptr().cast(), types: WP_VP_RET_TYPES.as_ptr().cast() },
-];
-static WP_VIEWPORTER_IFACE: WlInterface = WlInterface {
-    name: b"wp_viewporter\0".as_ptr().cast(),
-    version: 1,
-    method_count: 2,
-    methods: WP_VIEWPORTER_METHODS.as_ptr(),
-    event_count: 0,
-    events: ptr::null(),
+use super::wl_proto::{
+    WlInterface, LAYER_SHELL_IFACE, LAYER_SURF_IFACE, WP_VIEWPORTER_IFACE, WP_VIEWPORT_IFACE,
+    XDG_SURF_IFACE, XDG_TOPLEVEL_IFACE, XDG_WM_BASE_IFACE,
 };
 
 type WlDisplayConnectFn = unsafe extern "C" fn(*const c_char) -> *mut c_void;
@@ -1069,19 +894,34 @@ pub fn open_pin_window_wayland(img: &RawImage) -> Result<(), i32> {
                         let a = ((ctx.opacity_pct * 255) / 100).clamp(64, 255);
                         let w = img.width as usize;
                         let h = img.height as usize;
-                        for y in 0..h {
-                            let row = y * w;
-                            for x in 0..w {
-                                let is_border = y == 0 || y + 1 == h || x == 0 || x + 1 == w;
-                                let src = if is_border { COL_ORANGE_ARGB } else { img.pixels[row + x] };
-                                if a == 255 {
-                                    dst[row + x] = src | 0xFF00_0000;
-                                } else {
-                                    let pr = (((src >> 16) & 0xFF) * a + 127) / 255;
-                                    let pg = (((src >> 8) & 0xFF) * a + 127) / 255;
-                                    let pb = ((src & 0xFF) * a + 127) / 255;
-                                    dst[row + x] = (a << 24) | (pr << 16) | (pg << 8) | pb;
-                                }
+                        let premul = |src: u32| -> u32 {
+                            if a == 255 {
+                                src | 0xFF00_0000
+                            } else {
+                                let pr = (((src >> 16) & 0xFF) * a + 127) / 255;
+                                let pg = (((src >> 8) & 0xFF) * a + 127) / 255;
+                                let pb = ((src & 0xFF) * a + 127) / 255;
+                                (a << 24) | (pr << 16) | (pg << 8) | pb
+                            }
+                        };
+                        if a == 255 {
+                            for (d, &s) in dst[..w * h].iter_mut().zip(img.pixels[..w * h].iter()) {
+                                *d = s | 0xFF00_0000;
+                            }
+                        } else {
+                            for (d, &s) in dst[..w * h].iter_mut().zip(img.pixels[..w * h].iter()) {
+                                *d = premul(s);
+                            }
+                        }
+                        // Hoisted 1px orange border (zero per-pixel branch in the image blit loop).
+                        if w > 0 && h > 0 {
+                            let border_px = premul(COL_ORANGE_ARGB);
+                            dst[..w].fill(border_px);
+                            dst[(h - 1) * w..h * w].fill(border_px);
+                            for y in 1..h.saturating_sub(1) {
+                                let row = y * w;
+                                dst[row] = border_px;
+                                dst[row + w - 1] = border_px;
                             }
                         }
                         let _ = marshal(surface, 1, ptr::null(), 1, 0, shm_buf.buffer, 0i32, 0i32);
@@ -1548,8 +1388,9 @@ pub fn run_recording_session_wayland(
 
         let mut border_shm: Option<ShmBuf> = None;
         let mut draw_input_enabled = false;
-        let mut draw_preview_buf =
-            alloc::vec![0x0000_0000u32; (region.w as usize) * (region.h as usize)];
+        // Lazily allocated on first Live Draw annotation/popup (saves ~8.3 MB when unused).
+        let mut draw_preview_buf: alloc::vec::Vec<u32> = alloc::vec::Vec::new();
+        let mut frame_scratch: alloc::vec::Vec<u32> = alloc::vec::Vec::new();
         if ctx.border_configured && !border_surface.is_null() {
             border_shm = ShmBuf::create(shm, border_w, border_h, pool_iface, buf_iface, marshal, destroy);
             ctx.border_needs_redraw = true;
@@ -1582,7 +1423,12 @@ pub fn run_recording_session_wayland(
                             if !ctx.session.live_draw.store.is_empty()
                                 || ctx.session.live_draw.popup_color_pos.is_some()
                             {
-                                draw_preview_buf.fill(0x0000_0000);
+                                let need = (region.w as usize) * (region.h as usize);
+                                if draw_preview_buf.len() != need {
+                                    draw_preview_buf.resize(need, 0x0000_0000);
+                                } else {
+                                    draw_preview_buf.fill(0x0000_0000);
+                                }
                                 ctx.session.live_draw.render_preview_on_overlay(
                                     &mut draw_preview_buf,
                                     region.w,
@@ -1694,42 +1540,79 @@ pub fn run_recording_session_wayland(
                         }
                     }
                     if ctx.session.tick(now) {
-                        let mut captured: Option<alloc::vec::Vec<u32>> = if let Some(ref mut pw) = pw_reader {
-                            pw.drain_latest();
-                            if pw.has_frame { Some(pw.latest.clone()) } else { None }
+                        let needs_mutate = !ctx.session.live_draw.store.is_empty()
+                            || ctx.session.mouse_fx.any_enabled();
+                        let mut fallback_owned: Option<RawImage> = None;
+                        let frame_ready = if let Some(ref pw) = pw_reader {
+                            if pw.has_frame {
+                                if needs_mutate {
+                                    frame_scratch.resize(pw.latest.len(), 0);
+                                    frame_scratch.copy_from_slice(&pw.latest);
+                                }
+                                true
+                            } else {
+                                false
+                            }
                         } else {
-                            capture_record_frame(region, true).ok().map(|f| f.pixels.into_vec())
+                            fallback_owned = capture_record_frame(region, true).ok();
+                            fallback_owned.is_some()
                         };
-                        if let (Some(ref mut pixels), Some(ref mut e)) = (&mut captured, &mut enc) {
-                            ctx.session.live_draw.render_on_frame(pixels, region.w, region.h);
-                            render_mouse_effects_on_frame(
-                                pixels,
-                                region.w,
-                                region.h,
-                                region.x,
-                                region.y,
-                                &ctx.session.mouse_fx,
-                                &mut fx_rt,
-                                now,
-                                true,
-                            );
-                            let dt_us = ctx.session.elapsed_us.saturating_sub(last_frame_elapsed_us);
-                            last_frame_elapsed_us = ctx.session.elapsed_us;
-                            match e.actual_format() {
-                                RecordFormat::Mp4 => {
-                                    let interval = ctx.session.frame_interval_us().max(1);
-                                    let repeats = ((dt_us + interval / 2) / interval).clamp(1, 30);
-                                    for _ in 0..repeats {
-                                        e.push_frame(pixels, ctx.session.gif_delay_cs(), output_base_no_ext, region);
-                                        if e.actual_format() != RecordFormat::Mp4 { break; }
+                        if frame_ready {
+                            if let Some(ref mut e) = enc {
+                                let pixels: &[u32] = if let Some(ref pw) = pw_reader {
+                                    if needs_mutate {
+                                        ctx.session.live_draw.render_on_frame(&mut frame_scratch, region.w, region.h);
+                                        render_mouse_effects_on_frame(
+                                            &mut frame_scratch,
+                                            region.w,
+                                            region.h,
+                                            region.x,
+                                            region.y,
+                                            &ctx.session.mouse_fx,
+                                            &mut fx_rt,
+                                            now,
+                                            true,
+                                        );
+                                        &frame_scratch
+                                    } else {
+                                        &pw.latest
+                                    }
+                                } else {
+                                    let f = fallback_owned.as_mut().unwrap();
+                                    if needs_mutate {
+                                        ctx.session.live_draw.render_on_frame(&mut f.pixels, region.w, region.h);
+                                        render_mouse_effects_on_frame(
+                                            &mut f.pixels,
+                                            region.w,
+                                            region.h,
+                                            region.x,
+                                            region.y,
+                                            &ctx.session.mouse_fx,
+                                            &mut fx_rt,
+                                            now,
+                                            true,
+                                        );
+                                    }
+                                    &f.pixels
+                                };
+                                let dt_us = ctx.session.elapsed_us.saturating_sub(last_frame_elapsed_us);
+                                last_frame_elapsed_us = ctx.session.elapsed_us;
+                                match e.actual_format() {
+                                    RecordFormat::Mp4 => {
+                                        let interval = ctx.session.frame_interval_us().max(1);
+                                        let repeats = ((dt_us + interval / 2) / interval).clamp(1, 30);
+                                        for _ in 0..repeats {
+                                            e.push_frame(pixels, ctx.session.gif_delay_cs(), output_base_no_ext, region);
+                                            if e.actual_format() != RecordFormat::Mp4 { break; }
+                                        }
+                                    }
+                                    RecordFormat::Gif => {
+                                        let delay_cs = ((dt_us + 5_000) / 10_000).clamp(2, 500) as u16;
+                                        e.push_frame(pixels, delay_cs, output_base_no_ext, region);
                                     }
                                 }
-                                RecordFormat::Gif => {
-                                    let delay_cs = ((dt_us + 5_000) / 10_000).clamp(2, 500) as u16;
-                                    e.push_frame(pixels, delay_cs, output_base_no_ext, region);
-                                }
+                                ctx.session.format = e.actual_format();
                             }
-                            ctx.session.format = e.actual_format();
                         }
                         ctx.needs_redraw = true;
                     }

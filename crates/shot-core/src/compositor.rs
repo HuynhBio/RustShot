@@ -216,11 +216,11 @@ pub fn composite_band(bg: &RawImage, state: &AppState, band: Rect, scratch: &mut
         render_annotations_band(scratch, band, &state.store);
     }
 
-    // 2a. Selection outline + grab handles for an actively selected annotation.
+    // 2a. Oriented selection outline + grab handles + rotation knob for an actively selected annotation.
     if let Some(sel_idx) = state.selected_ann {
         if let Some(ann) = state.store.get(sel_idx) {
-            let b = state.store.bounds(ann);
-            if b.intersect(band).is_some() {
+            if state.store.selection_visual_bounds(ann).intersect(band).is_some() {
+                let obb = state.store.oriented_box(ann);
                 let is_box_shape = matches!(
                     ann.kind,
                     ToolKind::Pencil
@@ -232,50 +232,14 @@ pub fn composite_band(bg: &RawImage, state: &AppState, band: Rect, scratch: &mut
                         | ToolKind::Pixelate
                         | ToolKind::Blur
                 );
-                let box_r = if ann.kind.is_freehand() {
-                    state.store.pencil_tight_bounds(ann.extra_id).unwrap_or(b)
-                } else if is_box_shape {
-                    let x1 = (ann.p1.0 as i32).min(ann.p2.0 as i32);
-                    let y1 = (ann.p1.1 as i32).min(ann.p2.1 as i32);
-                    let x2 = (ann.p1.0 as i32).max(ann.p2.0 as i32);
-                    let y2 = (ann.p1.1 as i32).max(ann.p2.1 as i32);
-                    Rect::new(x1, y1, (x2 - x1 + 1).max(1) as u32, (y2 - y1 + 1).max(1) as u32)
-                } else {
-                    b
-                };
-                crate::raster::draw_rounded_rect_stroke_aa(
+                crate::raster::draw_oriented_selection_box(
                     scratch,
                     band,
-                    box_r.x as f32 - 2.0,
-                    box_r.y as f32 - 2.0,
-                    box_r.w as f32 + 4.0,
-                    box_r.h as f32 + 4.0,
-                    3.0,
-                    0.8,
-                    0xCC38_BDF8,
+                    &obb,
+                    is_box_shape,
+                    ann.kind.is_rotatable(),
                 );
-                if is_box_shape {
-                    for handle in crate::state::ResizeHandle::ALL {
-                        let (hx, hy) = handle.anchor_point(box_r);
-                        crate::raster::draw_circle_fill_aa(
-                            scratch,
-                            band,
-                            hx as f32,
-                            hy as f32,
-                            4.5,
-                            theme::WHITE,
-                        );
-                        crate::raster::draw_circle_ring_aa(
-                            scratch,
-                            band,
-                            hx as f32,
-                            hy as f32,
-                            4.5,
-                            1.1,
-                            theme::ACCENT_ORANGE,
-                        );
-                    }
-                } else if ann.kind != ToolKind::Text && ann.kind != ToolKind::Counter {
+                if !is_box_shape && ann.kind != ToolKind::Text && ann.kind != ToolKind::Counter {
                     for pt in [ann.p1, ann.p2] {
                         crate::raster::draw_circle_fill_aa(
                             scratch,
@@ -321,6 +285,7 @@ pub fn composite_band(bg: &RawImage, state: &AppState, band: Rect, scratch: &mut
                     bg.height,
                     state.active_tool,
                     state.active_color,
+                    &state.tool_styles,
                     state.hovered_button,
                     state.store.can_undo(),
                     state.store.can_redo(),
@@ -362,14 +327,17 @@ pub fn composite_band(bg: &RawImage, state: &AppState, band: Rect, scratch: &mut
         }
     }
 
-    // 4. Interactive HSV Color Picker popup (if open).
+    // 4. Interactive per-tool Color & Style Picker popup (if open).
     if let Some((cx, cy)) = state.color_wheel_pos {
-        toolbar::render_color_wheel_band(
+        let popup_tool = state.color_wheel_tool;
+        let style = state.tool_styles.get(popup_tool);
+        toolbar::render_color_popup_band(
             scratch,
             band,
             cx,
             cy,
-            state.active_color,
+            popup_tool,
+            style,
             state.color_hue,
             state.color_sat,
             state.color_val,
@@ -580,6 +548,27 @@ fn draw_brush_preview(scratch: &mut [u32], band: Rect, state: &AppState) {
             crate::raster::draw_circle_ring_aa(scratch, band, cx, cy, r, 0.75, col);
             draw_stroke_badge(scratch, band, x, y, state.active_tool, state.thickness as u32, col);
         }
+        crate::ToolKind::Eraser => {
+            // Subtle coral-red target ring + 45° tilted rubber eraser cursor.
+            let tint = 0x26EF_4444u32;
+            crate::raster::draw_circle_fill_aa(scratch, band, cx, cy, r, tint);
+            crate::raster::draw_circle_ring_aa(scratch, band, cx, cy, r + 0.9, 0.6, 0x9900_0000);
+            crate::raster::draw_circle_ring_aa(scratch, band, cx, cy, r, 0.8, 0xFFEF_4444);
+
+            const ERASER_SLEEVE: [[i8; 4]; 3] = [
+                [5, -10, 10, -15], // upper-left sleeve
+                [10, -15, 16, -9], // top cap
+                [16, -9, 11, -4],  // lower-right sleeve
+            ];
+            const ERASER_TIP: [[i8; 4]; 4] = [
+                [1, -6, 5, -10],  // rubber upper edge
+                [11, -4, 7, 0],   // rubber lower edge
+                [1, -6, 7, 0],    // rubber wiping tip
+                [5, -10, 11, -4], // sleeve divider
+            ];
+            draw_cursor_segs(scratch, band, cx, cy, &ERASER_SLEEVE, theme::WHITE);
+            draw_cursor_segs(scratch, band, cx, cy, &ERASER_TIP, 0xFFF4_72B6);
+        }
         crate::ToolKind::Blur => {
             crate::raster::draw_circle_ring_aa(scratch, band, cx, cy, r + 0.9, 0.6, 0x9900_0000);
             crate::raster::draw_circle_ring_aa(scratch, band, cx, cy, r, 0.75, theme::WHITE);
@@ -693,7 +682,34 @@ fn draw_edge_handles(scratch: &mut [u32], band: Rect, s: Rect) {
     }
 }
 
-/// Computes the screen-space rect of the live Font/Size/B/I/Color pill above an active Text box.
+/// Computes the screen-space edit box rect of an active Text annotation (used for drag-to-move).
+#[must_use]
+pub fn text_edit_box_rect(state: &AppState, tid: u16) -> Option<Rect> {
+    let ann = state
+        .store
+        .active()
+        .iter()
+        .rev()
+        .find(|a| a.kind == crate::ToolKind::Text && a.extra_id == tid)?;
+    let (tw, th, centered) = state
+        .store
+        .text_entry(tid)
+        .map(|e| (e.width, e.height.max(e.font_size as u32 + 4), e.centered))
+        .unwrap_or((0, 22, false));
+    let x0 = if centered {
+        ann.p1.0 as i32 - (tw.max(24) as i32) / 2
+    } else {
+        ann.p1.0 as i32
+    };
+    let y0 = if centered {
+        ann.p1.1 as i32 - (th as i32) / 2
+    } else {
+        ann.p1.1 as i32
+    };
+    Some(Rect::new(x0 - 4, y0 - 4, tw.max(24) + 12, th + 8))
+}
+
+/// Computes the screen-space rect of the live Font/Size/Pos/B/I/Color pill above an active Text box.
 #[must_use]
 pub fn text_font_pill_rect(state: &AppState, tid: u16) -> Option<Rect> {
     let ann = state
@@ -706,8 +722,9 @@ pub fn text_font_pill_rect(state: &AppState, tid: u16) -> Option<Rect> {
         .store
         .text_entry(tid)
         .map_or((false, 24i32), |e| (e.centered, e.height.max(e.font_size as u32) as i32));
+    let pill_w: i32 = if state.caption_source_ann.is_some() { 200 } else { 168 };
     let x0 = if centered {
-        (ann.p1.0 as i32 - 84).max(4)
+        (ann.p1.0 as i32 - pill_w / 2).max(4)
     } else {
         (ann.p1.0 as i32 - 4).max(4)
     };
@@ -716,7 +733,13 @@ pub fn text_font_pill_rect(state: &AppState, tid: u16) -> Option<Rect> {
     } else {
         (ann.p1.1 as i32 - 26).max(4)
     };
-    Some(Rect::new(x0, y0, 168, 20))
+    Some(Rect::new(x0, y0, pill_w as u32, 20))
+}
+
+#[inline]
+#[must_use]
+pub const fn text_pos_btn_rect(pill: Rect) -> Rect {
+    Rect::new(pill.x + pill.w as i32 - 96, pill.y + 2, 28, 16)
 }
 
 #[inline]
@@ -823,6 +846,21 @@ fn draw_text_edit_caret(scratch: &mut [u32], band: Rect, state: &AppState, tid: 
                 &label[..n],
                 theme::WHITE,
             );
+
+            if let Some(src_ann) = state.caption_source_ann {
+                let p_rect = text_pos_btn_rect(pill);
+                let pos = state.tool_styles.get(src_ann.kind).text_pos;
+                let lbl = pos.short_label(src_ann.kind.is_linear_caption());
+                fill_rounded_rect_clipped(scratch, band, p_rect, 4, theme::ACTIVE_TINT);
+                toolbar::draw_ascii_5x7(
+                    scratch,
+                    band,
+                    p_rect.x + 5,
+                    p_rect.y + 4,
+                    lbl,
+                    theme::ACCENT_ORANGE,
+                );
+            }
 
             let b_rect = text_bold_btn_rect(pill);
             if bold {
@@ -941,5 +979,238 @@ mod tests {
         composite_band(&bg, &state, band, &mut scratch);
         assert_eq!(scratch[200 * 800 + 251], theme::ACCENT_ORANGE);
         assert_eq!(scratch[200 * 800 + 252], theme::ACCENT_ORANGE);
+    }
+
+    #[test]
+    fn dirty_rect_updates_leave_zero_ghost_pixels_across_draw_move_rotate_and_endpoint_drag() {
+        let (w, h) = (600u32, 420u32);
+        let bg = RawImage::new(w, h, vec![0xFF20_3040u32; (w * h) as usize].into_boxed_slice());
+        let mut state = AppState::with_config(
+            crate::OverlayConfig {
+                last_region: Some(Rect::new(40, 40, 520, 340)),
+                ..crate::OverlayConfig::default()
+            },
+            w,
+            h,
+        );
+        let mut screen = vec![0u32; (w * h) as usize];
+        let mut scratch = vec![0u32; crate::SCRATCH_BUF_PIXELS];
+
+        let flush = |st: &mut AppState, screen: &mut [u32], scratch: &mut [u32]| {
+            if let Some(dirty) = st.dirty.take_clamped(w, h) {
+                crate::DirtyRegion::for_each_band(dirty, crate::SCRATCH_BUF_PIXELS, |band| {
+                    composite_band(&bg, st, band, scratch);
+                    for row in 0..band.h as usize {
+                        let dst = ((band.y as usize) + row) * (w as usize) + (band.x as usize);
+                        let src = row * (band.w as usize);
+                        screen[dst..dst + band.w as usize]
+                            .copy_from_slice(&scratch[src..src + band.w as usize]);
+                    }
+                });
+            }
+        };
+
+        let assert_zero_ghosts = |label: &str, st: &AppState, screen: &[u32]| {
+            let mut full = vec![0u32; (w * h) as usize];
+            composite_band(&bg, st, Rect::new(0, 0, w, h), &mut full);
+            if let Some(idx) = screen.iter().zip(full.iter()).position(|(a, b)| a != b) {
+                let gx = idx % (w as usize);
+                let gy = idx / (w as usize);
+                panic!(
+                    "ghost pixel detected after `{label}` at ({gx}, {gy}): screen={:#010X}, expected={:#010X}",
+                    screen[idx], full[idx]
+                );
+            }
+        };
+
+        // Initial full paint.
+        flush(&mut state, &mut screen, &mut scratch);
+        assert_zero_ghosts("initial", &state, &screen);
+
+        // 1. Draw a thick Dimension arrow across multiple intermediate drags.
+        state.handle_key_down(crate::KeyCode::Digit4, crate::Modifiers::default(), w, h);
+        assert_eq!(state.active_tool, ToolKind::Dimension);
+        state.thickness = 10;
+        flush(&mut state, &mut screen, &mut scratch);
+        assert_zero_ghosts("switch to dimension", &state, &screen);
+
+        state.handle_mouse_down(120, 140, w, h);
+        flush(&mut state, &mut screen, &mut scratch);
+        for &(mx, my) in &[(240, 140), (260, 220), (320, 180)] {
+            state.handle_mouse_move(mx, my, w, h);
+            flush(&mut state, &mut screen, &mut scratch);
+            assert_zero_ghosts("draw dimension", &state, &screen);
+        }
+        state.handle_mouse_up(320, 180, w, h);
+        flush(&mut state, &mut screen, &mut scratch);
+        assert_zero_ghosts("finish dimension", &state, &screen);
+
+        // 2. Select Dimension, drag endpoint p2 (tests rotation knob + OBB invalidation!).
+        state.handle_key_down(crate::KeyCode::Escape, crate::Modifiers::default(), w, h);
+        flush(&mut state, &mut screen, &mut scratch);
+        assert_eq!(state.active_tool, ToolKind::Select);
+        assert_zero_ghosts("switch to select", &state, &screen);
+
+        state.handle_mouse_down(220, 160, w, h);
+        state.handle_mouse_up(220, 160, w, h);
+        flush(&mut state, &mut screen, &mut scratch);
+        assert_eq!(state.selected_ann, Some(0));
+        assert_zero_ghosts("select dimension", &state, &screen);
+
+        // Drag p2 endpoint around.
+        state.handle_mouse_down(320, 180, w, h);
+        for &(mx, my) in &[(380, 120), (280, 260), (420, 200)] {
+            state.handle_mouse_move(mx, my, w, h);
+            flush(&mut state, &mut screen, &mut scratch);
+            assert_zero_ghosts("drag dimension endpoint", &state, &screen);
+        }
+        state.handle_mouse_up(420, 200, w, h);
+        flush(&mut state, &mut screen, &mut scratch);
+        assert_zero_ghosts("finish endpoint drag", &state, &screen);
+
+        // 3. Mouse-wheel thickness change on selected Dimension.
+        state.handle_mouse_wheel(120);
+        state.handle_mouse_wheel(120);
+        flush(&mut state, &mut screen, &mut scratch);
+        assert_zero_ghosts("wheel thickness", &state, &screen);
+
+        // 4. Drag rotation knob through several angles, then move the whole object.
+        let (kx, ky) = state
+            .store
+            .oriented_box(state.store.get(0).unwrap())
+            .rotate_handle();
+        state.handle_mouse_down(kx, ky, w, h);
+        for &(mx, my) in &[(kx + 60, ky + 30), (kx + 90, ky + 110), (kx - 40, ky + 80)] {
+            state.handle_mouse_move(mx, my, w, h);
+            flush(&mut state, &mut screen, &mut scratch);
+            assert_zero_ghosts("mouse rotate dimension", &state, &screen);
+        }
+        state.handle_mouse_up(kx - 40, ky + 80, w, h);
+        flush(&mut state, &mut screen, &mut scratch);
+        assert_zero_ghosts("finish rotate dimension", &state, &screen);
+
+        // 5. Switch to RectOutline while Dimension is selected -> must cleanly erase Dimension's OBB + knob!
+        state.handle_key_down(crate::KeyCode::KeyR, crate::Modifiers { ctrl: false, shift: false }, w, h);
+        // Note: R rotates when selected; deselect first, then draw RectOutline via Key6.
+        flush(&mut state, &mut screen, &mut scratch);
+        assert_zero_ghosts("key R rotate dimension", &state, &screen);
+
+        state.handle_key_down(crate::KeyCode::Digit6, crate::Modifiers::default(), w, h);
+        flush(&mut state, &mut screen, &mut scratch);
+        assert_eq!(state.selected_ann, None);
+        assert_zero_ghosts("switch to rect clears selection", &state, &screen);
+
+        state.handle_mouse_move(140, 140, w, h);
+        flush(&mut state, &mut screen, &mut scratch);
+        assert_zero_ghosts("rect brush hover", &state, &screen);
+        state.handle_mouse_down(140, 140, w, h);
+        for &(mx, my) in &[(200, 170), (260, 200)] {
+            state.handle_mouse_move(mx, my, w, h);
+            flush(&mut state, &mut screen, &mut scratch);
+            assert_zero_ghosts("draw rect", &state, &screen);
+        }
+        state.handle_mouse_up(260, 200, w, h);
+        flush(&mut state, &mut screen, &mut scratch);
+        assert_zero_ghosts("finish rect", &state, &screen);
+
+        state.handle_key_down(crate::KeyCode::Escape, crate::Modifiers::default(), w, h);
+        flush(&mut state, &mut screen, &mut scratch);
+        assert_zero_ghosts("escape to select from rect", &state, &screen);
+
+        state.handle_mouse_down(200, 170, w, h);
+        for &(mx, my) in &[(260, 210), (340, 150), (220, 250)] {
+            state.handle_mouse_move(mx, my, w, h);
+            flush(&mut state, &mut screen, &mut scratch);
+            assert_zero_ghosts("move rect", &state, &screen);
+        }
+        state.handle_mouse_up(220, 250, w, h);
+        flush(&mut state, &mut screen, &mut scratch);
+        assert_zero_ghosts("finish move rect", &state, &screen);
+
+        // 6. Rotate rect via mouse knob, resize via rotated handle, then delete & undo.
+        let obb = state.store.oriented_box(state.store.get(1).unwrap());
+        let (rkx, rky) = obb.rotate_handle();
+        state.handle_mouse_down(rkx, rky, w, h);
+        state.handle_mouse_move(rkx + 50, rky + 40, w, h);
+        state.handle_mouse_up(rkx + 50, rky + 40, w, h);
+        flush(&mut state, &mut screen, &mut scratch);
+        assert_zero_ghosts("rotate rect", &state, &screen);
+
+        let obb2 = state.store.oriented_box(state.store.get(1).unwrap());
+        let (hx, hy) = obb2.handles()[3];
+        state.handle_mouse_down(hx, hy, w, h);
+        state.handle_mouse_move(hx + 35, hy + 25, w, h);
+        state.handle_mouse_up(hx + 35, hy + 25, w, h);
+        flush(&mut state, &mut screen, &mut scratch);
+        assert_zero_ghosts("resize rotated rect", &state, &screen);
+
+        state.handle_key_down(crate::KeyCode::Delete, crate::Modifiers::default(), w, h);
+        flush(&mut state, &mut screen, &mut scratch);
+        assert_zero_ghosts("delete rotated rect", &state, &screen);
+
+        // 7. Draw a Marker (freehand highlighter), select, move, rotate, resize, and undo.
+        state.handle_key_down(crate::KeyCode::Digit5, crate::Modifiers::default(), w, h);
+        flush(&mut state, &mut screen, &mut scratch);
+        assert_zero_ghosts("switch to marker", &state, &screen);
+        state.handle_mouse_move(100, 120, w, h);
+        flush(&mut state, &mut screen, &mut scratch);
+        assert_zero_ghosts("marker cursor hover", &state, &screen);
+        state.handle_mouse_down(100, 120, w, h);
+        for &(mx, my) in &[(160, 125), (210, 145), (250, 140)] {
+            state.handle_mouse_move(mx, my, w, h);
+            flush(&mut state, &mut screen, &mut scratch);
+            assert_zero_ghosts("draw marker", &state, &screen);
+        }
+        state.handle_mouse_up(250, 140, w, h);
+        state.handle_key_down(crate::KeyCode::Escape, crate::Modifiers::default(), w, h);
+        flush(&mut state, &mut screen, &mut scratch);
+        assert_zero_ghosts("finish marker", &state, &screen);
+
+        state.handle_mouse_down(160, 125, w, h);
+        for &(mx, my) in &[(200, 160), (260, 130)] {
+            state.handle_mouse_move(mx, my, w, h);
+            flush(&mut state, &mut screen, &mut scratch);
+            assert_zero_ghosts("move marker", &state, &screen);
+        }
+        state.handle_mouse_up(260, 130, w, h);
+        flush(&mut state, &mut screen, &mut scratch);
+        assert_zero_ghosts("finish move marker", &state, &screen);
+
+        let mobb = state.store.oriented_box(state.store.get(1).unwrap());
+        let (mkx, mky) = mobb.rotate_handle();
+        state.handle_mouse_down(mkx, mky, w, h);
+        state.handle_mouse_move(mkx + 40, mky + 50, w, h);
+        state.handle_mouse_up(mkx + 40, mky + 50, w, h);
+        flush(&mut state, &mut screen, &mut scratch);
+        assert_zero_ghosts("rotate marker", &state, &screen);
+
+        // 8. Switch to Eraser (`E`): delete Dimension (rigid) + split Marker in half with 0 ghosts!
+        state.handle_key_down(crate::KeyCode::KeyE, crate::Modifiers::default(), w, h);
+        assert_eq!(state.active_tool, ToolKind::Eraser);
+        assert_eq!(state.desired_cursor(), crate::CursorKind::Eraser);
+        flush(&mut state, &mut screen, &mut scratch);
+        assert_zero_ghosts("switch to eraser", &state, &screen);
+
+        assert_eq!(state.store.len(), 2);
+        let p_dim = state.store.get(0).unwrap().p1;
+        state.handle_mouse_move(p_dim.0 as i32, p_dim.1 as i32, w, h);
+        state.handle_mouse_wheel(120); // widen eraser ring cleanly
+        flush(&mut state, &mut screen, &mut scratch);
+        assert_zero_ghosts("eraser cursor hover & wheel resize", &state, &screen);
+
+        state.handle_mouse_down(p_dim.0 as i32, p_dim.1 as i32, w, h);
+        state.handle_mouse_up(p_dim.0 as i32, p_dim.1 as i32, w, h);
+        flush(&mut state, &mut screen, &mut scratch);
+        assert_eq!(state.store.len(), 1);
+        assert_zero_ghosts("eraser click deletes dimension", &state, &screen);
+
+        // Cut right through the middle of the remaining Marker stroke -> splits into 2 strokes!
+        let m_pts = state.store.pencil_points(state.store.get(0).unwrap().extra_id);
+        let mid_pt = m_pts[m_pts.len() / 2];
+        state.handle_mouse_down(mid_pt.0 as i32, mid_pt.1 as i32, w, h);
+        state.handle_mouse_up(mid_pt.0 as i32, mid_pt.1 as i32, w, h);
+        flush(&mut state, &mut screen, &mut scratch);
+        assert_eq!(state.store.len(), 2);
+        assert_zero_ghosts("eraser splits marker cleanly", &state, &screen);
     }
 }

@@ -2,7 +2,6 @@
 //!
 //! Hands data ownership to the OS clipboard so the process can exit immediately (0 MB idle RAM).
 
-use alloc::vec::Vec;
 use core::ptr;
 
 use shot_core::{err, RawImage, Rect};
@@ -53,8 +52,7 @@ pub fn copy_image(img: Option<(&RawImage, Rect)>, png_bytes: &[u8]) -> Result<()
 
 /// Copies UTF-8 text as `CF_UNICODETEXT` to the Windows clipboard.
 pub fn copy_text(text: &str) -> Result<(), i32> {
-    let mut wide: Vec<u16> = text.encode_utf16().collect();
-    wide.push(0);
+    let wide = super::to_wide_nul(text);
     // SAFETY: `wide` is a live, initialized `Vec<u16>`; reinterpreting as `len * 2` bytes is valid.
     let bytes = unsafe {
         core::slice::from_raw_parts(wide.as_ptr().cast::<u8>(), wide.len() * 2)

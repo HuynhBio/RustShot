@@ -182,36 +182,7 @@ pub fn copy_bytes_forked(mime_nul: &[u8], payload: &[u8]) -> Result<(), i32> {
 // Native Wayland Clipboard (`ext_data_control_manager_v1` / `zwlr_data_control_manager_v1`)
 // ---------------------------------------------------------------------------
 
-#[repr(C)]
-struct WlMessage {
-    name: *const c_char,
-    signature: *const c_char,
-    types: *const *const WlInterface,
-}
-
-#[repr(C)]
-struct WlInterface {
-    name: *const c_char,
-    version: c_int,
-    method_count: c_int,
-    methods: *const WlMessage,
-    event_count: c_int,
-    events: *const WlMessage,
-}
-
-unsafe impl Sync for WlMessage {}
-unsafe impl Sync for WlInterface {}
-
-#[repr(transparent)]
-struct SyncIfacePtr(*const WlInterface);
-unsafe impl Sync for SyncIfacePtr {}
-
-static WL_NULL_TYPES: [SyncIfacePtr; 4] = [
-    SyncIfacePtr(ptr::null()),
-    SyncIfacePtr(ptr::null()),
-    SyncIfacePtr(ptr::null()),
-    SyncIfacePtr(ptr::null()),
-];
+use super::wl_proto::{SyncIfacePtr, WlInterface, WlMessage, NULL_TYPES as WL_NULL_TYPES};
 
 static DC_SRC_METHODS: [WlMessage; 2] = [
     WlMessage {

@@ -3,7 +3,6 @@
 //! Falls back to `XGetImage` if MIT-SHM is unavailable. Supports multi-monitor
 //! selection via optional `libXrandr.so.2`.
 
-use alloc::vec;
 use core::ffi::{c_char, c_int, c_long, c_uint, c_ulong, c_void};
 use core::ptr;
 use core::sync::atomic::{AtomicBool, Ordering};
@@ -190,6 +189,249 @@ pub fn capture_screen(screen_index: Option<usize>) -> Result<RawImage, i32> {
         x_close(dpy);
         result
     }
+}
+
+/// Persistent X11 region capturer keeping one `Display*` and attached `XShmSegmentInfo`
+/// across the entire recording or scrolling capture session (eliminates 30 FPS `dlopen` +
+/// `XOpenDisplay` + `shmget`/`XShmAttach` kernel teardown churn).
+pub(crate) struct X11RegionCapturer {
+    _x11: DynLib,
+    _xext: Option<DynLib>,
+    dpy: *mut c_void,
+    root: c_ulong,
+    clamped: Rect,
+    target_w: u32,
+    target_h: u32,
+    x_close: XCloseDisplayFn,
+    x_get_image: XGetImageFn,
+    shm_get_img: Option<XShmGetImageFn>,
+    shm_detach: Option<XShmDetachFn>,
+    shminfo: XShmSegmentInfo,
+    shm_ximg: *mut XImage,
+    shm_addr: *mut c_void,
+}
+
+impl Drop for X11RegionCapturer {
+    fn drop(&mut self) {
+        // SAFETY: Tears down attached XShm segment, XImage, and Display once at session end.
+        unsafe {
+            if !self.shm_ximg.is_null() {
+                if let Some(detach) = self.shm_detach {
+                    let _ = detach(self.dpy, &mut self.shminfo);
+                }
+                if !self.shm_addr.is_null() && self.shm_addr as isize != -1 {
+                    let _ = shmdt(self.shm_addr);
+                }
+                (*self.shm_ximg).data = ptr::null_mut();
+                destroy_ximage(self.shm_ximg);
+                self.shm_ximg = ptr::null_mut();
+            }
+            if !self.dpy.is_null() {
+                let _ = (self.x_close)(self.dpy);
+                self.dpy = ptr::null_mut();
+            }
+        }
+    }
+}
+
+impl X11RegionCapturer {
+    pub(crate) fn open(target: Rect) -> Result<Self, i32> {
+        if target.is_empty() {
+            return Err(err::ERR_INVALID_ARG);
+        }
+        let x11 = DynLib::open_any(&[b"libX11.so.6\0", b"libX11.so\0"])?;
+        // SAFETY: Opens one persistent X11 display and optionally attaches one persistent XShm image.
+        unsafe {
+            let x_open: XOpenDisplayFn = x11.symbol(b"XOpenDisplay\0")?;
+            let x_close: XCloseDisplayFn = x11.symbol(b"XCloseDisplay\0")?;
+            let x_root: XDefaultRootWindowFn = x11.symbol(b"XDefaultRootWindow\0")?;
+            let x_attrs: XGetWindowAttributesFn = x11.symbol(b"XGetWindowAttributes\0")?;
+            let x_get_image: XGetImageFn = x11.symbol(b"XGetImage\0")?;
+
+            let dpy = x_open(ptr::null());
+            if dpy.is_null() {
+                return Err(err::ERR_NO_DISPLAY);
+            }
+            let root = x_root(dpy);
+            let mut attrs: XWindowAttributes = core::mem::zeroed();
+            if x_attrs(dpy, root, &mut attrs) == 0 || attrs.width <= 0 || attrs.height <= 0 {
+                x_close(dpy);
+                return Err(err::ERR_CAPTURE_FAILED);
+            }
+            let full = Rect::new(0, 0, attrs.width as u32, attrs.height as u32);
+            let Some(clamped) = target.intersect(full) else {
+                x_close(dpy);
+                return Err(err::ERR_INVALID_ARG);
+            };
+
+            let mut xext_opt = None;
+            let mut shm_get_img = None;
+            let mut shm_detach = None;
+            let mut shminfo: XShmSegmentInfo = core::mem::zeroed();
+            let mut shm_ximg: *mut XImage = ptr::null_mut();
+            let mut shm_addr: *mut c_void = ptr::null_mut();
+
+            if let Ok(xext) = DynLib::open_any(&[b"libXext.so.6\0", b"libXext.so\0"]) {
+                if let (
+                    Ok(query_ext),
+                    Ok(create_img),
+                    Ok(shm_attach),
+                    Ok(detach_fn),
+                    Ok(get_fn),
+                    Ok(x_sync),
+                    Ok(x_set_err),
+                ) = (
+                    xext.symbol::<XShmQueryExtensionFn>(b"XShmQueryExtension\0"),
+                    xext.symbol::<XShmCreateImageFn>(b"XShmCreateImage\0"),
+                    xext.symbol::<XShmAttachFn>(b"XShmAttach\0"),
+                    xext.symbol::<XShmDetachFn>(b"XShmDetach\0"),
+                    xext.symbol::<XShmGetImageFn>(b"XShmGetImage\0"),
+                    x11.symbol::<XSyncFn>(b"XSync\0"),
+                    x11.symbol::<XSetErrorHandlerFn>(b"XSetErrorHandler\0"),
+                ) {
+                    if query_ext(dpy) != 0 {
+                        let ximg = create_img(
+                            dpy,
+                            attrs.visual,
+                            attrs.depth as c_uint,
+                            ZPIXMAP,
+                            ptr::null_mut(),
+                            &mut shminfo,
+                            clamped.w,
+                            clamped.h,
+                        );
+                        if !ximg.is_null() {
+                            let total_bytes =
+                                ((*ximg).bytes_per_line as usize).checked_mul(clamped.h as usize);
+                            if let Some(tb) = total_bytes {
+                                shminfo.shmid = shmget(IPC_PRIVATE, tb, IPC_CREAT | 0o600);
+                                if shminfo.shmid >= 0 {
+                                    let addr = shmat(shminfo.shmid, ptr::null(), 0);
+                                    if addr as isize != -1 {
+                                        shminfo.shmaddr = addr.cast::<c_char>();
+                                        (*ximg).data = shminfo.shmaddr;
+                                        shminfo.read_only = 0;
+                                        XSHM_CAP_ERR.store(false, Ordering::SeqCst);
+                                        let prev = x_set_err(Some(xshm_cap_error_handler));
+                                        let attached = shm_attach(dpy, &mut shminfo) != 0;
+                                        let _ = x_sync(dpy, 0);
+                                        let _ = x_set_err(prev);
+                                        let _ = shmctl(shminfo.shmid, IPC_RMID, ptr::null_mut());
+                                        if attached && !XSHM_CAP_ERR.load(Ordering::SeqCst) {
+                                            shm_ximg = ximg;
+                                            shm_addr = addr;
+                                            shm_get_img = Some(get_fn);
+                                            shm_detach = Some(detach_fn);
+                                            xext_opt = Some(xext);
+                                        } else {
+                                            let _ = shmdt(addr);
+                                            (*ximg).data = ptr::null_mut();
+                                            destroy_ximage(ximg);
+                                        }
+                                    } else {
+                                        let _ = shmctl(shminfo.shmid, IPC_RMID, ptr::null_mut());
+                                        destroy_ximage(ximg);
+                                    }
+                                } else {
+                                    destroy_ximage(ximg);
+                                }
+                            } else {
+                                destroy_ximage(ximg);
+                            }
+                        }
+                    }
+                }
+            }
+
+            Ok(Self {
+                _x11: x11,
+                _xext: xext_opt,
+                dpy,
+                root,
+                clamped,
+                target_w: target.w,
+                target_h: target.h,
+                x_close,
+                x_get_image,
+                shm_get_img,
+                shm_detach,
+                shminfo,
+                shm_ximg,
+                shm_addr,
+            })
+        }
+    }
+
+    /// Captures one frame into reusable `out` (`target_w * target_h` pixels) without re-opening X11/SHM.
+    pub(crate) fn capture_into(&mut self, out: &mut Vec<u32>) -> Result<(), i32> {
+        let tw = self.target_w as usize;
+        let th = self.target_h as usize;
+        let need = tw.checked_mul(th).ok_or(err::ERR_ALLOC_FAILED)?;
+        // SAFETY: Reads from persistent `self.shm_ximg` or fallback `XGetImage`.
+        unsafe {
+            if !self.shm_ximg.is_null() {
+                if let Some(get_fn) = self.shm_get_img {
+                    if get_fn(
+                        self.dpy,
+                        self.root,
+                        self.shm_ximg,
+                        self.clamped.x,
+                        self.clamped.y,
+                        !0u64 as c_ulong,
+                    ) != 0
+                    {
+                        return copy_ximage_into(&*self.shm_ximg, self.clamped, tw, th, need, out);
+                    }
+                }
+            }
+            let ximg = (self.x_get_image)(
+                self.dpy,
+                self.root,
+                self.clamped.x,
+                self.clamped.y,
+                self.clamped.w,
+                self.clamped.h,
+                !0u64 as c_ulong,
+                ZPIXMAP,
+            );
+            if ximg.is_null() {
+                return Err(err::ERR_CAPTURE_FAILED);
+            }
+            let res = copy_ximage_into(&*ximg, self.clamped, tw, th, need, out);
+            destroy_ximage(ximg);
+            res
+        }
+    }
+}
+
+unsafe fn copy_ximage_into(
+    ximg: &XImage,
+    clamped: Rect,
+    tw: usize,
+    th: usize,
+    need: usize,
+    out: &mut Vec<u32>,
+) -> Result<(), i32> {
+    if ximg.data.is_null() || ximg.bits_per_pixel != 32 {
+        return Err(err::ERR_CAPTURE_FAILED);
+    }
+    let cw = (clamped.w as usize).min(tw);
+    let ch = (clamped.h as usize).min(th);
+    if out.len() != need {
+        out.resize(need, 0xFF00_0000);
+    } else if cw < tw || ch < th {
+        out.fill(0xFF00_0000);
+    }
+    let stride_bytes = ximg.bytes_per_line as usize;
+    let base = ximg.data.cast::<u8>();
+    for y in 0..ch {
+        let row_ptr = base.add(y * stride_bytes).cast::<u32>();
+        let dst = &mut out[y * tw..y * tw + cw];
+        for (x, slot) in dst.iter_mut().enumerate() {
+            *slot = ptr::read_unaligned(row_ptr.add(x)) | 0xFF00_0000;
+        }
+    }
+    Ok(())
 }
 
 /// Captures an arbitrary virtual desktop sub-rectangle via X11 `XShmGetImage` / `XGetImage`.
@@ -381,20 +623,23 @@ unsafe fn extract_ximage_bgra(ximg: &XImage, target: Rect) -> Result<RawImage, i
     let w = target.w as usize;
     let h = target.h as usize;
     let total = w.checked_mul(h).ok_or(err::ERR_ALLOC_FAILED)?;
-    let mut pixels = vec![0xFF00_0000u32; total].into_boxed_slice();
+    let mut pixels = Vec::with_capacity(total);
     let stride_bytes = ximg.bytes_per_line as usize;
     let base = ximg.data.cast::<u8>();
 
     for y in 0..h {
         let row_ptr = base.add(y * stride_bytes).cast::<u32>();
-        let dst = &mut pixels[y * w..(y + 1) * w];
         for x in 0..w {
-            dst[x] = ptr::read_unaligned(row_ptr.add(x)) | 0xFF00_0000;
+            pixels.push(ptr::read_unaligned(row_ptr.add(x)) | 0xFF00_0000);
         }
     }
 
     Ok(RawImage::with_origin(
-        target.x, target.y, target.w, target.h, pixels,
+        target.x,
+        target.y,
+        target.w,
+        target.h,
+        pixels.into_boxed_slice(),
     ))
 }
 

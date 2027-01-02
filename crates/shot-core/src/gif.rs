@@ -91,11 +91,7 @@ impl GifEncoder {
             return;
         }
 
-        for (dst, &px) in self.curr_indices.iter_mut().zip(pixels[..total].iter()) {
-            *dst = quantize_bgra(px);
-        }
-
-        // Compute changed bounding box (frame delta) against previous frame.
+        // Single-pass quantization + delta bounding box tracking against previous frame.
         let (x0, y0, x1, y1) = if self.prev_indices.len() == total {
             let mut min_x = w;
             let mut min_y = h;
@@ -105,7 +101,9 @@ impl GifEncoder {
                 let row_off = y * w;
                 for x in 0..w {
                     let idx = row_off + x;
-                    if self.curr_indices[idx] != self.prev_indices[idx] {
+                    let q = quantize_bgra(pixels[idx]);
+                    self.curr_indices[idx] = q;
+                    if q != self.prev_indices[idx] {
                         if x < min_x {
                             min_x = x;
                         }
@@ -128,6 +126,9 @@ impl GifEncoder {
                 (min_x, min_y, max_x, max_y)
             }
         } else {
+            for (dst, &px) in self.curr_indices.iter_mut().zip(pixels[..total].iter()) {
+                *dst = quantize_bgra(px);
+            }
             self.prev_indices.resize(total, 0);
             (0, 0, w - 1, h - 1)
         };

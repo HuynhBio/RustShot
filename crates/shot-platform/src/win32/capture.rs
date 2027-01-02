@@ -12,9 +12,10 @@ use shot_core::{err, MonitorInfo, RawImage, Rect};
 use windows_sys::core::GUID;
 use windows_sys::Win32::Foundation::{FreeLibrary, BOOL, HWND, LPARAM, RECT};
 use windows_sys::Win32::Graphics::Gdi::{
-    BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject,
-    EnumDisplayMonitors, GetDC, GetDIBits, GetMonitorInfoW, ReleaseDC, SelectObject, BITMAPINFO,
-    BITMAPINFOHEADER, BI_RGB, CAPTUREBLT, DIB_RGB_COLORS, HDC, HMONITOR, MONITORINFO, SRCCOPY,
+    BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject,
+    EnumDisplayMonitors, GdiFlush, GetDC, GetDIBits, GetMonitorInfoW, ReleaseDC, SelectObject,
+    CAPTUREBLT, DIB_RGB_COLORS, HBITMAP, HDC, HGDIOBJ,
+    HMONITOR, MONITORINFO, SRCCOPY,
 };
 use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryA};
 use windows_sys::Win32::UI::HiDpi::{
@@ -704,21 +705,7 @@ pub(crate) fn capture_bitblt_with_cursor(
         // Allocate uninitialized capacity so we avoid zero-filling 8–32 MB before `GetDIBits`
         // overwrites every pixel.
         let mut pixels_vec: Vec<u32> = Vec::with_capacity(total_pixels);
-        let mut bmi: BITMAPINFO = core::mem::zeroed();
-        bmi.bmiHeader = BITMAPINFOHEADER {
-            biSize: core::mem::size_of::<BITMAPINFOHEADER>() as u32,
-            biWidth: target.w as i32,
-            // Negative height requests a top-down DIB matching `RawImage` row order.
-            biHeight: -(target.h as i32),
-            biPlanes: 1,
-            biBitCount: 32,
-            biCompression: BI_RGB,
-            biSizeImage: 0,
-            biXPelsPerMeter: 0,
-            biYPelsPerMeter: 0,
-            biClrUsed: 0,
-            biClrImportant: 0,
-        };
+        let mut bmi = super::top_down_bmi(target.w, target.h);
 
         let lines = if blt_ok != 0 {
             GetDIBits(
@@ -757,6 +744,128 @@ pub(crate) fn capture_bitblt_with_cursor(
         Ok(RawImage::with_origin(
             target.x, target.y, target.w, target.h, pixels,
         ))
+    }
+}
+
+/// Persistent Win32 GDI region capturer backed by a single top-down 32-bit `CreateDIBSection`.
+/// Eliminates per-frame kernel DC/bitmap allocation, `GetDIBits` copies, and heap `Vec<u32>` churn
+/// during 30–60 FPS screen recording and scrolling capture.
+pub(crate) struct GdiRegionCapturer {
+    region: Rect,
+    screen_dc: HDC,
+    mem_dc: HDC,
+    dib: HBITMAP,
+    old_obj: HGDIOBJ,
+    bits: *mut u32,
+    len: usize,
+}
+
+impl Drop for GdiRegionCapturer {
+    fn drop(&mut self) {
+        // SAFETY: Releases GDI objects created in `GdiRegionCapturer::new` in reverse order.
+        unsafe {
+            if !self.mem_dc.is_null() && !self.old_obj.is_null() {
+                SelectObject(self.mem_dc, self.old_obj);
+            }
+            if !self.dib.is_null() {
+                DeleteObject(self.dib);
+            }
+            if !self.mem_dc.is_null() {
+                DeleteDC(self.mem_dc);
+            }
+            if !self.screen_dc.is_null() {
+                ReleaseDC(ptr::null_mut(), self.screen_dc);
+            }
+        }
+    }
+}
+
+impl GdiRegionCapturer {
+    pub(crate) fn new(region: Rect) -> Result<Self, i32> {
+        if region.is_empty() {
+            return Err(err::ERR_INVALID_ARG);
+        }
+        let len = (region.w as usize)
+            .checked_mul(region.h as usize)
+            .ok_or(err::ERR_ALLOC_FAILED)?;
+
+        // SAFETY: Standard Win32 `CreateDIBSection` with guaranteed cleanup on failure or `Drop`.
+        unsafe {
+            let screen_dc = GetDC(ptr::null_mut());
+            if screen_dc.is_null() {
+                return Err(err::ERR_CAPTURE_FAILED);
+            }
+            let mem_dc = CreateCompatibleDC(screen_dc);
+            if mem_dc.is_null() {
+                ReleaseDC(ptr::null_mut(), screen_dc);
+                return Err(err::ERR_CAPTURE_FAILED);
+            }
+            let bmi = super::top_down_bmi(region.w, region.h);
+            let mut raw_bits: *mut c_void = ptr::null_mut();
+            let dib = CreateDIBSection(
+                mem_dc,
+                &bmi,
+                DIB_RGB_COLORS,
+                &mut raw_bits,
+                ptr::null_mut(),
+                0,
+            );
+            if dib.is_null() || raw_bits.is_null() {
+                if !dib.is_null() {
+                    DeleteObject(dib);
+                }
+                DeleteDC(mem_dc);
+                ReleaseDC(ptr::null_mut(), screen_dc);
+                return Err(err::ERR_CAPTURE_FAILED);
+            }
+            let old_obj = SelectObject(mem_dc, dib);
+            Ok(Self {
+                region,
+                screen_dc,
+                mem_dc,
+                dib,
+                old_obj,
+                bits: raw_bits.cast::<u32>(),
+                len,
+            })
+        }
+    }
+
+    /// Captures one frame directly into the persistent DIB section and returns a mutable BGRA slice.
+    /// Set `normalize_alpha = false` when feeding MP4/GIF/scroll consumers that ignore the alpha byte.
+    pub(crate) fn capture_slice(
+        &mut self,
+        include_cursor: bool,
+        normalize_alpha: bool,
+    ) -> Result<&mut [u32], i32> {
+        // SAFETY: `self.mem_dc` selects `self.dib` backed by `self.bits[..self.len]`.
+        unsafe {
+            let ok = BitBlt(
+                self.mem_dc,
+                0,
+                0,
+                self.region.w as i32,
+                self.region.h as i32,
+                self.screen_dc,
+                self.region.x,
+                self.region.y,
+                SRCCOPY | CAPTUREBLT,
+            );
+            if ok == 0 {
+                return Err(err::ERR_CAPTURE_FAILED);
+            }
+            if include_cursor {
+                draw_cursor_on_dc(self.mem_dc, self.region);
+            }
+            let _ = GdiFlush();
+            let slice = core::slice::from_raw_parts_mut(self.bits, self.len);
+            if normalize_alpha {
+                for p in slice.iter_mut() {
+                    *p |= 0xFF00_0000;
+                }
+            }
+            Ok(slice)
+        }
     }
 }
 

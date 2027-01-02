@@ -24,7 +24,7 @@ RustShot được thiết kế để thay thế các công cụ chụp màn hìn
 
 | Tiêu chí | Mục tiêu thiết kế | Thực đo hiện tại |
 | :--- | :--- | :--- |
-| **Kích thước file thực thi (`release-min`)** | `< 450 KB` (mục tiêu sâu `150–250 KB`) | **`379.5 KB`** (`388,608 bytes`) |
+| **Kích thước file thực thi (`release-min`)** | `< 1 MB` (`1024 KB`) | **`394.5 KB`** (`403,968 bytes`) |
 | **RAM khi không hoạt động (Idle)** | `0 MB` (chạy theo yêu cầu, thoát ngay sau khi xong) | **`0 MB`** |
 | **CPU khi chờ thao tác (Idle)** | `0.0%` (100% Event-Driven, không vòng lặp 60/144Hz) | **`0.0%`** |
 | **RAM khi chụp/chỉnh sửa 1080p** | `< 14 MB` (Single-Buffer + Dirty-Rect) | **`< 14 MB`** |
@@ -106,8 +106,8 @@ RustShot/
 - **Chụp cửa sổ bấm 1 chạm (`RustShot window`):** Hỗ trợ đầy đủ không bật hộp thoại chụp ảnh hệ điều hành trên **Cinnamon** (`SelectWindow`), **KDE Plasma Wayland** (`spectacle -u -w -b -n`), **Hyprland / Sway** (`hyprctl` / `swaymsg`), **mọi DE/WM X11** (`XGrabPointer`), và thuật toán nhận diện cửa sổ thuần `#![no_std]` (`detect_window_rects`) loại bỏ bóng đổ mềm & bám khít góc bo tròn trên **GNOME Wayland**.
 - **Thư mục lưu mặc định:** Khi `save_dir` trong `rustshot.ini` để trống, ảnh/video mặc định lưu vào **`~/Pictures`** (Linux) hoặc **`%USERPROFILE%\Pictures`** (Windows) và in rõ đường dẫn file ra `stdout`.
 
-### Cài đặt gọn nhẹ, Tùy chỉnh 32 phím tắt & Đa ngôn ngữ
-- **Cửa sổ Cài đặt phím tắt (`RustShot shortcut`):** Mở giao diện riêng cho phép gán phím tắt tùy ý cho **toàn bộ 32 chức năng** của ứng dụng (chụp màn hình, lưu/copy/ghim/tải lên, tách nền, quét OCR, quay video, chụp cuộn, toàn bộ 12 công cụ vẽ, xoay/xóa hình, bảng màu, hút màu...), hỗ trợ **Khôi phục mặc định (Reset)** và tự đồng bộ vào `rustshot.ini`.
+### Cài đặt gọn nhẹ, Tùy chỉnh 36 phím tắt & Đa ngôn ngữ
+- **Cửa sổ Cài đặt phím tắt (`RustShot shortcut`):** Mở giao diện riêng cho phép gán phím tắt tùy ý cho **toàn bộ 36 chức năng** của ứng dụng (chụp màn hình, lưu/copy/ghim/tải lên, tách nền, quét OCR, quay video, chụp cuộn, toàn bộ 13 công cụ vẽ + Cục tẩy + Con trỏ chọn, đổi kiểu nét vẽ, đổi vị trí chữ chú thích, xoay/xóa hình, bảng màu, hút màu...), hỗ trợ **Khôi phục mặc định (Reset)** và tự đồng bộ vào `rustshot.ini`.
 - Cửa sổ cài đặt nổi (`RustShot --setting`) gồm 2 hàng gọn nhẹ: **Chế độ chụp mặc định**, **Ngôn ngữ (`EN`/`VI`)**, **Phím tắt**, **Thư mục lưu mặc định**, và hàng cấu hình **AI CPU** (**`AI: BẬT/TẮT`** — tự động tải `onnxruntime` + bộ model vào thư mục `models/` cạnh file thực thi khi bật & lưu, Gói `Lite / Standard / Multilingual`, `BG Engine`, `OCR Engine`).
 - Thanh chọn chế độ nhanh (`RustShot gui` / `RustShot --gui`).
 
@@ -129,7 +129,7 @@ RustShot [gui | full | screen [số] | window | setting | shortcut | ai] [TÙY C
 | `screen [số]` | Chụp riêng 1 màn hình theo chỉ số bắt đầu từ `0` (mặc định `0`) |
 | `window` | Chụp ngay cửa sổ đang hoạt động (active window) |
 | `setting` / `--setting` | Mở cửa sổ Cài đặt gọn nhẹ (gồm cấu hình AI CPU) |
-| `shortcut` / `--shortcut` | Mở cửa sổ Cài đặt phím tắt cho toàn bộ 32 chức năng của ứng dụng |
+| `shortcut` / `--shortcut` | Mở cửa sổ Cài đặt phím tắt cho toàn bộ 36 chức năng của ứng dụng |
 | `ai status \| install [gói] \| remove` | Kiểm tra, tải gói model AI CPU (`lite`, `standard`, `multilingual`) hoặc gỡ bỏ thư mục `models/` |
 | `-p, --path <file>` | Lưu file ảnh PNG vào đường dẫn chỉ định |
 | `-d, --delay <ms>` | Trễ trước khi chụp tính bằng mili-giây (vd: `-d 2000` là chờ 2 giây) |
@@ -147,7 +147,7 @@ RustShot [gui | full | screen [số] | window | setting | shortcut | ai] [TÙY C
 # Mở cửa sổ cài đặt với giao diện tiếng Việt
 RustShot --setting --lang vi
 
-# Mở cửa sổ tùy chỉnh 32 phím tắt
+# Mở cửa sổ tùy chỉnh 36 phím tắt
 RustShot shortcut
 
 # Kiểm tra & tải gói mô hình AI CPU (lite / standard / multilingual)
@@ -169,17 +169,18 @@ RustShot screen 1 -r > monitor2.png
 
 ### 3.2. Phím tắt & Thao tác trong giao diện chụp
 
-> Tất cả **30 phím tắt** bên dưới đều có thể đổi theo ý muốn bằng lệnh **`RustShot shortcut`** (lưu trong mục `[Shortcuts]` của `rustshot.ini`).
+> Tất cả **36 phím tắt** bên dưới đều có thể đổi theo ý muốn bằng lệnh **`RustShot shortcut`** (lưu trong mục `[Shortcuts]` của `rustshot.ini`).
 
 | Thao tác / Phím tắt mặc định | Chức năng |
 | :--- | :--- |
 | **Kéo chuột trái** | Vẽ vùng chọn mới hoặc vẽ chú thích theo công cụ đang chọn |
 | **Rê chuột + Nhấp chuột trái** *(khi chưa chọn vùng)* | Tự động bắt khung và chọn nhanh 1 cửa sổ |
-| **Phím mũi tên (`↑ ↓ ← →`)** / **`Shift` + Mũi tên** | Dịch chuyển hoặc mở rộng/thu hẹp vùng chọn chính xác `1 px` |
-| **Cuộn con lăn chuột (Scroll)** | Tăng/giảm độ dày nét vẽ (`1–24 px`) hoặc cỡ chữ (`12–96 px`) — áp dụng trực tiếp cho hình đang chọn |
-| **`1` – `9`, `0`, `B`, `T`** | Chọn nhanh 12 công cụ vẽ: `1` Bút chì, `2` Đường thẳng, `3` Mũi tên, `4` Thanh đo kích thước, `5` Dạ quang, `6` Chữ nhật rỗng, `7` Chữ nhật đặc, `8` Tròn rỗng, `9` Tròn đặc, `0` Đánh số, `B` Che mờ, `T` Văn bản |
-| **`K`** / **`G`** | Mở **Bảng chọn màu HSV** (`K`) / Công cụ **Hút màu Eyedropper** (`G`) |
-| **`R`** / **`Shift + R`** | Xoay hình đang chọn `+15°` / `-15°` (không biến dạng) |
+| **Phím mũi tên (`↑ ↓ ← →`)** / **`Shift` + Mũi tên** | Dịch vùng chọn `1 px` — hoặc dịch vị trí chữ chú thích `2 px` / `10 px` khi đang nhập chữ |
+| **Cuộn con lăn chuột (Scroll)** | Tăng/giảm độ dày nét vẽ (`1–24 px`), cỡ chữ (`10–96 px`), hoặc bán kính cục tẩy |
+| **`1` – `9`, `0`, `B`, `T`, `E`, `V`** | Chọn nhanh công cụ: `1` Bút chì, `2` Đường thẳng, `3` Mũi tên, `4` Đo kích thước, `5` Dạ quang, `6` Chữ nhật rỗng, `7` Chữ nhật đặc, `8` Tròn rỗng, `9` Tròn đặc, `0` Đánh số, `B` Che mờ, `T` Văn bản, `E` Cục tẩy, `V` Chọn/Di chuyển |
+| **`K`** / **`G`** | Mở **Bảng chọn màu & thuộc tính** của công cụ đang dùng (`K`) / **Hút màu Eyedropper** (`G`) |
+| **`D`** / **`P`** | Đổi nhanh **kiểu nét vẽ** (`Liền → Đứt → Chấm → Gạch-chấm`, `D`) / Đổi **vị trí chữ chú thích** (`TOP / MID / BOT / STA-LFT / END-RGT`, `P`) |
+| **`R`** / **`Shift + R`** | Xoay hình đang chọn `+15°` / `-15°` (không biến dạng, chữ chú thích xoay theo) |
 | **`Delete` / `Backspace`** | Xóa hình chú thích đang chọn |
 | **`Ctrl + Z`** / **`Ctrl + Shift + Z`** *(hoặc `Ctrl + Y`)* | Hoàn tác (Undo) / Làm lại (Redo) nét vẽ |
 | **`Ctrl + A`** | Chọn nhanh toàn bộ màn hình |

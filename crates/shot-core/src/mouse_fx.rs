@@ -10,6 +10,8 @@
 
 use alloc::vec::Vec;
 
+use crate::math::{floor_i32, sqrt_f32};
+
 use crate::raster::{
     blend_pixel, draw_capsule_aa, draw_circle_fill_aa, draw_circle_ring_aa,
     draw_rounded_rect_fill_aa, draw_rounded_rect_stroke_aa,
@@ -272,7 +274,7 @@ pub fn render_large_cursor_rgba(buf: &mut [u32], size: u32, shape: CursorShape, 
         };
         let dx = apx - abx * t;
         let dy = apy - aby * t;
-        approx_sqrt(dx * dx + dy * dy)
+        sqrt_f32(dx * dx + dy * dy)
     };
 
     // Helper: point-in-convex/simple polygon (even-odd ray test) + min edge distance.
@@ -326,7 +328,7 @@ pub fn render_large_cursor_rgba(buf: &mut [u32], size: u32, shape: CursorShape, 
                     // Palm rounded box centered at (24.5, 31.0), half-extents (11.0, 9.5), r=5.0
                     let qx = (px - 24.5 * s).abs() - 6.0 * s;
                     let qy = (py - 31.0 * s).abs() - 4.5 * s;
-                    let d_palm = approx_sqrt(qx.max(0.0) * qx.max(0.0) + qy.max(0.0) * qy.max(0.0))
+                    let d_palm = sqrt_f32(qx.max(0.0) * qx.max(0.0) + qy.max(0.0) * qy.max(0.0))
                         + qx.max(qy).min(0.0)
                         - 5.5 * s;
                     d_idx.min(d_mid).min(d_rng).min(d_pnk).min(d_thm).min(d_palm)
@@ -384,16 +386,20 @@ pub fn render_magnifier_standalone(
     out_buf[..n].fill(0x0000_0000);
     let half = (out_size as f32) * 0.5;
     let radius = half - 2.5;
+    let r0_sq = radius * radius;
+    let r1_sq = (radius + 1.2) * (radius + 1.2);
+    let r2_sq = (radius + 2.2) * (radius + 2.2);
     let swi = sw as i32;
     let shi = sh as i32;
 
     for y in 0..out_size {
         let dy = y as f32 + 0.5 - half;
+        let dy2 = dy * dy;
         let row = (y as usize) * (out_size as usize);
         for x in 0..out_size {
             let dx = x as f32 + 0.5 - half;
-            let dist = approx_sqrt(dx * dx + dy * dy);
-            if dist <= radius {
+            let d2 = dx * dx + dy2;
+            if d2 <= r0_sq {
                 // 2× nearest-neighbor zoom centered on `(cx, cy)`.
                 let sx = (cx + floor_i32(dx * 0.5)).clamp(0, swi - 1) as usize;
                 let sy = (cy + floor_i32(dy * 0.5)).clamp(0, shi - 1) as usize;
@@ -407,13 +413,12 @@ pub fn render_magnifier_standalone(
                     px = blend_pixel(px, 0xCCEA_580C);
                 }
                 out_buf[row + x as usize] = px;
-            } else if dist <= radius + 2.2 {
-                let border_col = if dist <= radius + 1.2 {
+            } else if d2 <= r2_sq {
+                out_buf[row + x as usize] = if d2 <= r1_sq {
                     0xFFEA_580C
                 } else {
                     0xFF18_1A1F
                 };
-                out_buf[row + x as usize] = border_col;
             }
         }
     }
@@ -478,29 +483,7 @@ pub fn render_mouse_effects_on_frame(
 
     // 2. Cursor Spotlight (soft translucent golden halo around cursor).
     if cfg.spotlight && in_bounds {
-        let r_max = 26i32;
-        let y0 = (ly - r_max).max(0);
-        let y1 = (ly + r_max).min(h as i32 - 1);
-        let x0 = (lx - r_max).max(0);
-        let x1 = (lx + r_max).min(w as i32 - 1);
-        let r2_max = (r_max * r_max) as f32;
-        for py in y0..=y1 {
-            let dy = (py - ly) as f32;
-            let row = (py as usize) * (w as usize);
-            for px_i in x0..=x1 {
-                let dx = (px_i - lx) as f32;
-                let d2 = dx * dx + dy * dy;
-                if d2 < r2_max {
-                    // Smooth radial falloff: ~38% alpha at center fading to 0 at edge.
-                    let t = 1.0 - (d2 / r2_max);
-                    let a = ((t * t) * 105.0) as u32;
-                    if a > 0 {
-                        let glow = (a << 24) | 0x00FA_CC15;
-                        pixels[row + px_i as usize] = blend_pixel(pixels[row + px_i as usize], glow);
-                    }
-                }
-            }
-        }
+        draw_spotlight_impl(pixels, w, h, lx, ly, 105.0, blend_pixel);
     }
 
     // 3. Click Ripples (expanding rings on mouse clicks).
@@ -514,13 +497,7 @@ pub fn render_mouse_effects_on_frame(
             let t = (age as f32) / (RIPPLE_DURATION_US as f32);
             let rad = 6.0 + t * 28.0;
             let alpha = ((1.0 - t) * 235.0) as u32;
-            let rgb = if (rip.button & MOUSE_BTN_RIGHT) != 0 {
-                0x0038_BDF8 // Sky blue for right-click
-            } else if (rip.button & MOUSE_BTN_MIDDLE) != 0 {
-                0x0022_C55E // Green for middle-click
-            } else {
-                0x00F5_9E0B // Amber/Orange for left-click
-            };
+            let rgb = ripple_color_rgb(rip.button);
             let rx = (rip.x - origin_x) as f32;
             let ry = (rip.y - origin_y) as f32;
             draw_circle_ring_aa(pixels, band, rx, ry, rad, 1.8, (alpha << 24) | rgb);
@@ -566,30 +543,104 @@ pub fn render_mouse_effects_on_frame(
 
     // 5. Mouse Button HUD (compact mouse graphic in bottom-right corner showing pressed buttons).
     if cfg.mouse_hud && w >= 64 && h >= 80 {
-        let mw = 40.0f32;
-        let mh = 56.0f32;
-        let mx = (w as f32) - mw - 14.0;
-        let my = (h as f32) - mh - 14.0;
+        let mx = (w as f32) - 40.0 - 14.0;
+        let my = (h as f32) - 56.0 - 14.0;
+        draw_mouse_hud_shapes(pixels, band, mx, my, rt.buttons_down, false);
+    }
+}
 
-        // Outer translucent dark pill body.
-        draw_rounded_rect_fill_aa(pixels, band, mx, my, mw, mh, 18.0, 0xD818_1A1F);
-        // Active button highlights inside the top half of the mouse.
-        if (rt.buttons_down & MOUSE_BTN_LEFT) != 0 {
-            draw_rounded_rect_fill_aa(pixels, band, mx + 3.0, my + 3.0, 15.5, 21.0, 8.0, 0xF0EA_580C);
+/// Shared vector geometry for the compact 40×56 Mouse Button HUD.
+/// When `opaque` is `true`, draws at full alpha into a scratch tile for premultiplied compositing;
+/// when `false`, blends translucent colors directly onto an opaque video frame.
+fn draw_mouse_hud_shapes(
+    buf: &mut [u32],
+    band: Rect,
+    mx: f32,
+    my: f32,
+    buttons_down: u8,
+    opaque: bool,
+) {
+    let (body_col, left_col, right_col, mid_idle, sep_col, stroke_col) = if opaque {
+        (
+            0xFF18_1A1F,
+            0xFFEA_580C,
+            0xFF38_BDF8,
+            0xFF9C_A3AF,
+            0xFF6B_7280,
+            0xFFE5_E7EB,
+        )
+    } else {
+        (
+            0xD818_1A1F,
+            0xF0EA_580C,
+            0xF038_BDF8,
+            0xCC9C_A3AF,
+            0x999C_A3AF,
+            0xE6E5_E7EB,
+        )
+    };
+    draw_rounded_rect_fill_aa(buf, band, mx, my, 40.0, 56.0, 18.0, body_col);
+    if (buttons_down & MOUSE_BTN_LEFT) != 0 {
+        draw_rounded_rect_fill_aa(buf, band, mx + 3.0, my + 3.0, 15.5, 21.0, 8.0, left_col);
+    }
+    if (buttons_down & MOUSE_BTN_RIGHT) != 0 {
+        draw_rounded_rect_fill_aa(buf, band, mx + 21.5, my + 3.0, 15.5, 21.0, 8.0, right_col);
+    }
+    let mid_col = if (buttons_down & MOUSE_BTN_MIDDLE) != 0 {
+        0xFF22_C55E
+    } else {
+        mid_idle
+    };
+    draw_rounded_rect_fill_aa(buf, band, mx + 17.5, my + 8.0, 5.0, 11.0, 2.5, mid_col);
+    draw_capsule_aa(buf, band, mx + 3.0, my + 25.5, mx + 37.0, my + 25.5, 0.7, sep_col);
+    draw_rounded_rect_stroke_aa(buf, band, mx, my, 40.0, 56.0, 18.0, 1.1, stroke_col);
+}
+
+#[inline]
+fn draw_spotlight_impl(
+    pixels: &mut [u32],
+    w: u32,
+    h: u32,
+    lx: i32,
+    ly: i32,
+    peak_alpha: f32,
+    blend: fn(u32, u32) -> u32,
+) {
+    let r_max = 26i32;
+    let y0 = (ly - r_max).max(0);
+    let y1 = (ly + r_max).min(h as i32 - 1);
+    let x0 = (lx - r_max).max(0);
+    let x1 = (lx + r_max).min(w as i32 - 1);
+    let r2_max = (r_max * r_max) as f32;
+    let inv_r2 = 1.0 / r2_max;
+    let wi = w as usize;
+    for py in y0..=y1 {
+        let dy = (py - ly) as f32;
+        let dy2 = dy * dy;
+        let row = (py as usize) * wi;
+        for px_i in x0..=x1 {
+            let dx = (px_i - lx) as f32;
+            let d2 = dx * dx + dy2;
+            if d2 < r2_max {
+                let t = 1.0 - d2 * inv_r2;
+                let a = ((t * t) * peak_alpha) as u32;
+                if a > 0 {
+                    let idx = row + px_i as usize;
+                    pixels[idx] = blend(pixels[idx], (a << 24) | 0x00FA_CC15);
+                }
+            }
         }
-        if (rt.buttons_down & MOUSE_BTN_RIGHT) != 0 {
-            draw_rounded_rect_fill_aa(pixels, band, mx + 21.5, my + 3.0, 15.5, 21.0, 8.0, 0xF038_BDF8);
-        }
-        // Center scroll wheel / middle button pill.
-        let mid_col = if (rt.buttons_down & MOUSE_BTN_MIDDLE) != 0 {
-            0xFF22_C55E
-        } else {
-            0xCC9C_A3AF
-        };
-        draw_rounded_rect_fill_aa(pixels, band, mx + 17.5, my + 8.0, 5.0, 11.0, 2.5, mid_col);
-        // Horizontal separator below buttons & crisp outline.
-        draw_capsule_aa(pixels, band, mx + 3.0, my + 25.5, mx + mw - 3.0, my + 25.5, 0.7, 0x999C_A3AF);
-        draw_rounded_rect_stroke_aa(pixels, band, mx, my, mw, mh, 18.0, 1.1, 0xE6E5_E7EB);
+    }
+}
+
+#[inline]
+const fn ripple_color_rgb(button: u8) -> u32 {
+    if (button & MOUSE_BTN_RIGHT) != 0 {
+        0x0038_BDF8 // Sky blue for right-click
+    } else if (button & MOUSE_BTN_MIDDLE) != 0 {
+        0x0022_C55E // Green for middle-click
+    } else {
+        0x00F5_9E0B // Amber/Orange for left-click
     }
 }
 
@@ -649,28 +700,7 @@ pub fn render_mouse_effects_overlay_premul(
 
     // 1. Live Cursor Spotlight (translucent golden radial glow).
     if cfg.spotlight && in_bounds {
-        let r_max = 26i32;
-        let y0 = (ly - r_max).max(0);
-        let y1 = (ly + r_max).min(h as i32 - 1);
-        let x0 = (lx - r_max).max(0);
-        let x1 = (lx + r_max).min(w as i32 - 1);
-        let r2_max = (r_max * r_max) as f32;
-        for py in y0..=y1 {
-            let dy = (py - ly) as f32;
-            let row = (py as usize) * wi;
-            for px_i in x0..=x1 {
-                let dx = (px_i - lx) as f32;
-                let d2 = dx * dx + dy * dy;
-                if d2 < r2_max {
-                    let t = 1.0 - (d2 / r2_max);
-                    let a = ((t * t) * 115.0) as u32;
-                    if a > 0 {
-                        let idx = row + px_i as usize;
-                        pixels[idx] = blend_premul(pixels[idx], (a << 24) | 0x00FA_CC15);
-                    }
-                }
-            }
-        }
+        draw_spotlight_impl(pixels, w, h, lx, ly, 115.0, blend_premul);
     }
 
     // 2. Live Click Ripples (smooth expanding ring + soft center pulse).
@@ -684,13 +714,7 @@ pub fn render_mouse_effects_overlay_premul(
             let t = (age as f32) / (RIPPLE_DURATION_US as f32);
             let rad = 6.0 + t * 28.0;
             let alpha = ((1.0 - t) * 235.0) as u32;
-            let rgb = if (rip.button & MOUSE_BTN_RIGHT) != 0 {
-                0x0038_BDF8
-            } else if (rip.button & MOUSE_BTN_MIDDLE) != 0 {
-                0x0022_C55E
-            } else {
-                0x00F5_9E0B
-            };
+            let rgb = ripple_color_rgb(rip.button);
             let cx = (rip.x - origin_x) as f32;
             let cy = (rip.y - origin_y) as f32;
             let r_outer = rad + 2.8;
@@ -700,10 +724,11 @@ pub fn render_mouse_effects_overlay_premul(
             let x1 = (floor_i32(cx + r_outer) + 1).min(w as i32 - 1);
             for py in y0..=y1 {
                 let dy = (py as f32 + 0.5) - cy;
+                let dy2 = dy * dy;
                 let row = (py as usize) * wi;
                 for px_i in x0..=x1 {
                     let dx = (px_i as f32 + 0.5) - cx;
-                    let d = approx_sqrt(dx * dx + dy * dy);
+                    let d = sqrt_f32(dx * dx + dy2);
                     let ring_cov = (2.1 - (d - rad).abs()).clamp(0.0, 1.0);
                     let mut a = ((ring_cov * (alpha as f32)) + 0.5) as u32;
                     if t < 0.55 && d < rad * 0.65 {
@@ -727,22 +752,8 @@ pub fn render_mouse_effects_overlay_premul(
         const HUD_H: u32 = 60;
         let mut hud = [0u32; (HUD_W * HUD_H) as usize];
         let hband = Rect::new(0, 0, HUD_W, HUD_H);
-        // Render opaque HUD contents onto a small scratch tile, then premultiply at 85% alpha.
-        draw_rounded_rect_fill_aa(&mut hud, hband, 2.0, 2.0, 40.0, 56.0, 18.0, 0xFF18_1A1F);
-        if (rt.buttons_down & MOUSE_BTN_LEFT) != 0 {
-            draw_rounded_rect_fill_aa(&mut hud, hband, 5.0, 5.0, 15.5, 21.0, 8.0, 0xFFEA_580C);
-        }
-        if (rt.buttons_down & MOUSE_BTN_RIGHT) != 0 {
-            draw_rounded_rect_fill_aa(&mut hud, hband, 23.5, 5.0, 15.5, 21.0, 8.0, 0xFF38_BDF8);
-        }
-        let mid_col = if (rt.buttons_down & MOUSE_BTN_MIDDLE) != 0 {
-            0xFF22_C55E
-        } else {
-            0xFF9C_A3AF
-        };
-        draw_rounded_rect_fill_aa(&mut hud, hband, 19.5, 10.0, 5.0, 11.0, 2.5, mid_col);
-        draw_capsule_aa(&mut hud, hband, 5.0, 27.5, 39.0, 27.5, 0.7, 0xFF6B_7280);
-        draw_rounded_rect_stroke_aa(&mut hud, hband, 2.0, 2.0, 40.0, 56.0, 18.0, 1.1, 0xFFE5_E7EB);
+        // Render opaque HUD contents onto a small scratch tile, then premultiply at 86% alpha.
+        draw_mouse_hud_shapes(&mut hud, hband, 2.0, 2.0, rt.buttons_down, true);
 
         let ox = (w as i32) - (HUD_W as i32) - 12;
         let oy = (h as i32) - (HUD_H as i32) - 12;
@@ -810,24 +821,6 @@ pub fn synthesize_click_wav_48k(is_right: bool) -> Vec<u8> {
         wav.extend_from_slice(&sample.to_le_bytes());
     }
     wav
-}
-
-#[inline]
-fn floor_i32(v: f32) -> i32 {
-    let i = v as i32;
-    if (i as f32) > v { i - 1 } else { i }
-}
-
-#[inline]
-fn approx_sqrt(x: f32) -> f32 {
-    if x <= 0.0 {
-        return 0.0;
-    }
-    let mut g = if x > 1.0 { x * 0.5 } else { 1.0 };
-    for _ in 0..6 {
-        g = 0.5 * (g + x / g);
-    }
-    g
 }
 
 #[cfg(test)]

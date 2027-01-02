@@ -16,6 +16,7 @@ use shot_core::raster::bake_export_with_mask_algo;
 use shot_core::rec_ui::RecordFormat;
 use shot_core::{AppState, DefaultCaptureMode, OverlayAction, OverlayConfig, RawImage, Rect};
 use shot_platform::io::{sleep_ms, write_file_bytes, write_stderr, write_stdout};
+use shot_platform::ort::join_native_path as join_path;
 use shot_platform::{create_backend, init_dpi_awareness, PlatformBackend};
 
 fn write_err_code(prefix: &[u8], code: i32) {
@@ -30,22 +31,6 @@ fn exe_dir() -> Option<String> {
     let exe = std::env::current_exe().ok()?;
     let parent = exe.parent()?;
     Some(parent.to_string_lossy().into_owned())
-}
-
-fn join_path(dir: &str, file: &str) -> String {
-    if dir.is_empty() {
-        return String::from(file);
-    }
-    let mut out = String::with_capacity(dir.len() + file.len() + 1);
-    out.push_str(dir);
-    if !out.ends_with('\\') && !out.ends_with('/') {
-        #[cfg(windows)]
-        out.push('\\');
-        #[cfg(not(windows))]
-        out.push('/');
-    }
-    out.push_str(file);
-    out
 }
 
 fn save_app_config(cfg: &AppConfig) -> Result<(), i32> {
@@ -234,7 +219,7 @@ fn run() -> i32 {
     // Parse CLI arguments BEFORE touching DPI/disk config so `--version` / invalid args
     // exit in minimal time with zero unnecessary filesystem I/O.
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let opts = match parse_args(&args) {
+    let mut opts = match parse_args(&args) {
         Ok(o) => o,
         Err(e) => {
             let _ = write_stderr(e.as_bytes());
@@ -248,7 +233,7 @@ fn run() -> i32 {
     }
 
     init_dpi_awareness();
-    let cfg = load_app_config();
+    let mut cfg = load_app_config();
     let active_lang = opts.language.unwrap_or(cfg.language);
 
     if opts.command == Command::Help {
@@ -301,18 +286,17 @@ fn run() -> i32 {
     match effective_cmd {
         Command::Help | Command::Version | Command::Default => 0,
         Command::Settings => {
-            let mut edit_cfg = cfg.clone();
-            edit_cfg.language = active_lang;
-            match backend.run_settings_dialog(&mut edit_cfg) {
+            cfg.language = active_lang;
+            match backend.run_settings_dialog(&mut cfg) {
                 Ok(true) => {
-                    if let Err(code) = save_app_config(&edit_cfg) {
+                    if let Err(code) = save_app_config(&cfg) {
                         write_err_code(b"error: save config failed: ", code);
                         return 1;
                     }
                     // When AI is enabled in Settings, automatically download any missing runtime/models
                     // for the chosen AI profile (`lite` / `standard` / `multilingual`).
-                    if edit_cfg.ai.enabled {
-                        let _ = ai_cmd::ensure_ai_models_installed(&backend, &edit_cfg);
+                    if cfg.ai.enabled {
+                        let _ = ai_cmd::ensure_ai_models_installed(&backend, &cfg);
                     }
                     0
                 }
@@ -324,11 +308,10 @@ fn run() -> i32 {
             }
         }
         Command::Shortcuts => {
-            let mut edit_cfg = cfg.clone();
-            edit_cfg.language = active_lang;
-            match backend.run_shortcuts_dialog(&mut edit_cfg) {
+            cfg.language = active_lang;
+            match backend.run_shortcuts_dialog(&mut cfg) {
                 Ok(true) => {
-                    if let Err(code) = save_app_config(&edit_cfg) {
+                    if let Err(code) = save_app_config(&cfg) {
                         write_err_code(b"error: save config failed: ", code);
                         return 1;
                     }
@@ -343,8 +326,6 @@ fn run() -> i32 {
         }
         Command::Ai(action) => ai_cmd::run_ai_command(&backend, action, &cfg),
         Command::Gui => {
-            // Enumerate visible windows BEFORE opening the overlay so hover-to-select snaps cleanly.
-            let raw_windows = backend.enumerate_windows();
             let bg = match backend.capture_screen(None) {
                 Ok(i) => i,
                 Err(code) => {
@@ -352,16 +333,6 @@ fn run() -> i32 {
                     return 1;
                 }
             };
-            let full_local = bg.full_rect();
-            let mut local_windows: Vec<Rect> = raw_windows
-                .into_iter()
-                .filter_map(|r| {
-                    Rect::new(r.x - bg.origin_x, r.y - bg.origin_y, r.w, r.h).intersect(full_local)
-                })
-                .collect();
-            if local_windows.is_empty() {
-                local_windows = detect_window_rects(&bg);
-            }
 
             let ovl_cfg = OverlayConfig {
                 accept_on_select: opts.accept_on_select || cfg.accept_on_select,
@@ -379,7 +350,6 @@ fn run() -> i32 {
             let mut state = AppState::with_config(ovl_cfg, bg.width, bg.height);
             state.shortcuts = cfg.shortcuts.clone();
             state.ai_config = cfg.ai.clone();
-            state.set_window_rects(local_windows);
             state.active_color = cfg.default_color;
             state.thickness = cfg.default_thickness;
             state.text_font_size = cfg.default_font_size;
@@ -406,26 +376,30 @@ fn run() -> i32 {
             };
 
             let bg_algo = state.ai_config.bg_engine.non_ai_algo();
+            let bake_or_keep = |bg: RawImage, rect: Rect| -> (RawImage, Rect) {
+                if state.store.is_empty() && !state.bg_remove_mode.is_active() {
+                    (bg, rect)
+                } else {
+                    let baked = bake_export_with_mask_algo(
+                        &bg,
+                        rect,
+                        &state.store,
+                        state.bg_remove_mode,
+                        state.bg_remove_tolerance,
+                        bg_algo,
+                        cached_mask(rect),
+                    );
+                    drop(bg);
+                    let full = baked.full_rect();
+                    (baked, full)
+                }
+            };
 
             match action {
                 OverlayAction::Cancel => 0,
                 OverlayAction::Save(rect) => {
-                    if state.store.is_empty() && !state.bg_remove_mode.is_active() {
-                        export_capture(&backend, bg, rect, &opts, &cfg, false)
-                    } else {
-                        let baked = bake_export_with_mask_algo(
-                            &bg,
-                            rect,
-                            &state.store,
-                            state.bg_remove_mode,
-                            state.bg_remove_tolerance,
-                            bg_algo,
-                            cached_mask(rect),
-                        );
-                        drop(bg);
-                        let full = baked.full_rect();
-                        export_capture(&backend, baked, full, &opts, &cfg, false)
-                    }
+                    let (img, crop) = bake_or_keep(bg, rect);
+                    export_capture(&backend, img, crop, &opts, &cfg, false)
                 }
                 OverlayAction::SaveAs(rect) => {
                     let (y, mo, d, h, mi, s) = backend.local_timestamp();
@@ -436,44 +410,15 @@ fn run() -> i32 {
                         Ok(None) => return 0,
                         Err(_) => auto_save_path(&backend, &cfg),
                     };
-                    let mut save_opts = opts.clone();
-                    save_opts.path = Some(chosen);
-                    save_opts.clipboard = false;
-                    save_opts.raw_stdout = false;
-                    if state.store.is_empty() && !state.bg_remove_mode.is_active() {
-                        export_capture(&backend, bg, rect, &save_opts, &cfg, false)
-                    } else {
-                        let baked = bake_export_with_mask_algo(
-                            &bg,
-                            rect,
-                            &state.store,
-                            state.bg_remove_mode,
-                            state.bg_remove_tolerance,
-                            bg_algo,
-                            cached_mask(rect),
-                        );
-                        drop(bg);
-                        let full = baked.full_rect();
-                        export_capture(&backend, baked, full, &save_opts, &cfg, false)
-                    }
+                    opts.path = Some(chosen);
+                    opts.clipboard = false;
+                    opts.raw_stdout = false;
+                    let (img, crop) = bake_or_keep(bg, rect);
+                    export_capture(&backend, img, crop, &opts, &cfg, false)
                 }
                 OverlayAction::Copy(rect) => {
-                    if state.store.is_empty() && !state.bg_remove_mode.is_active() {
-                        export_capture(&backend, bg, rect, &opts, &cfg, true)
-                    } else {
-                        let baked = bake_export_with_mask_algo(
-                            &bg,
-                            rect,
-                            &state.store,
-                            state.bg_remove_mode,
-                            state.bg_remove_tolerance,
-                            bg_algo,
-                            cached_mask(rect),
-                        );
-                        drop(bg);
-                        let full = baked.full_rect();
-                        export_capture(&backend, baked, full, &opts, &cfg, true)
-                    }
+                    let (img, crop) = bake_or_keep(bg, rect);
+                    export_capture(&backend, img, crop, &opts, &cfg, true)
                 }
                 OverlayAction::Pin(rect) => {
                     if let Err(code) = pin::open_pinned_region(
@@ -584,21 +529,9 @@ fn run() -> i32 {
                     }
                 }
                 OverlayAction::Upload(rect) => {
-                    let png = if state.store.is_empty() && !state.bg_remove_mode.is_active() {
-                        backend.encode_png(&bg, rect)
-                    } else {
-                        let baked = bake_export_with_mask_algo(
-                            &bg,
-                            rect,
-                            &state.store,
-                            state.bg_remove_mode,
-                            state.bg_remove_tolerance,
-                            bg_algo,
-                            cached_mask(rect),
-                        );
-                        backend.encode_png(&baked, baked.full_rect())
-                    };
-                    drop(bg);
+                    let (img, crop) = bake_or_keep(bg, rect);
+                    let png = backend.encode_png(&img, crop);
+                    drop(img);
                     let png = match png {
                         Ok(p) => p,
                         Err(code) => {
@@ -626,21 +559,9 @@ fn run() -> i32 {
                     }
                 }
                 OverlayAction::OpenExternal(rect) => {
-                    let png = if state.store.is_empty() && !state.bg_remove_mode.is_active() {
-                        backend.encode_png(&bg, rect)
-                    } else {
-                        let baked = bake_export_with_mask_algo(
-                            &bg,
-                            rect,
-                            &state.store,
-                            state.bg_remove_mode,
-                            state.bg_remove_tolerance,
-                            bg_algo,
-                            cached_mask(rect),
-                        );
-                        backend.encode_png(&baked, baked.full_rect())
-                    };
-                    drop(bg);
+                    let (img, crop) = bake_or_keep(bg, rect);
+                    let png = backend.encode_png(&img, crop);
+                    drop(img);
                     let png = match png {
                         Ok(p) => p,
                         Err(code) => {

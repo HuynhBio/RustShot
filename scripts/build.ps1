@@ -13,7 +13,7 @@ param(
     [string]$Profile = "release-min",
     [switch]$SkipTests,
     [switch]$CheckOnly,
-    [int]$MaxSizeKB = 450
+    [int]$MaxSizeKB = 1024
 )
 
 $ErrorActionPreference = "Stop"

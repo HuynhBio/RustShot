@@ -3,7 +3,6 @@
 //! Used automatically on Windows when ONNX OCR models are not installed or when `ocr_engine = os_native`.
 
 use alloc::string::String;
-use alloc::vec::Vec;
 use core::ffi::c_void;
 use core::ptr;
 
@@ -128,7 +127,7 @@ impl WinRtApi {
     }
 
     unsafe fn factory(&self, class_name: &str, iid: &GUID) -> Result<*mut c_void, i32> {
-        let wide: Vec<u16> = class_name.encode_utf16().collect();
+        let wide = super::to_wide(class_name);
         let mut hs: HString = ptr::null_mut();
         if (self.win_create_str)(wide.as_ptr(), wide.len() as u32, &mut hs) < 0 {
             return Err(err::ERR_UNSUPPORTED);

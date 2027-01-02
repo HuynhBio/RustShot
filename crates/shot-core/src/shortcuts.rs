@@ -16,7 +16,7 @@ use crate::{theme, Rect};
 
 /// Logical dimensions of the Shortcuts Configuration window at `dpi_scale = 1.0`.
 pub const SHORTCUT_WIN_W: u32 = 680;
-pub const SHORTCUT_WIN_H: u32 = 660;
+pub const SHORTCUT_WIN_H: u32 = 728;
 
 const COL_WIN_BG: u32 = 0xF718_1A1F;
 const COL_WIN_BORDER: u32 = 0xFF32_363F;
@@ -50,7 +50,7 @@ pub enum ShortcutAction {
     Redo = 13,
     ColorPicker = 14,
     RemoveBg = 15,
-    // Column 2: All 12 Drawing Tools + Edit Controls + OCR (16 items)
+    // Column 2: All 13 Drawing Tools + Edit Controls + OCR (17 items)
     ToolPencil = 16,
     ToolLine = 17,
     ToolArrow = 18,
@@ -63,14 +63,18 @@ pub enum ShortcutAction {
     ToolCounter = 25,
     ToolPixelate = 26,
     ToolText = 27,
-    RotateShape = 28,
-    DeleteShape = 29,
-    Eyedropper = 30,
-    Ocr = 31,
+    ToolEraser = 28,
+    RotateShape = 29,
+    DeleteShape = 30,
+    Eyedropper = 31,
+    Ocr = 32,
+    CycleStrokeStyle = 33,
+    CycleCaptionPos = 34,
+    ToolSelect = 35,
 }
 
 impl ShortcutAction {
-    pub const COUNT: usize = 32;
+    pub const COUNT: usize = 36;
     pub const ALL: [Self; Self::COUNT] = [
         Self::CaptureRegion,
         Self::CaptureFullscreen,
@@ -100,10 +104,14 @@ impl ShortcutAction {
         Self::ToolCounter,
         Self::ToolPixelate,
         Self::ToolText,
+        Self::ToolEraser,
         Self::RotateShape,
         Self::DeleteShape,
         Self::Eyedropper,
         Self::Ocr,
+        Self::CycleStrokeStyle,
+        Self::CycleCaptionPos,
+        Self::ToolSelect,
     ];
 
     /// Key name used in `rustshot.ini` under `[Shortcuts]` / `[Hotkeys]`.
@@ -139,10 +147,14 @@ impl ShortcutAction {
             Self::ToolCounter => "key_tool_counter",
             Self::ToolPixelate => "key_tool_blur",
             Self::ToolText => "key_tool_text",
+            Self::ToolEraser => "key_tool_eraser",
             Self::RotateShape => "key_rotate",
             Self::DeleteShape => "key_delete",
             Self::Eyedropper => "key_eyedropper",
             Self::Ocr => "key_ocr",
+            Self::CycleStrokeStyle => "key_stroke_style",
+            Self::CycleCaptionPos => "key_caption_pos",
+            Self::ToolSelect => "key_tool_select",
         }
     }
 
@@ -179,10 +191,14 @@ impl ShortcutAction {
             Self::ToolCounter => "0",
             Self::ToolPixelate => "B",
             Self::ToolText => "T",
+            Self::ToolEraser => "E",
             Self::RotateShape => "R",
             Self::DeleteShape => "Delete",
             Self::Eyedropper => "G",
             Self::Ocr => "Ctrl+E",
+            Self::CycleStrokeStyle => "D",
+            Self::CycleCaptionPos => "P",
+            Self::ToolSelect => "V",
         }
     }
 
@@ -219,10 +235,14 @@ impl ShortcutAction {
             (Language::En, Self::ToolCounter) => "Tool: Counter",
             (Language::En, Self::ToolPixelate) => "Tool: Blur / Redact",
             (Language::En, Self::ToolText) => "Tool: Text",
+            (Language::En, Self::ToolEraser) => "Tool: Eraser",
             (Language::En, Self::RotateShape) => "Rotate Shape 15°",
             (Language::En, Self::DeleteShape) => "Delete Shape",
             (Language::En, Self::Eyedropper) => "Color Eyedropper",
             (Language::En, Self::Ocr) => "OCR Scan Text",
+            (Language::En, Self::CycleStrokeStyle) => "Cycle Stroke Style",
+            (Language::En, Self::CycleCaptionPos) => "Caption Position",
+            (Language::En, Self::ToolSelect) => "Tool: Select / Move",
 
             (Language::Vi, Self::CaptureRegion) => "Chụp vùng chọn",
             (Language::Vi, Self::CaptureFullscreen) => "Chụp toàn màn hình",
@@ -252,10 +272,14 @@ impl ShortcutAction {
             (Language::Vi, Self::ToolCounter) => "Công cụ: Đánh số",
             (Language::Vi, Self::ToolPixelate) => "Công cụ: Làm mờ / Che",
             (Language::Vi, Self::ToolText) => "Công cụ: Nhập chữ",
+            (Language::Vi, Self::ToolEraser) => "Công cụ: Cục tẩy",
             (Language::Vi, Self::RotateShape) => "Xoay hình 15°",
             (Language::Vi, Self::DeleteShape) => "Xóa hình đã chọn",
             (Language::Vi, Self::Eyedropper) => "Chấm màu (Pipette)",
             (Language::Vi, Self::Ocr) => "Quét chữ OCR",
+            (Language::Vi, Self::CycleStrokeStyle) => "Đổi kiểu nét vẽ",
+            (Language::Vi, Self::CycleCaptionPos) => "Vị trí chữ chú thích",
+            (Language::Vi, Self::ToolSelect) => "Công cụ: Chọn / Di chuyển",
         }
     }
 }
@@ -438,16 +462,16 @@ pub struct ShortcutDialogState {
 const HEADER_H: f32 = 44.0;
 const GRID_TOP: f32 = 54.0;
 const ROW_H: f32 = 34.0;
-const ROWS_PER_COL: usize = 16;
+const ROWS_PER_COL: usize = 18;
 const COL_W: f32 = 316.0;
 const COL_LEFT_X: f32 = 16.0;
 const COL_RIGHT_X: f32 = 348.0;
 const PILL_W: f32 = 128.0;
 const PILL_H: f32 = 24.0;
 
-const RESET_RECT: (f32, f32, f32, f32) = (16.0, 612.0, 128.0, 34.0);
-const CANCEL_RECT: (f32, f32, f32, f32) = (496.0, 612.0, 78.0, 34.0);
-const SAVE_RECT: (f32, f32, f32, f32) = (584.0, 612.0, 80.0, 34.0);
+const RESET_RECT: (f32, f32, f32, f32) = (16.0, 680.0, 128.0, 34.0);
+const CANCEL_RECT: (f32, f32, f32, f32) = (496.0, 680.0, 78.0, 34.0);
+const SAVE_RECT: (f32, f32, f32, f32) = (584.0, 680.0, 80.0, 34.0);
 
 #[inline]
 fn slot_row_rect(action: ShortcutAction) -> (f32, f32, f32, f32) {
@@ -680,9 +704,9 @@ pub fn render_shortcuts_window(
         buf,
         band,
         16.0 * s,
-        566.0 * s,
+        670.0 * s,
         (SHORTCUT_WIN_W as f32 - 16.0) * s,
-        566.0 * s,
+        670.0 * s,
         0.5 * s,
         COL_DIVIDER,
     );

@@ -10,18 +10,14 @@ use shot_core::ai::{
 use shot_core::fmt_ascii::format_u64;
 use shot_core::AppConfig;
 use shot_platform::ai_exec::{
-    default_install_models_dir, file_exists_nonempty, find_model_file, find_ort_library,
+    default_install_models_dir, default_install_ocr_dir, file_exists_nonempty,
+    find_ocr_model_file, find_ort_library,
 };
+use shot_platform::io::{write_stderr, write_stdout};
 use shot_platform::ort::{join_native_path, ort_library_filename};
 use shot_platform::PlatformBackend;
 
 use crate::cli::AiCliAction;
-
-#[cfg(windows)]
-use shot_platform::win32::io::{write_stderr, write_stdout};
-
-#[cfg(target_os = "linux")]
-use shot_platform::linux::io::{write_stderr, write_stdout};
 
 struct ModelAsset {
     filename: &'static str,
@@ -122,6 +118,9 @@ fn print_status_line(label: &[u8], found: Option<&str>) {
 }
 
 fn verify_file_sha256(path: &str, expected_hex: &str) -> bool {
+    if expected_hex.is_empty() {
+        return file_exists_nonempty(path);
+    }
     use std::io::Read;
     let Ok(mut f) = std::fs::File::open(path) else {
         return false;
@@ -141,9 +140,6 @@ fn verify_file_sha256(path: &str, expected_hex: &str) -> bool {
     }
     if total == 0 {
         return false;
-    }
-    if expected_hex.is_empty() {
-        return true;
     }
     let hex = sha256_to_hex(&hasher.finalize());
     hex.as_slice() == expected_hex.as_bytes()
@@ -232,6 +228,7 @@ pub fn run_ai_command(
     cfg: &AppConfig,
 ) -> i32 {
     let install_dir = default_install_models_dir(&cfg.ai, cfg.portable);
+    let ocr_dir = default_install_ocr_dir(&cfg.ai, cfg.portable);
     match action {
         AiCliAction::Status => {
             let _ = write_stdout(b"RustShot CPU AI Status\n");
@@ -239,6 +236,8 @@ pub fn run_ai_command(
             let _ = write_stdout(if cfg.ai.enabled { b"true" } else { b"false" });
             let _ = write_stdout(b"\n  models_dir : ");
             let _ = write_stdout(install_dir.as_bytes());
+            let _ = write_stdout(b"\n  ocr_dir    : ");
+            let _ = write_stdout(ocr_dir.as_bytes());
             let _ = write_stdout(b"\n  ai_profile : ");
             let _ = write_stdout(cfg.ai.profile.as_str().as_bytes());
             let _ = write_stdout(b"\n  bg_engine  : ");
@@ -257,7 +256,10 @@ pub fn run_ai_command(
                 MODEL_OCR_REC_MULTI,
                 DICT_OCR_MULTI,
             ] {
-                print_status_line(name.as_bytes(), find_model_file(&cfg.ai, name).as_deref());
+                print_status_line(
+                    name.as_bytes(),
+                    find_ocr_model_file(&cfg.ai, name).as_deref(),
+                );
             }
             #[cfg(windows)]
             let _ = write_stdout(b"  Windows Native OCR (WinRT): [OK] Built-in fallback\n");
@@ -265,14 +267,14 @@ pub fn run_ai_command(
         }
         AiCliAction::Install(profile_opt) => {
             let profile = profile_opt.unwrap_or(cfg.ai.profile);
-            if std::fs::create_dir_all(&install_dir).is_err() {
-                let _ = write_stderr(b"error: cannot create models directory\n");
+            if std::fs::create_dir_all(&ocr_dir).is_err() {
+                let _ = write_stderr(b"error: cannot create models/ocr directory\n");
                 return 1;
             }
             let _ = write_stdout(b"Installing RustShot CPU OCR pack [");
             let _ = write_stdout(profile.as_str().as_bytes());
             let _ = write_stdout(b"] into: ");
-            let _ = write_stdout(install_dir.as_bytes());
+            let _ = write_stdout(ocr_dir.as_bytes());
             let _ = write_stdout(b"\n");
 
             let mut failed = false;
@@ -280,7 +282,7 @@ pub fn run_ai_command(
                 failed = true;
             }
             for asset in ocr_assets_for_profile(profile) {
-                if !download_one_asset(backend, &install_dir, asset) {
+                if !download_one_asset(backend, &ocr_dir, asset) {
                     failed = true;
                 }
             }
@@ -295,19 +297,25 @@ pub fn run_ai_command(
         }
         AiCliAction::Remove => {
             let mut removed = 0u64;
+            let ort_path = join_native_path(&install_dir, ort_library_filename());
+            if std::fs::remove_file(&ort_path).is_ok() {
+                removed += 1;
+            }
             for name in [
-                ort_library_filename(),
                 MODEL_OCR_DET,
                 MODEL_OCR_REC_VI_EN,
                 DICT_OCR_VI_EN,
                 MODEL_OCR_REC_MULTI,
                 DICT_OCR_MULTI,
             ] {
-                let p = join_native_path(&install_dir, name);
-                if std::fs::remove_file(&p).is_ok() {
-                    removed += 1;
+                for dir in [&ocr_dir, &install_dir] {
+                    let p = join_native_path(dir, name);
+                    if std::fs::remove_file(&p).is_ok() {
+                        removed += 1;
+                    }
                 }
             }
+            let _ = std::fs::remove_dir(&ocr_dir);
             let _ = std::fs::remove_dir(&install_dir);
             let mut nb = [0u8; 20];
             let _ = write_stdout(b"Removed ");

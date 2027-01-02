@@ -1,21 +1,21 @@
 //! Windows `PlatformBackend` implementation and minimal Win32 I/O helpers.
 
-pub mod audio;
-pub mod capture;
-pub mod clipboard;
+pub(crate) mod audio;
+pub(crate) mod capture;
+pub(crate) mod clipboard;
 mod com;
-pub mod dialog;
-pub mod http;
-pub mod mp4;
-pub mod ocr_dialog;
-pub mod ocr_winrt;
-pub mod pin;
-pub mod record;
-pub mod scroll;
-pub mod settings;
-pub mod text;
-pub mod wic;
-pub mod window;
+pub(crate) mod dialog;
+pub(crate) mod http;
+pub(crate) mod mp4;
+pub(crate) mod ocr_dialog;
+pub(crate) mod ocr_winrt;
+pub(crate) mod pin;
+pub(crate) mod record;
+pub(crate) mod scroll;
+pub(crate) mod settings;
+pub(crate) mod text;
+pub(crate) mod wic;
+pub(crate) mod window;
 
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -31,6 +31,115 @@ use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryA};
 use crate::PlatformBackend;
 
 pub use capture::init_dpi_awareness;
+
+/// Encodes UTF-8 `s` to a UTF-16 `Vec<u16>` (no trailing NUL) with preallocated capacity.
+#[inline]
+pub(crate) fn to_wide(s: &str) -> Vec<u16> {
+    let mut wide = Vec::with_capacity(s.len());
+    wide.extend(s.encode_utf16());
+    wide
+}
+
+/// Encodes UTF-8 `s` to a NUL-terminated UTF-16 `Vec<u16>` with exact preallocated capacity.
+#[inline]
+pub(crate) fn to_wide_nul(s: &str) -> Vec<u16> {
+    let mut wide = Vec::with_capacity(s.len() + 1);
+    wide.extend(s.encode_utf16());
+    wide.push(0);
+    wide
+}
+
+pub(crate) const BORDER_PX: i32 = 2;
+pub(crate) const KEY_MAGENTA: u32 = 0x00FF_00FF;
+pub(crate) const COL_ORANGE_REF: u32 = 0x000C_58EA; // #EA580C in COLORREF (0x00BBGGRR)
+
+/// Shared `WndProc` for the click-through orange region border frame used by Scroll & Record modes.
+pub(crate) unsafe extern "system" fn border_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: windows_sys::Win32::Foundation::WPARAM,
+    lparam: windows_sys::Win32::Foundation::LPARAM,
+) -> windows_sys::Win32::Foundation::LRESULT {
+    use windows_sys::Win32::Foundation::RECT;
+    use windows_sys::Win32::Graphics::Gdi::{
+        BeginPaint, CreateSolidBrush, DeleteObject, EndPaint, FillRect, PAINTSTRUCT,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        DefWindowProcW, GetWindowRect, WM_ERASEBKGND, WM_PAINT,
+    };
+    match msg {
+        WM_ERASEBKGND => 1,
+        WM_PAINT => {
+            let mut ps: PAINTSTRUCT = core::mem::zeroed();
+            let hdc = BeginPaint(hwnd, &mut ps);
+            if !hdc.is_null() {
+                let mut rc: RECT = core::mem::zeroed();
+                GetWindowRect(hwnd, &mut rc);
+                let w = (rc.right - rc.left).max(0);
+                let h = (rc.bottom - rc.top).max(0);
+                let br_orange = CreateSolidBrush(COL_ORANGE_REF);
+                let br_key = CreateSolidBrush(KEY_MAGENTA);
+                let outer = RECT {
+                    left: 0,
+                    top: 0,
+                    right: w,
+                    bottom: h,
+                };
+                let inner = RECT {
+                    left: BORDER_PX,
+                    top: BORDER_PX,
+                    right: (w - BORDER_PX).max(BORDER_PX),
+                    bottom: (h - BORDER_PX).max(BORDER_PX),
+                };
+                FillRect(hdc, &outer, br_orange);
+                FillRect(hdc, &inner, br_key);
+                DeleteObject(br_orange);
+                DeleteObject(br_key);
+                EndPaint(hwnd, &ps);
+            }
+            0
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+/// Builds a standard 32-bit top-down BGRA `BITMAPINFO` matching `RawImage` row layout.
+#[inline]
+pub(crate) fn top_down_bmi(w: u32, h: u32) -> windows_sys::Win32::Graphics::Gdi::BITMAPINFO {
+    use windows_sys::Win32::Graphics::Gdi::{BITMAPINFO, BITMAPINFOHEADER, BI_RGB};
+    // SAFETY: `BITMAPINFO` is a plain C struct with valid all-zero representation.
+    let mut bmi: BITMAPINFO = unsafe { core::mem::zeroed() };
+    bmi.bmiHeader = BITMAPINFOHEADER {
+        biSize: core::mem::size_of::<BITMAPINFOHEADER>() as u32,
+        biWidth: w as i32,
+        biHeight: -(h as i32),
+        biPlanes: 1,
+        biBitCount: 32,
+        biCompression: BI_RGB,
+        biSizeImage: 0,
+        biXPelsPerMeter: 0,
+        biYPelsPerMeter: 0,
+        biClrUsed: 0,
+        biClrImportant: 0,
+    };
+    bmi
+}
+
+/// Decodes a Win32 `WM_CHAR` UTF-16 code unit (joining UTF-16 surrogate pairs for emoji/SMP).
+#[inline]
+pub(crate) fn decode_utf16_char(code: u16, pending_high: &mut Option<u16>) -> Option<char> {
+    if (0xD800..=0xDBFF).contains(&code) {
+        *pending_high = Some(code);
+        None
+    } else if (0xDC00..=0xDFFF).contains(&code) {
+        let hi = pending_high.take()?;
+        let cp = 0x1_0000 + ((((hi - 0xD800) as u32) << 10) | ((code - 0xDC00) as u32));
+        char::from_u32(cp)
+    } else {
+        *pending_high = None;
+        char::from_u32(code as u32)
+    }
+}
 
 #[repr(C)]
 struct SystemTime {
@@ -99,8 +208,7 @@ impl PlatformBackend for Win32Backend {
     }
 
     fn open_external(&self, path: &str) -> Result<(), i32> {
-        let mut wide_path: Vec<u16> = path.encode_utf16().collect();
-        wide_path.push(0);
+        let wide_path = to_wide_nul(path);
         let verb: [u16; 5] = [b'o' as u16, b'p' as u16, b'e' as u16, b'n' as u16, 0];
 
         // SAFETY: Dynamically loads `shell32.dll` for `ShellExecuteW` and frees module.
@@ -235,7 +343,6 @@ impl PlatformBackend for Win32Backend {
 
 /// Zero-`fmt` Win32 I/O and monotonic timing helpers.
 pub mod io {
-    use alloc::vec::Vec;
     use core::ptr;
     use core::sync::atomic::{AtomicBool, Ordering};
     use shot_core::err;
@@ -300,8 +407,7 @@ pub mod io {
     }
 
     pub fn write_file_bytes(path: &str, data: &[u8]) -> Result<(), i32> {
-        let mut wide: Vec<u16> = path.encode_utf16().collect();
-        wide.push(0);
+        let wide = super::to_wide_nul(path);
         // SAFETY: Null-terminated UTF-16 path passed to `CreateFileW`.
         let handle = unsafe {
             CreateFileW(
@@ -333,11 +439,22 @@ pub mod io {
     }
 
     pub fn monotonic_micros() -> u64 {
-        let mut freq = 0i64;
+        use core::sync::atomic::{AtomicI64, Ordering};
+        static QPC_FREQ: AtomicI64 = AtomicI64::new(0);
+
+        let mut freq = QPC_FREQ.load(Ordering::Relaxed);
+        if freq == 0 {
+            // SAFETY: Standard Win32 high-resolution frequency query (constant per boot).
+            unsafe {
+                QueryPerformanceFrequency(&mut freq);
+            }
+            if freq > 0 {
+                QPC_FREQ.store(freq, Ordering::Relaxed);
+            }
+        }
         let mut counter = 0i64;
-        // SAFETY: Standard Win32 high-resolution timer queries.
+        // SAFETY: Standard Win32 high-resolution timer query.
         unsafe {
-            QueryPerformanceFrequency(&mut freq);
             QueryPerformanceCounter(&mut counter);
         }
         if freq <= 0 || counter <= 0 {

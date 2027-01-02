@@ -2,6 +2,7 @@
 //!
 //! Pure `#![no_std]` integer math, zero bitmaps or font crates.
 
+use crate::annotation::{FontFamily, StrokeStyle, TextPosition, ToolStyle, ToolStyleMap};
 use crate::filter::BgRemoveMode;
 use crate::ini::Language;
 use crate::raster::{
@@ -30,24 +31,25 @@ pub enum ToolbarButton {
     Counter = 9,
     Pixelate = 10,
     Text = 11,
-    ColorSwatch = 12,
+    Eraser = 12,
+    ColorSwatch = 13,
     // Group 2: History (28x28 px)
-    Undo = 13,
-    Redo = 14,
+    Undo = 14,
+    Redo = 15,
     // Group 3: Remove BG, OCR, Record, Scroll, Export & Close (28x28 px + 68x28 px Save CTA)
-    RemoveBg = 15,
-    Ocr = 16,
-    Record = 17,
-    Scroll = 18,
-    Pin = 19,
-    Copy = 20,
-    SaveAs = 21,
-    Save = 22,
-    Cancel = 23,
+    RemoveBg = 16,
+    Ocr = 17,
+    Record = 18,
+    Scroll = 19,
+    Pin = 20,
+    Copy = 21,
+    SaveAs = 22,
+    Save = 23,
+    Cancel = 24,
 }
 
 impl ToolbarButton {
-    pub const ALL: [Self; 24] = [
+    pub const ALL: [Self; 25] = [
         Self::Pencil,
         Self::Line,
         Self::Arrow,
@@ -60,6 +62,7 @@ impl ToolbarButton {
         Self::Counter,
         Self::Pixelate,
         Self::Text,
+        Self::Eraser,
         Self::ColorSwatch,
         Self::Undo,
         Self::Redo,
@@ -75,7 +78,7 @@ impl ToolbarButton {
     ];
 
     /// Buttons laid out inside the bottom floating toolbar (`Pin` floats at the top of the selection frame).
-    pub const BAR_BUTTONS: [Self; 23] = [
+    pub const BAR_BUTTONS: [Self; 24] = [
         Self::Pencil,
         Self::Line,
         Self::Arrow,
@@ -88,6 +91,7 @@ impl ToolbarButton {
         Self::Counter,
         Self::Pixelate,
         Self::Text,
+        Self::Eraser,
         Self::ColorSwatch,
         Self::Undo,
         Self::Redo,
@@ -116,6 +120,7 @@ impl ToolbarButton {
             Self::Counter => Some(ToolKind::Counter),
             Self::Pixelate => Some(ToolKind::Pixelate),
             Self::Text => Some(ToolKind::Text),
+            Self::Eraser => Some(ToolKind::Eraser),
             _ => None,
         }
     }
@@ -151,6 +156,7 @@ impl ToolbarButton {
             (Language::En, Self::Counter) => "Counter (Scroll: +/-)",
             (Language::En, Self::Pixelate) => "Blur / Redact (Phone, Email, Address)",
             (Language::En, Self::Text) => "Text (Scroll: Size / Tab: Font)",
+            (Language::En, Self::Eraser) => "Eraser (Split Pen/Line, Delete shapes / Scroll: Size)",
             (Language::En, Self::ColorSwatch) => "Color Picker (Click / Right-click)",
             (Language::En, Self::Undo) => "Undo (Ctrl+Z)",
             (Language::En, Self::Redo) => "Redo (Ctrl+Shift+Z)",
@@ -176,6 +182,7 @@ impl ToolbarButton {
             (Language::Vi, Self::Counter) => "Đánh số (Cuộn: +/-)",
             (Language::Vi, Self::Pixelate) => "Làm mờ / Che thông tin (SĐT, Email, Địa chỉ)",
             (Language::Vi, Self::Text) => "Chữ (Cuộn: Cỡ / Tab: Phông)",
+            (Language::Vi, Self::Eraser) => "Cục tẩy (Cắt nét bút/đường, Xóa hình / Cuộn: Cỡ)",
             (Language::Vi, Self::ColorSwatch) => "Chọn màu (Bấm / Chuột phải)",
             (Language::Vi, Self::Undo) => "Hoàn tác (Ctrl+Z)",
             (Language::Vi, Self::Redo) => "Làm lại (Ctrl+Shift+Z)",
@@ -206,6 +213,7 @@ impl ToolbarButton {
             | Self::Counter
             | Self::Pixelate
             | Self::Text
+            | Self::Eraser
             | Self::ColorSwatch => 30,
             Self::Save => 68,
             _ => 28,
@@ -227,6 +235,7 @@ impl ToolbarButton {
             | Self::Counter
             | Self::Pixelate
             | Self::Text
+            | Self::Eraser
             | Self::ColorSwatch => 30,
             _ => 28,
         }
@@ -285,7 +294,25 @@ const PRESET_START_X: i32 = 22;
 const PRESET_STEP_X: i32 = 24;
 const PRESET_RADIUS: i32 = 8;
 
-/// Hit-test result for the interactive HSV Color Picker popup.
+// Extended per-tool controls inside the popup (Size slider, Stroke Style, Text Typography).
+const SIZE_MINUS_X: i32 = 10;
+const SIZE_BTN_W: i32 = 20;
+const SIZE_SLIDER_X: i32 = 36;
+const SIZE_SLIDER_W: i32 = 110;
+const SIZE_PLUS_X: i32 = 152;
+const SIZE_VAL_X: i32 = 179;
+const SIZE_ROW_H: i32 = 22;
+
+const STYLE_START_X: i32 = 11;
+const STYLE_PILL_W: i32 = 45;
+const STYLE_PILL_GAP: i32 = 4;
+const STYLE_ROW_H: i32 = 22;
+
+const POS_START_X: i32 = 11;
+const POS_PILL_W: i32 = 36;
+const POS_PILL_GAP: i32 = 3;
+
+/// Hit-test result for the interactive per-tool Color & Style Picker popup.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ColorPickerHit {
     SvSquare { s: u8, v: u8 },
@@ -293,7 +320,53 @@ pub enum ColorPickerHit {
     Preset(u32),
     Eyedropper,
     Close,
+    SizeSlider { size: u8 },
+    SizeStep(i8),
+    StrokeStyle(StrokeStyle),
+    TextPosition(TextPosition),
+    FontFamily(FontFamily),
+    ToggleBold,
+    ToggleItalic,
     Inside,
+}
+
+/// Returns the dynamic popup height in pixels for `tool`.
+#[inline]
+#[must_use]
+pub const fn color_popup_height(tool: ToolKind) -> i32 {
+    if !tool.has_color() {
+        return if tool.has_size() { 72 } else { COLOR_POPUP_H };
+    }
+    let mut h = COLOR_POPUP_H; // 186 px: SV + Hue + Preview/Hex/Eye/Close + 8 Presets
+    if tool.has_size() {
+        h += 32; // Divider + Size slider row
+    }
+    if tool.supports_stroke_style() || matches!(tool, ToolKind::Text) {
+        h += 30; // Stroke Style (4 patterns) OR Text (Sans/Serif/Mono + B/I)
+    }
+    if tool.supports_caption() {
+        h += 28; // Caption Text Position row (TOP/MID/BOT/STA-LFT/END-RGT)
+    }
+    h
+}
+
+#[inline]
+const fn size_row_y_off(tool: ToolKind) -> i32 {
+    if tool.has_color() { 192 } else { 40 }
+}
+
+#[inline]
+const fn extra_row_y_off(tool: ToolKind) -> i32 {
+    size_row_y_off(tool) + 28
+}
+
+#[inline]
+const fn pos_row_y_off(tool: ToolKind) -> i32 {
+    if tool.supports_stroke_style() {
+        extra_row_y_off(tool) + 28
+    } else {
+        extra_row_y_off(tool)
+    }
 }
 
 /// Pure integer HSV (`h: 0..360`, `s: 0..=255`, `v: 0..=255`) to opaque ARGB8888 conversion.
@@ -459,25 +532,48 @@ pub fn toolbar_visual_rect(selection: Rect, screen_w: u32, screen_h: u32) -> Rec
     Rect::new(r.x, r.y, r.w, r.h + 3)
 }
 
-/// Computes the screen-space rectangle of a specific bottom-toolbar button.
-#[must_use]
-pub fn button_rect(bar: Rect, target: ToolbarButton) -> Rect {
-    let mut x = bar.x + BAR_PAD_X as i32;
-    for btn in ToolbarButton::BAR_BUTTONS {
-        let bw = btn.width();
-        let bh = btn.height();
-        let by = bar.y + ((bar.h.saturating_sub(bh)) / 2) as i32;
-        if btn == target {
-            return Rect::new(x, by, bw, bh);
-        }
-        x += bw as i32;
+/// Precomputed X offsets (relative to `bar.x`) for every button in `ToolbarButton::BAR_BUTTONS`,
+/// enabling O(1) `button_rect` lookups and single-pass O(N) hit-testing & rendering.
+const BAR_BUTTON_X_OFFSETS: [i32; ToolbarButton::BAR_BUTTONS.len()] = {
+    let mut offsets = [0i32; ToolbarButton::BAR_BUTTONS.len()];
+    let mut x = BAR_PAD_X as i32;
+    let mut i = 0;
+    while i < ToolbarButton::BAR_BUTTONS.len() {
+        let btn = ToolbarButton::BAR_BUTTONS[i];
+        offsets[i] = x;
+        x += btn.width() as i32;
         x += if btn.has_divider_after() {
             DIVIDER_SLOT_W as i32
         } else {
             BTN_GAP as i32
         };
+        i += 1;
     }
-    Rect::default()
+    offsets
+};
+
+#[inline]
+const fn bar_button_index(btn: ToolbarButton) -> Option<usize> {
+    let raw = btn as usize;
+    if raw < ToolbarButton::Pin as usize {
+        Some(raw)
+    } else if raw > ToolbarButton::Pin as usize && raw <= ToolbarButton::Cancel as usize {
+        Some(raw - 1)
+    } else {
+        None
+    }
+}
+
+/// Computes the screen-space rectangle of a specific bottom-toolbar button in O(1).
+#[must_use]
+pub fn button_rect(bar: Rect, target: ToolbarButton) -> Rect {
+    let Some(idx) = bar_button_index(target) else {
+        return Rect::default();
+    };
+    let bw = target.width();
+    let bh = target.height();
+    let by = bar.y + ((bar.h.saturating_sub(bh)) / 2) as i32;
+    Rect::new(bar.x + BAR_BUTTON_X_OFFSETS[idx], by, bw, bh)
 }
 
 /// Hit-tests `(x, y)` against all visible floating toolbar buttons (unmasked).
@@ -526,22 +622,31 @@ pub fn hit_test_masked(
     None
 }
 
-/// Bounding rectangle of the interactive HSV Color Picker popup centered at `(cx, cy)`.
+/// Bounding rectangle of the interactive HSV Color Picker popup centered at `(cx, cy)`
+/// for a specific `tool` (height adapts to show Size / Stroke Style / Text Font controls).
 #[must_use]
-pub fn color_wheel_rect(cx: i32, cy: i32) -> Rect {
+pub const fn color_popup_rect(cx: i32, cy: i32, tool: ToolKind) -> Rect {
+    let h = color_popup_height(tool);
     Rect::new(
         cx - COLOR_POPUP_W / 2,
-        cy - COLOR_POPUP_H / 2,
+        cy - h / 2,
         COLOR_POPUP_W as u32,
-        (COLOR_POPUP_H + 3) as u32, // includes 2px soft shadow
+        (h + 3) as u32, // includes 2px soft shadow
     )
 }
 
-/// Computes `(s, v)` clamped inside the SV square for pointer `(x, y)`.
+/// Bounding rectangle of the base HSV Color Picker popup centered at `(cx, cy)`.
 #[must_use]
-pub fn color_picker_sv_from_pos(cx: i32, cy: i32, x: i32, y: i32) -> (u8, u8) {
+pub fn color_wheel_rect(cx: i32, cy: i32) -> Rect {
+    color_popup_rect(cx, cy, ToolKind::Select)
+}
+
+/// Computes `(s, v)` clamped inside the SV square for pointer `(x, y)` on `tool`'s popup.
+#[must_use]
+pub fn color_picker_sv_from_pos_for_tool(cx: i32, cy: i32, x: i32, y: i32, tool: ToolKind) -> (u8, u8) {
+    let h = color_popup_height(tool);
     let bx = cx - COLOR_POPUP_W / 2 + SV_OFF_X;
-    let by = cy - COLOR_POPUP_H / 2 + SV_OFF_Y;
+    let by = cy - h / 2 + SV_OFF_Y;
     let lx = (x - bx).clamp(0, SV_W - 1);
     let ly = (y - by).clamp(0, SV_H - 1);
     let s = ((lx * 255) / (SV_W - 1)) as u8;
@@ -549,69 +654,585 @@ pub fn color_picker_sv_from_pos(cx: i32, cy: i32, x: i32, y: i32) -> (u8, u8) {
     (s, v)
 }
 
-/// Computes `hue (0..360)` clamped inside the vertical Hue slider for pointer `y`.
+/// Computes `(s, v)` clamped inside the SV square for pointer `(x, y)` (base popup height).
 #[must_use]
-pub fn color_picker_hue_from_pos(cy: i32, y: i32) -> u16 {
-    let by = cy - COLOR_POPUP_H / 2 + SV_OFF_Y;
+pub fn color_picker_sv_from_pos(cx: i32, cy: i32, x: i32, y: i32) -> (u8, u8) {
+    color_picker_sv_from_pos_for_tool(cx, cy, x, y, ToolKind::Select)
+}
+
+/// Computes `hue (0..360)` clamped inside the vertical Hue slider for pointer `y` on `tool`'s popup.
+#[must_use]
+pub fn color_picker_hue_from_pos_for_tool(cy: i32, y: i32, tool: ToolKind) -> u16 {
+    let h = color_popup_height(tool);
+    let by = cy - h / 2 + SV_OFF_Y;
     let ly = (y - by).clamp(0, SV_H - 1);
     ((ly * 359) / (SV_H - 1)) as u16
 }
 
-/// Hit-tests `(x, y)` against the interactive HSV Color Picker popup centered at `(cx, cy)`.
+/// Computes `hue (0..360)` clamped inside the vertical Hue slider for pointer `y` (base popup height).
 #[must_use]
-pub fn color_picker_hit_test(cx: i32, cy: i32, x: i32, y: i32) -> Option<ColorPickerHit> {
+pub fn color_picker_hue_from_pos(cy: i32, y: i32) -> u16 {
+    color_picker_hue_from_pos_for_tool(cy, y, ToolKind::Select)
+}
+
+/// Computes the clamped tool size from horizontal pointer `x` on the popup's Size Slider.
+#[must_use]
+pub fn color_picker_size_from_pos(cx: i32, x: i32, tool: ToolKind) -> u8 {
+    let (min_s, max_s) = tool.size_range();
+    let track_x = cx - COLOR_POPUP_W / 2 + SIZE_SLIDER_X;
+    let lx = (x - track_x).clamp(0, SIZE_SLIDER_W);
+    let span = (max_s - min_s) as i32;
+    let val = min_s as i32 + (lx * span + SIZE_SLIDER_W / 2) / SIZE_SLIDER_W;
+    val.clamp(min_s as i32, max_s as i32) as u8
+}
+
+/// Hit-tests `(x, y)` against the interactive per-tool Color & Style Picker popup centered at `(cx, cy)`.
+#[must_use]
+pub fn color_picker_hit_test_for_tool(
+    cx: i32,
+    cy: i32,
+    x: i32,
+    y: i32,
+    tool: ToolKind,
+) -> Option<ColorPickerHit> {
+    let ph = color_popup_height(tool);
     let bx = cx - COLOR_POPUP_W / 2;
-    let by = cy - COLOR_POPUP_H / 2;
-    if x < bx || y < by || x >= bx + COLOR_POPUP_W || y >= by + COLOR_POPUP_H {
+    let by = cy - ph / 2;
+    if x < bx || y < by || x >= bx + COLOR_POPUP_W || y >= by + ph {
         return None;
     }
 
-    // 1. SV Square
-    let sv_x = bx + SV_OFF_X;
-    let sv_y = by + SV_OFF_Y;
-    if x >= sv_x && y >= sv_y && x < sv_x + SV_W && y < sv_y + SV_H {
-        let (s, v) = color_picker_sv_from_pos(cx, cy, x, y);
-        return Some(ColorPickerHit::SvSquare { s, v });
+    if tool.has_color() || !tool.has_size() {
+        // 1. SV Square
+        let sv_x = bx + SV_OFF_X;
+        let sv_y = by + SV_OFF_Y;
+        if x >= sv_x && y >= sv_y && x < sv_x + SV_W && y < sv_y + SV_H {
+            let (s, v) = color_picker_sv_from_pos_for_tool(cx, cy, x, y, tool);
+            return Some(ColorPickerHit::SvSquare { s, v });
+        }
+
+        // 2. Hue Slider (allow 3px horizontal grab tolerance)
+        let hx = bx + HUE_OFF_X;
+        if x >= hx - 3 && y >= sv_y && x < hx + HUE_W + 3 && y < sv_y + SV_H {
+            return Some(ColorPickerHit::HueSlider {
+                h: color_picker_hue_from_pos_for_tool(cy, y, tool),
+            });
+        }
+
+        // 3. Eyedropper button
+        let ex = bx + EYE_OFF_X;
+        let ey = by + EYE_OFF_Y;
+        if x >= ex && y >= ey && x < ex + EYE_SIZE && y < ey + EYE_SIZE {
+            return Some(ColorPickerHit::Eyedropper);
+        }
+
+        // 3b. Done / Close button
+        let dx_btn = bx + CLOSE_OFF_X;
+        let dy_btn = by + CLOSE_OFF_Y;
+        if x >= dx_btn && y >= dy_btn && x < dx_btn + CLOSE_SIZE && y < dy_btn + CLOSE_SIZE {
+            return Some(ColorPickerHit::Close);
+        }
+
+        // 4. Quick preset circles
+        let r2 = (PRESET_RADIUS + 2) * (PRESET_RADIUS + 2);
+        for (i, &col) in QUICK_COLORS.iter().enumerate() {
+            let px = bx + PRESET_START_X + (i as i32) * PRESET_STEP_X;
+            let py = by + PRESET_Y;
+            let dx = x - px;
+            let dy = y - py;
+            if dx * dx + dy * dy <= r2 {
+                return Some(ColorPickerHit::Preset(col));
+            }
+        }
+    } else {
+        // Compact header close button for non-colored tools (Pixelate / Blur / Eraser)
+        let dx_btn = bx + CLOSE_OFF_X;
+        let dy_btn = by + 8;
+        if x >= dx_btn && y >= dy_btn && x < dx_btn + CLOSE_SIZE && y < dy_btn + CLOSE_SIZE {
+            return Some(ColorPickerHit::Close);
+        }
     }
 
-    // 2. Hue Slider (allow 3px horizontal grab tolerance)
-    let hx = bx + HUE_OFF_X;
-    if x >= hx - 3 && y >= sv_y && x < hx + HUE_W + 3 && y < sv_y + SV_H {
-        return Some(ColorPickerHit::HueSlider {
-            h: color_picker_hue_from_pos(cy, y),
-        });
+    // 5. Size row ([-] + Slider + [+])
+    if tool.has_size() {
+        let sy = by + size_row_y_off(tool);
+        if y >= sy && y < sy + SIZE_ROW_H {
+            if x >= bx + SIZE_MINUS_X && x < bx + SIZE_MINUS_X + SIZE_BTN_W {
+                return Some(ColorPickerHit::SizeStep(-1));
+            }
+            if x >= bx + SIZE_PLUS_X && x < bx + SIZE_PLUS_X + SIZE_BTN_W {
+                return Some(ColorPickerHit::SizeStep(1));
+            }
+            if x >= bx + SIZE_SLIDER_X - 4 && x <= bx + SIZE_SLIDER_X + SIZE_SLIDER_W + 4 {
+                return Some(ColorPickerHit::SizeSlider {
+                    size: color_picker_size_from_pos(cx, x, tool),
+                });
+            }
+        }
     }
 
-    // 3. Eyedropper button
-    let ex = bx + EYE_OFF_X;
-    let ey = by + EYE_OFF_Y;
-    if x >= ex && y >= ey && x < ex + EYE_SIZE && y < ey + EYE_SIZE {
-        return Some(ColorPickerHit::Eyedropper);
+    // 6. Extra tool row: Stroke Style OR Text Typography
+    let ey = by + extra_row_y_off(tool);
+    if tool.supports_stroke_style() && y >= ey && y < ey + STYLE_ROW_H {
+        for (i, &st) in StrokeStyle::ALL.iter().enumerate() {
+            let px = bx + STYLE_START_X + (i as i32) * (STYLE_PILL_W + STYLE_PILL_GAP);
+            if x >= px && x < px + STYLE_PILL_W {
+                return Some(ColorPickerHit::StrokeStyle(st));
+            }
+        }
+    } else if tool == ToolKind::Text && y >= ey && y < ey + STYLE_ROW_H {
+        if x >= bx + 10 && x < bx + 52 {
+            return Some(ColorPickerHit::FontFamily(FontFamily::Sans));
+        }
+        if x >= bx + 56 && x < bx + 102 {
+            return Some(ColorPickerHit::FontFamily(FontFamily::Serif));
+        }
+        if x >= bx + 106 && x < bx + 148 {
+            return Some(ColorPickerHit::FontFamily(FontFamily::Mono));
+        }
+        if x >= bx + 154 && x < bx + 177 {
+            return Some(ColorPickerHit::ToggleBold);
+        }
+        if x >= bx + 181 && x < bx + 204 {
+            return Some(ColorPickerHit::ToggleItalic);
+        }
     }
 
-    // 3b. Done / Close button
-    let dx_btn = bx + CLOSE_OFF_X;
-    let dy_btn = by + CLOSE_OFF_Y;
-    if x >= dx_btn && y >= dy_btn && x < dx_btn + CLOSE_SIZE && y < dy_btn + CLOSE_SIZE {
-        return Some(ColorPickerHit::Close);
-    }
-
-    // 4. Quick preset circles
-    let r2 = (PRESET_RADIUS + 2) * (PRESET_RADIUS + 2);
-    for (i, &col) in QUICK_COLORS.iter().enumerate() {
-        let px = bx + PRESET_START_X + (i as i32) * PRESET_STEP_X;
-        let py = by + PRESET_Y;
-        let dx = x - px;
-        let dy = y - py;
-        if dx * dx + dy * dy <= r2 {
-            return Some(ColorPickerHit::Preset(col));
+    // 7. Caption Text Position row (TOP / MID / BOT / STA-LFT / END-RGT)
+    if tool.supports_caption() {
+        let py = by + pos_row_y_off(tool);
+        if y >= py && y < py + STYLE_ROW_H {
+            for (i, &pos) in TextPosition::ALL.iter().enumerate() {
+                let px = bx + POS_START_X + (i as i32) * (POS_PILL_W + POS_PILL_GAP);
+                if x >= px && x < px + POS_PILL_W {
+                    return Some(ColorPickerHit::TextPosition(pos));
+                }
+            }
         }
     }
 
     Some(ColorPickerHit::Inside)
 }
 
-/// Renders the interactive HSV Color Picker popup clipped strictly to `band`.
+/// Hit-tests `(x, y)` against the base HSV Color Picker popup centered at `(cx, cy)`.
+#[must_use]
+pub fn color_picker_hit_test(cx: i32, cy: i32, x: i32, y: i32) -> Option<ColorPickerHit> {
+    color_picker_hit_test_for_tool(cx, cy, x, y, ToolKind::Select)
+}
+
+/// Renders the interactive per-tool Color & Style Picker popup clipped strictly to `band`.
+#[allow(clippy::too_many_arguments)]
+pub fn render_color_popup_band(
+    scratch: &mut [u32],
+    band: Rect,
+    cx: i32,
+    cy: i32,
+    tool: ToolKind,
+    style: ToolStyle,
+    hue: u16,
+    sat: u8,
+    val: u8,
+) {
+    let vis_outer = color_popup_rect(cx, cy, tool);
+    if vis_outer.intersect(band).is_none() {
+        return;
+    }
+
+    let ph = color_popup_height(tool);
+    let bx = cx - COLOR_POPUP_W / 2;
+    let by = cy - ph / 2;
+    let popup = Rect::new(bx, by, COLOR_POPUP_W as u32, ph as u32);
+    let active_color = style.color | 0xFF00_0000;
+
+    // Drop shadow + dark translucent card + 1px border.
+    let shadow = Rect::new(bx + 2, by + 2, (COLOR_POPUP_W - 4) as u32, ph as u32);
+    fill_rounded_rect_clipped(scratch, band, shadow, 10, theme::SHADOW_COLOR);
+    fill_rounded_rect_clipped(scratch, band, popup, 10, theme::SURFACE_BG);
+    stroke_rounded_rect_clipped(scratch, band, popup, 10, theme::SURFACE_BORDER);
+
+    let stride = band.w as usize;
+
+    if tool.has_color() || !tool.has_size() {
+        // 1. SV Square (166 × 114 px): hoist loop-invariant pure hue and step linearly per row.
+        let sv_rect = Rect::new(bx + SV_OFF_X, by + SV_OFF_Y, SV_W as u32, SV_H as u32);
+        if let Some(vis) = sv_rect.intersect(band) {
+            let pure = hsv_to_rgb(hue, 255, 255);
+            let pr = (pure >> 16) & 0xFF;
+            let pg = (pure >> 8) & 0xFF;
+            let pb = pure & 0xFF;
+            let sv_w_m1 = (SV_W - 1) as u32;
+            let start_lx = (vis.x - sv_rect.x) as u32;
+            let vis_w = vis.w as usize;
+            let dst_x0 = (vis.x - band.x) as usize;
+            for y in vis.y..vis.y + vis.h as i32 {
+                let ly = y - sv_rect.y;
+                let v = (255 - (ly * 255) / (SV_H - 1)) as u32;
+                let r_hi = (v * pr) / 255;
+                let g_hi = (v * pg) / 255;
+                let b_hi = (v * pb) / 255;
+                let step_r = ((v - r_hi) << 16) / sv_w_m1;
+                let step_g = ((v - g_hi) << 16) / sv_w_m1;
+                let step_b = ((v - b_hi) << 16) / sv_w_m1;
+                let mut acc_r = (v << 16) - step_r * start_lx;
+                let mut acc_g = (v << 16) - step_g * start_lx;
+                let mut acc_b = (v << 16) - step_b * start_lx;
+                let row_off = ((y - band.y) as usize) * stride + dst_x0;
+                for dx in 0..vis_w {
+                    let r = (acc_r + 0x8000) >> 16;
+                    let g = (acc_g + 0x8000) >> 16;
+                    let b = (acc_b + 0x8000) >> 16;
+                    scratch[row_off + dx] = 0xFF00_0000 | (r << 16) | (g << 8) | b;
+                    acc_r = acc_r.saturating_sub(step_r);
+                    acc_g = acc_g.saturating_sub(step_g);
+                    acc_b = acc_b.saturating_sub(step_b);
+                }
+            }
+        }
+        stroke_rounded_rect_clipped(scratch, band, sv_rect, 2, theme::SURFACE_BORDER);
+
+        // SV selection crosshair ring
+        let cur_sx = sv_rect.x as f32 + ((sat as f32) * (SV_W - 1) as f32 / 255.0) + 0.5;
+        let cur_sy = sv_rect.y as f32 + (((255 - val) as f32) * (SV_H - 1) as f32 / 255.0) + 0.5;
+        draw_circle_ring_aa(scratch, band, cur_sx, cur_sy, 5.2, 0.9, 0xCC00_0000);
+        draw_circle_ring_aa(scratch, band, cur_sx, cur_sy, 4.2, 0.9, theme::WHITE);
+
+        // 2. Vertical Hue Slider (16 × 114 px)
+        let hue_rect = Rect::new(bx + HUE_OFF_X, by + SV_OFF_Y, HUE_W as u32, SV_H as u32);
+        if let Some(vis) = hue_rect.intersect(band) {
+            for y in vis.y..vis.y + vis.h as i32 {
+                let ly = y - hue_rect.y;
+                let h = ((ly * 359) / (SV_H - 1)) as u16;
+                let col = hsv_to_rgb(h, 255, 255);
+                let row_off = ((y - band.y) as usize) * stride;
+                for x in vis.x..vis.x + vis.w as i32 {
+                    scratch[row_off + (x - band.x) as usize] = col;
+                }
+            }
+        }
+        stroke_rounded_rect_clipped(scratch, band, hue_rect, 2, theme::SURFACE_BORDER);
+
+        // Hue thumb bar
+        let hy = hue_rect.y + ((hue as i32) * (SV_H - 1)) / 359;
+        let thumb = Rect::new(hue_rect.x - 2, hy - 2, (HUE_W + 4) as u32, 5);
+        fill_rounded_rect_clipped(scratch, band, thumb, 2, theme::WHITE);
+        stroke_rounded_rect_clipped(scratch, band, thumb, 2, 0xCC00_0000);
+
+        // 3. Preview swatch + live #RRGGBB hex + Eyedropper button
+        let prev = Rect::new(bx + 10, by + 132, 26, 20);
+        fill_rounded_rect_clipped(scratch, band, prev, 4, active_color);
+        stroke_rounded_rect_clipped(scratch, band, prev, 4, theme::SURFACE_BORDER);
+
+        const HEX: &[u8; 16] = b"0123456789ABCDEF";
+        let hex_buf = [
+            b'#',
+            HEX[((active_color >> 20) & 0xF) as usize],
+            HEX[((active_color >> 16) & 0xF) as usize],
+            HEX[((active_color >> 12) & 0xF) as usize],
+            HEX[((active_color >> 8) & 0xF) as usize],
+            HEX[((active_color >> 4) & 0xF) as usize],
+            HEX[(active_color & 0xF) as usize],
+        ];
+        draw_ascii_5x7(scratch, band, bx + 44, by + 139, &hex_buf, theme::WHITE);
+
+        // Eyedropper button (24×24)
+        let eye = Rect::new(bx + EYE_OFF_X, by + EYE_OFF_Y, EYE_SIZE as u32, EYE_SIZE as u32);
+        fill_rounded_rect_clipped(scratch, band, eye, 5, theme::BTN_HOVER_BG);
+        stroke_rounded_rect_clipped(scratch, band, eye, 5, theme::SURFACE_BORDER);
+        {
+            const EYE_SEGS: [[u8; 4]; 5] = [
+                [115, 25, 135, 45], // bulb
+                [95, 35, 125, 65],  // collar
+                [108, 48, 52, 104], // barrel top
+                [112, 52, 56, 108], // barrel bottom
+                [54, 106, 28, 132], // tip
+            ];
+            let mut c = IconCanvas::centered(scratch, band, eye, 14.0, 0.72);
+            c.segs(&EYE_SEGS, theme::ICON_DEFAULT);
+        }
+
+        // Done / Close button (24×24, Rust Orange accent with white checkmark)
+        let done = Rect::new(
+            bx + CLOSE_OFF_X,
+            by + CLOSE_OFF_Y,
+            CLOSE_SIZE as u32,
+            CLOSE_SIZE as u32,
+        );
+        fill_rounded_rect_clipped(scratch, band, done, 5, theme::ACCENT_ORANGE);
+        {
+            const CHECK_SEGS: [[u8; 4]; 2] = [
+                [35, 84, 68, 117],
+                [68, 117, 126, 46],
+            ];
+            let mut c = IconCanvas::centered(scratch, band, done, 14.0, 0.85);
+            c.segs(&CHECK_SEGS, theme::WHITE);
+        }
+
+        // 4. 8 Quick-access preset swatches
+        for (i, &col) in QUICK_COLORS.iter().enumerate() {
+            let sx = (bx + PRESET_START_X + (i as i32) * PRESET_STEP_X) as f32 + 0.5;
+            let sy = (by + PRESET_Y) as f32 + 0.5;
+            draw_circle_fill_aa(scratch, band, sx, sy, PRESET_RADIUS as f32, col);
+            if (col & 0x00FF_FFFF) == (active_color & 0x00FF_FFFF) {
+                draw_circle_ring_aa(
+                    scratch,
+                    band,
+                    sx,
+                    sy,
+                    (PRESET_RADIUS + 2) as f32,
+                    0.9,
+                    theme::WHITE,
+                );
+            } else {
+                draw_circle_ring_aa(
+                    scratch,
+                    band,
+                    sx,
+                    sy,
+                    PRESET_RADIUS as f32,
+                    0.6,
+                    theme::SURFACE_BORDER,
+                );
+            }
+        }
+    } else {
+        // Compact header for non-colored tools (Pixelate / Blur / Eraser)
+        let title: &[u8] = match tool {
+            ToolKind::Eraser => b"ERASER SIZE",
+            ToolKind::Blur => b"BLUR RADIUS",
+            _ => b"REDACT SIZE",
+        };
+        draw_ascii_5x7(scratch, band, bx + 12, by + 16, title, theme::WHITE);
+        let done = Rect::new(bx + CLOSE_OFF_X, by + 8, CLOSE_SIZE as u32, CLOSE_SIZE as u32);
+        fill_rounded_rect_clipped(scratch, band, done, 5, theme::ACCENT_ORANGE);
+        const CHECK_SEGS: [[u8; 4]; 2] = [
+            [35, 84, 68, 117],
+            [68, 117, 126, 46],
+        ];
+        let mut c = IconCanvas::centered(scratch, band, done, 14.0, 0.85);
+        c.segs(&CHECK_SEGS, theme::WHITE);
+    }
+
+    // 5. Size row (divider + [-] + horizontal slider + [+] + value readout)
+    if tool.has_size() {
+        let sy = by + size_row_y_off(tool);
+        if tool.has_color() {
+            for x in (bx + 10)..(bx + COLOR_POPUP_W - 10) {
+                put_blend(scratch, band, x, sy - 6, theme::DIVIDER);
+            }
+        }
+        // [-] button
+        let minus_r = Rect::new(bx + SIZE_MINUS_X, sy, SIZE_BTN_W as u32, SIZE_ROW_H as u32);
+        fill_rounded_rect_clipped(scratch, band, minus_r, 4, theme::BTN_HOVER_BG);
+        stroke_rounded_rect_clipped(scratch, band, minus_r, 4, theme::SURFACE_BORDER);
+        draw_capsule_aa(
+            scratch,
+            band,
+            (minus_r.x + 6) as f32,
+            (minus_r.y + SIZE_ROW_H / 2) as f32,
+            (minus_r.x + SIZE_BTN_W - 6) as f32,
+            (minus_r.y + SIZE_ROW_H / 2) as f32,
+            0.8,
+            theme::WHITE,
+        );
+
+        // Slider track + active fill + thumb
+        let (min_s, max_s) = tool.size_range();
+        let clamped = style.size.clamp(min_s, max_s);
+        let span = (max_s - min_s).max(1) as i32;
+        let fill_w = (((clamped - min_s) as i32 * SIZE_SLIDER_W) / span).clamp(0, SIZE_SLIDER_W);
+        let track_y = sy + SIZE_ROW_H / 2 - 2;
+        let track_r = Rect::new(bx + SIZE_SLIDER_X, track_y, SIZE_SLIDER_W as u32, 4);
+        fill_rounded_rect_clipped(scratch, band, track_r, 2, 0xFF3A_3F4B);
+        if fill_w > 0 {
+            let active_r = Rect::new(bx + SIZE_SLIDER_X, track_y, fill_w as u32, 4);
+            let bar_col = if tool.has_color() && color_luminance(active_color) >= 52 {
+                active_color
+            } else {
+                theme::ACCENT_ORANGE
+            };
+            fill_rounded_rect_clipped(scratch, band, active_r, 2, bar_col);
+        }
+        let thumb_x = (bx + SIZE_SLIDER_X + fill_w) as f32;
+        let thumb_y = (sy + SIZE_ROW_H / 2) as f32;
+        draw_circle_fill_aa(scratch, band, thumb_x, thumb_y, 5.2, theme::WHITE);
+        draw_circle_ring_aa(scratch, band, thumb_x, thumb_y, 5.2, 0.7, 0xCC00_0000);
+
+        // [+] button
+        let plus_r = Rect::new(bx + SIZE_PLUS_X, sy, SIZE_BTN_W as u32, SIZE_ROW_H as u32);
+        fill_rounded_rect_clipped(scratch, band, plus_r, 4, theme::BTN_HOVER_BG);
+        stroke_rounded_rect_clipped(scratch, band, plus_r, 4, theme::SURFACE_BORDER);
+        let pcx = (plus_r.x + SIZE_BTN_W / 2) as f32;
+        let pcy = (plus_r.y + SIZE_ROW_H / 2) as f32;
+        draw_capsule_aa(scratch, band, pcx - 4.0, pcy, pcx + 4.0, pcy, 0.8, theme::WHITE);
+        draw_capsule_aa(scratch, band, pcx, pcy - 4.0, pcx, pcy + 4.0, 0.8, theme::WHITE);
+
+        // 2-digit numeric value readout (e.g. "03", "24")
+        let num_buf = [b'0' + (clamped / 10) % 10, b'0' + (clamped % 10)];
+        draw_ascii_5x7(scratch, band, bx + SIZE_VAL_X, sy + 7, &num_buf, theme::WHITE);
+    }
+
+    // 6. Extra row: Stroke Style (Solid / Dashed / Dotted) OR Text Typography (Sans/Serif/Mono + B/I)
+    let ey = by + extra_row_y_off(tool);
+    if tool.supports_stroke_style() {
+        let preview_col = if color_luminance(active_color) >= 52 {
+            active_color
+        } else {
+            theme::WHITE
+        };
+        for (i, &st) in StrokeStyle::ALL.iter().enumerate() {
+            let px = bx + STYLE_START_X + (i as i32) * (STYLE_PILL_W + STYLE_PILL_GAP);
+            let pr = Rect::new(px, ey, STYLE_PILL_W as u32, STYLE_ROW_H as u32);
+            let active = style.stroke_style == st;
+            fill_rounded_rect_clipped(
+                scratch,
+                band,
+                pr,
+                5,
+                if active { theme::ACTIVE_TINT } else { theme::BTN_HOVER_BG },
+            );
+            stroke_rounded_rect_clipped(
+                scratch,
+                band,
+                pr,
+                5,
+                if active { theme::ACCENT_ORANGE } else { theme::SURFACE_BORDER },
+            );
+            let cy_line = (ey + STYLE_ROW_H / 2) as f32;
+            let x0 = (px + 7) as f32;
+            let x1 = (px + STYLE_PILL_W - 7) as f32;
+            match st {
+                StrokeStyle::Solid => {
+                    draw_capsule_aa(scratch, band, x0, cy_line, x1, cy_line, 1.3, preview_col);
+                }
+                StrokeStyle::Dashed => {
+                    draw_capsule_aa(scratch, band, x0, cy_line, x0 + 7.5, cy_line, 1.3, preview_col);
+                    draw_capsule_aa(scratch, band, x0 + 12.0, cy_line, x0 + 19.5, cy_line, 1.3, preview_col);
+                    draw_capsule_aa(scratch, band, x0 + 24.0, cy_line, x1, cy_line, 1.3, preview_col);
+                }
+                StrokeStyle::Dotted => {
+                    for d in 0..4 {
+                        let dx = x0 + 2.0 + (d as f32) * 9.0;
+                        draw_circle_fill_aa(scratch, band, dx, cy_line, 1.7, preview_col);
+                    }
+                }
+                StrokeStyle::DashDot => {
+                    // Alternating `- . - .` preview
+                    draw_capsule_aa(scratch, band, x0, cy_line, x0 + 8.0, cy_line, 1.3, preview_col);
+                    draw_circle_fill_aa(scratch, band, x0 + 13.5, cy_line, 1.7, preview_col);
+                    draw_capsule_aa(scratch, band, x0 + 19.0, cy_line, x0 + 27.0, cy_line, 1.3, preview_col);
+                    draw_circle_fill_aa(scratch, band, x1, cy_line, 1.7, preview_col);
+                }
+            }
+        }
+    } else if tool == ToolKind::Text {
+        let font_pills: [(FontFamily, i32, u32, &[u8]); 3] = [
+            (FontFamily::Sans, 10, 42, b"SANS"),
+            (FontFamily::Serif, 56, 46, b"SERIF"),
+            (FontFamily::Mono, 106, 42, b"MONO"),
+        ];
+        for (fam, ox, pw, lbl) in font_pills {
+            let pr = Rect::new(bx + ox, ey, pw, STYLE_ROW_H as u32);
+            let active = style.font_family == fam;
+            fill_rounded_rect_clipped(
+                scratch,
+                band,
+                pr,
+                5,
+                if active { theme::ACTIVE_TINT } else { theme::BTN_HOVER_BG },
+            );
+            stroke_rounded_rect_clipped(
+                scratch,
+                band,
+                pr,
+                5,
+                if active { theme::ACCENT_ORANGE } else { theme::SURFACE_BORDER },
+            );
+            let text_w = (lbl.len() as i32) * 6 - 1;
+            let tx = pr.x + (pr.w as i32 - text_w) / 2;
+            draw_ascii_5x7(
+                scratch,
+                band,
+                tx,
+                ey + 7,
+                lbl,
+                if active { theme::ACCENT_ORANGE } else { theme::WHITE },
+            );
+        }
+
+        // Bold [B] toggle
+        let b_rect = Rect::new(bx + 154, ey, 23, STYLE_ROW_H as u32);
+        fill_rounded_rect_clipped(
+            scratch,
+            band,
+            b_rect,
+            5,
+            if style.bold { theme::ACCENT_ORANGE } else { theme::BTN_HOVER_BG },
+        );
+        stroke_rounded_rect_clipped(
+            scratch,
+            band,
+            b_rect,
+            5,
+            if style.bold { theme::ACCENT_ORANGE } else { theme::SURFACE_BORDER },
+        );
+        draw_ascii_5x7(scratch, band, b_rect.x + 9, ey + 7, b"B", theme::WHITE);
+
+        // Italic [I] toggle
+        let i_rect = Rect::new(bx + 181, ey, 23, STYLE_ROW_H as u32);
+        fill_rounded_rect_clipped(
+            scratch,
+            band,
+            i_rect,
+            5,
+            if style.italic { theme::ACCENT_ORANGE } else { theme::BTN_HOVER_BG },
+        );
+        stroke_rounded_rect_clipped(
+            scratch,
+            band,
+            i_rect,
+            5,
+            if style.italic { theme::ACCENT_ORANGE } else { theme::SURFACE_BORDER },
+        );
+        draw_ascii_5x7(scratch, band, i_rect.x + 9, ey + 7, b"I", theme::WHITE);
+    }
+
+    // 7. Caption Text Position row for caption-capable shapes
+    if tool.supports_caption() {
+        let py = by + pos_row_y_off(tool);
+        let is_lin = tool.is_linear_caption();
+        for (i, &pos) in TextPosition::ALL.iter().enumerate() {
+            let px = bx + POS_START_X + (i as i32) * (POS_PILL_W + POS_PILL_GAP);
+            let pr = Rect::new(px, py, POS_PILL_W as u32, STYLE_ROW_H as u32);
+            let active = style.text_pos == pos;
+            fill_rounded_rect_clipped(
+                scratch,
+                band,
+                pr,
+                5,
+                if active { theme::ACTIVE_TINT } else { theme::BTN_HOVER_BG },
+            );
+            stroke_rounded_rect_clipped(
+                scratch,
+                band,
+                pr,
+                5,
+                if active { theme::ACCENT_ORANGE } else { theme::SURFACE_BORDER },
+            );
+            let lbl = pos.short_label(is_lin);
+            let tw = (lbl.len() as i32) * 6 - 1;
+            draw_ascii_5x7(
+                scratch,
+                band,
+                px + (POS_PILL_W - tw) / 2,
+                py + 7,
+                lbl,
+                if active { theme::ACCENT_ORANGE } else { theme::WHITE },
+            );
+        }
+    }
+}
+
+/// Renders the base HSV Color Picker popup clipped strictly to `band` (legacy wrapper).
 #[allow(clippy::too_many_arguments)]
 pub fn render_color_wheel_band(
     scratch: &mut [u32],
@@ -623,143 +1244,18 @@ pub fn render_color_wheel_band(
     sat: u8,
     val: u8,
 ) {
-    let vis_outer = color_wheel_rect(cx, cy);
-    if vis_outer.intersect(band).is_none() {
-        return;
-    }
+    let mut st = ToolStyle::default_for(ToolKind::Select, FontFamily::Sans);
+    st.color = active_color | 0xFF00_0000;
+    render_color_popup_band(scratch, band, cx, cy, ToolKind::Select, st, hue, sat, val);
+}
 
-    let bx = cx - COLOR_POPUP_W / 2;
-    let by = cy - COLOR_POPUP_H / 2;
-    let popup = Rect::new(bx, by, COLOR_POPUP_W as u32, COLOR_POPUP_H as u32);
-
-    // Drop shadow + dark translucent card + 1px border.
-    let shadow = Rect::new(bx + 2, by + 2, (COLOR_POPUP_W - 4) as u32, COLOR_POPUP_H as u32);
-    fill_rounded_rect_clipped(scratch, band, shadow, 10, theme::SHADOW_COLOR);
-    fill_rounded_rect_clipped(scratch, band, popup, 10, theme::SURFACE_BG);
-    stroke_rounded_rect_clipped(scratch, band, popup, 10, theme::SURFACE_BORDER);
-
-    let stride = band.w as usize;
-
-    // 1. SV Square (166 × 114 px)
-    let sv_rect = Rect::new(bx + SV_OFF_X, by + SV_OFF_Y, SV_W as u32, SV_H as u32);
-    if let Some(vis) = sv_rect.intersect(band) {
-        for y in vis.y..vis.y + vis.h as i32 {
-            let ly = y - sv_rect.y;
-            let v = (255 - (ly * 255) / (SV_H - 1)) as u8;
-            let row_off = ((y - band.y) as usize) * stride;
-            for x in vis.x..vis.x + vis.w as i32 {
-                let lx = x - sv_rect.x;
-                let s = ((lx * 255) / (SV_W - 1)) as u8;
-                scratch[row_off + (x - band.x) as usize] = hsv_to_rgb(hue, s, v);
-            }
-        }
-    }
-    stroke_rounded_rect_clipped(scratch, band, sv_rect, 2, theme::SURFACE_BORDER);
-
-    // SV selection crosshair ring
-    let cur_sx = sv_rect.x as f32 + ((sat as f32) * (SV_W - 1) as f32 / 255.0) + 0.5;
-    let cur_sy = sv_rect.y as f32 + (((255 - val) as f32) * (SV_H - 1) as f32 / 255.0) + 0.5;
-    draw_circle_ring_aa(scratch, band, cur_sx, cur_sy, 5.2, 0.9, 0xCC00_0000);
-    draw_circle_ring_aa(scratch, band, cur_sx, cur_sy, 4.2, 0.9, theme::WHITE);
-
-    // 2. Vertical Hue Slider (16 × 114 px)
-    let hue_rect = Rect::new(bx + HUE_OFF_X, by + SV_OFF_Y, HUE_W as u32, SV_H as u32);
-    if let Some(vis) = hue_rect.intersect(band) {
-        for y in vis.y..vis.y + vis.h as i32 {
-            let ly = y - hue_rect.y;
-            let h = ((ly * 359) / (SV_H - 1)) as u16;
-            let col = hsv_to_rgb(h, 255, 255);
-            let row_off = ((y - band.y) as usize) * stride;
-            for x in vis.x..vis.x + vis.w as i32 {
-                scratch[row_off + (x - band.x) as usize] = col;
-            }
-        }
-    }
-    stroke_rounded_rect_clipped(scratch, band, hue_rect, 2, theme::SURFACE_BORDER);
-
-    // Hue thumb bar
-    let hy = hue_rect.y + ((hue as i32) * (SV_H - 1)) / 359;
-    let thumb = Rect::new(hue_rect.x - 2, hy - 2, (HUE_W + 4) as u32, 5);
-    fill_rounded_rect_clipped(scratch, band, thumb, 2, theme::WHITE);
-    stroke_rounded_rect_clipped(scratch, band, thumb, 2, 0xCC00_0000);
-
-    // 3. Preview swatch + live #RRGGBB hex + Eyedropper button
-    let prev = Rect::new(bx + 10, by + 132, 26, 20);
-    fill_rounded_rect_clipped(scratch, band, prev, 4, active_color | 0xFF00_0000);
-    stroke_rounded_rect_clipped(scratch, band, prev, 4, theme::SURFACE_BORDER);
-
-    const HEX: &[u8; 16] = b"0123456789ABCDEF";
-    let hex_buf = [
-        b'#',
-        HEX[((active_color >> 20) & 0xF) as usize],
-        HEX[((active_color >> 16) & 0xF) as usize],
-        HEX[((active_color >> 12) & 0xF) as usize],
-        HEX[((active_color >> 8) & 0xF) as usize],
-        HEX[((active_color >> 4) & 0xF) as usize],
-        HEX[(active_color & 0xF) as usize],
-    ];
-    draw_ascii_5x7(scratch, band, bx + 44, by + 139, &hex_buf, theme::WHITE);
-
-    // Eyedropper button (24×24)
-    let eye = Rect::new(bx + EYE_OFF_X, by + EYE_OFF_Y, EYE_SIZE as u32, EYE_SIZE as u32);
-    fill_rounded_rect_clipped(scratch, band, eye, 5, theme::BTN_HOVER_BG);
-    stroke_rounded_rect_clipped(scratch, band, eye, 5, theme::SURFACE_BORDER);
-    {
-        const EYE_SEGS: [[u8; 4]; 5] = [
-            [115, 25, 135, 45], // bulb
-            [95, 35, 125, 65],  // collar
-            [108, 48, 52, 104], // barrel top
-            [112, 52, 56, 108], // barrel bottom
-            [54, 106, 28, 132], // tip
-        ];
-        let mut c = IconCanvas::centered(scratch, band, eye, 14.0, 0.72);
-        c.segs(&EYE_SEGS, theme::ICON_DEFAULT);
-    }
-
-    // Done / Close button (24×24, Rust Orange accent with white checkmark)
-    let done = Rect::new(
-        bx + CLOSE_OFF_X,
-        by + CLOSE_OFF_Y,
-        CLOSE_SIZE as u32,
-        CLOSE_SIZE as u32,
-    );
-    fill_rounded_rect_clipped(scratch, band, done, 5, theme::ACCENT_ORANGE);
-    {
-        const CHECK_SEGS: [[u8; 4]; 2] = [
-            [35, 84, 68, 117],
-            [68, 117, 126, 46],
-        ];
-        let mut c = IconCanvas::centered(scratch, band, done, 14.0, 0.85);
-        c.segs(&CHECK_SEGS, theme::WHITE);
-    }
-
-    // 4. 8 Quick-access preset swatches
-    for (i, &col) in QUICK_COLORS.iter().enumerate() {
-        let sx = (bx + PRESET_START_X + (i as i32) * PRESET_STEP_X) as f32 + 0.5;
-        let sy = (by + PRESET_Y) as f32 + 0.5;
-        draw_circle_fill_aa(scratch, band, sx, sy, PRESET_RADIUS as f32, col);
-        if (col & 0x00FF_FFFF) == (active_color & 0x00FF_FFFF) {
-            draw_circle_ring_aa(
-                scratch,
-                band,
-                sx,
-                sy,
-                (PRESET_RADIUS + 2) as f32,
-                0.9,
-                theme::WHITE,
-            );
-        } else {
-            draw_circle_ring_aa(
-                scratch,
-                band,
-                sx,
-                sy,
-                PRESET_RADIUS as f32,
-                0.6,
-                theme::SURFACE_BORDER,
-            );
-        }
-    }
+/// Perceived luminance (`0..=255`) of an ARGB8888 color (used to keep dark tool icons visible).
+#[inline]
+pub const fn color_luminance(argb: u32) -> u32 {
+    let r = (argb >> 16) & 0xFF;
+    let g = (argb >> 8) & 0xFF;
+    let b = argb & 0xFF;
+    (r * 299 + g * 587 + b * 114) / 1000
 }
 
 /// Renders the unified single-row toolbar clipped strictly to `band` inside `scratch`.
@@ -772,6 +1268,7 @@ pub fn render_toolbar_band_full(
     screen_h: u32,
     active_tool: ToolKind,
     active_color: u32,
+    tool_styles: &ToolStyleMap,
     hovered: Option<ToolbarButton>,
     can_undo: bool,
     can_redo: bool,
@@ -907,19 +1404,53 @@ pub fn render_toolbar_band_full(
                     draw_icon_clipped(scratch, band, r, btn, col, active_color);
                 }
                 _ => {
-                    if is_active {
-                        fill_rounded_rect_clipped(scratch, band, r, 6, theme::ACTIVE_TINT);
-                    } else if is_hovered {
-                        fill_rounded_rect_clipped(scratch, band, r, 6, theme::BTN_HOVER_BG);
-                    }
-                    let col = if is_active {
-                        theme::ACCENT_ORANGE
-                    } else if is_hovered {
-                        theme::ICON_HOVER
+                    let colored_tool = btn.as_tool().filter(|t| t.has_color());
+                    if let Some(tool) = colored_tool {
+                        let tcol = tool_styles.color(tool) | 0xFF00_0000;
+                        let is_dark = color_luminance(tcol) < 52;
+                        if is_active {
+                            fill_rounded_rect_clipped(
+                                scratch,
+                                band,
+                                r,
+                                6,
+                                if is_dark { 0x48FF_FFFF } else { theme::ACTIVE_TINT },
+                            );
+                            stroke_rounded_rect_clipped(
+                                scratch,
+                                band,
+                                r,
+                                6,
+                                if is_dark { theme::ACCENT_ORANGE } else { tcol },
+                            );
+                        } else if is_hovered {
+                            fill_rounded_rect_clipped(
+                                scratch,
+                                band,
+                                r,
+                                6,
+                                if is_dark { 0x3CFF_FFFF } else { theme::BTN_HOVER_BG },
+                            );
+                        } else if is_dark {
+                            // Subtle light pill backing so black/very-dark tool icons stay legible.
+                            fill_rounded_rect_clipped(scratch, band, r, 6, 0x28FF_FFFF);
+                        }
+                        draw_icon_clipped(scratch, band, r, btn, tcol, active_color);
                     } else {
-                        theme::ICON_DEFAULT
-                    };
-                    draw_icon_clipped(scratch, band, r, btn, col, active_color);
+                        if is_active {
+                            fill_rounded_rect_clipped(scratch, band, r, 6, theme::ACTIVE_TINT);
+                        } else if is_hovered {
+                            fill_rounded_rect_clipped(scratch, band, r, 6, theme::BTN_HOVER_BG);
+                        }
+                        let col = if is_active {
+                            theme::ACCENT_ORANGE
+                        } else if is_hovered {
+                            theme::ICON_HOVER
+                        } else {
+                            theme::ICON_DEFAULT
+                        };
+                        draw_icon_clipped(scratch, band, r, btn, col, active_color);
+                    }
                 }
             }
         }
@@ -945,6 +1476,7 @@ pub fn render_toolbar_band(
     active_tool: ToolKind,
     hovered: Option<ToolbarButton>,
 ) {
+    let default_styles = ToolStyleMap::default();
     render_toolbar_band_full(
         scratch,
         band,
@@ -953,6 +1485,7 @@ pub fn render_toolbar_band(
         screen_h,
         active_tool,
         theme::ACCENT_ORANGE,
+        &default_styles,
         hovered,
         true,
         true,
@@ -1542,6 +2075,18 @@ fn draw_icon_clipped(
             }
         }
         ToolbarButton::Text => c.segs(&TEXT_T, color),
+        ToolbarButton::Eraser => {
+            // Classic 45° tilted rubber eraser with middle sleeve divider & wipe baseline.
+            const ERASER: [[u8; 4]; 6] = [
+                [28, 86, 86, 28],   // top-left long edge
+                [86, 28, 132, 74],  // top-right short edge
+                [132, 74, 74, 132], // bottom-right long edge
+                [28, 86, 74, 132],  // bottom-left short edge
+                [57, 57, 103, 103], // sleeve divider across middle
+                [66, 132, 136, 132], // surface wipe baseline
+            ];
+            c.segs(&ERASER, color);
+        }
         ToolbarButton::ColorSwatch => {
             c.disc(8.0, 8.0, 5.4, active_color | 0xFF00_0000);
             c.circle(8.0, 8.0, 6.2, theme::WHITE);
@@ -1762,5 +2307,88 @@ mod tests {
             Language::Vi,
         );
         assert!(scratch.contains(&theme::WHITE));
+    }
+
+    #[test]
+    fn per_tool_popup_hit_tests_size_stroke_style_text_controls_and_colored_icons() {
+        let cx = 300;
+        let cy = 300;
+
+        // 1. Line tool popup: has Size slider + Solid/Dashed/Dotted stroke style row.
+        let ph_line = color_popup_height(ToolKind::Line);
+        let bx = cx - COLOR_POPUP_W / 2;
+        let by = cy - ph_line / 2;
+        assert_eq!(
+            color_picker_hit_test_for_tool(cx, cy, bx + SIZE_MINUS_X + 5, by + size_row_y_off(ToolKind::Line) + 5, ToolKind::Line),
+            Some(ColorPickerHit::SizeStep(-1))
+        );
+        assert_eq!(
+            color_picker_hit_test_for_tool(cx, cy, bx + SIZE_PLUS_X + 5, by + size_row_y_off(ToolKind::Line) + 5, ToolKind::Line),
+            Some(ColorPickerHit::SizeStep(1))
+        );
+        assert!(matches!(
+            color_picker_hit_test_for_tool(cx, cy, bx + SIZE_SLIDER_X + SIZE_SLIDER_W / 2, by + size_row_y_off(ToolKind::Line) + 5, ToolKind::Line),
+            Some(ColorPickerHit::SizeSlider { .. })
+        ));
+        assert_eq!(
+            color_picker_hit_test_for_tool(cx, cy, bx + STYLE_START_X + STYLE_PILL_W + STYLE_PILL_GAP + 10, by + extra_row_y_off(ToolKind::Line) + 10, ToolKind::Line),
+            Some(ColorPickerHit::StrokeStyle(StrokeStyle::Dashed))
+        );
+        assert_eq!(
+            color_picker_hit_test_for_tool(cx, cy, bx + STYLE_START_X + 2 * (STYLE_PILL_W + STYLE_PILL_GAP) + 10, by + extra_row_y_off(ToolKind::Line) + 10, ToolKind::Line),
+            Some(ColorPickerHit::StrokeStyle(StrokeStyle::Dotted))
+        );
+        assert_eq!(
+            color_picker_hit_test_for_tool(cx, cy, bx + STYLE_START_X + 3 * (STYLE_PILL_W + STYLE_PILL_GAP) + 10, by + extra_row_y_off(ToolKind::Line) + 10, ToolKind::Line),
+            Some(ColorPickerHit::StrokeStyle(StrokeStyle::DashDot))
+        );
+
+        // 2. Text tool popup: has Font Family (SANS/SERIF/MONO) + Bold + Italic toggles.
+        let ph_text = color_popup_height(ToolKind::Text);
+        let by_t = cy - ph_text / 2;
+        let ey_t = by_t + extra_row_y_off(ToolKind::Text) + 10;
+        assert_eq!(
+            color_picker_hit_test_for_tool(cx, cy, bx + 70, ey_t, ToolKind::Text),
+            Some(ColorPickerHit::FontFamily(FontFamily::Serif))
+        );
+        assert_eq!(
+            color_picker_hit_test_for_tool(cx, cy, bx + 120, ey_t, ToolKind::Text),
+            Some(ColorPickerHit::FontFamily(FontFamily::Mono))
+        );
+        assert_eq!(
+            color_picker_hit_test_for_tool(cx, cy, bx + 160, ey_t, ToolKind::Text),
+            Some(ColorPickerHit::ToggleBold)
+        );
+        assert_eq!(
+            color_picker_hit_test_for_tool(cx, cy, bx + 190, ey_t, ToolKind::Text),
+            Some(ColorPickerHit::ToggleItalic)
+        );
+
+        // 3. Toolbar renders each tool's icon in its own distinct color from `ToolStyleMap`.
+        let sel = Rect::new(100, 100, 600, 200);
+        let bar = toolbar_rect(sel, 1920, 1080);
+        let mut styles = ToolStyleMap::default();
+        let unique_green = 0xFF00_FF11;
+        let unique_cyan = 0xFF00_EEFF;
+        styles.get_mut(ToolKind::Pencil).color = unique_green;
+        styles.get_mut(ToolKind::Arrow).color = unique_cyan;
+        let mut scratch = vec![0xFF00_0000u32; (bar.w as usize) * (bar.h as usize)];
+        render_toolbar_band_full(
+            &mut scratch,
+            bar,
+            sel,
+            1920,
+            1080,
+            ToolKind::Pencil,
+            unique_green,
+            &styles,
+            None,
+            false,
+            false,
+            0,
+            BgRemoveMode::Off,
+        );
+        assert!(scratch.contains(&unique_green), "Pencil icon must render in its own color");
+        assert!(scratch.contains(&unique_cyan), "Arrow icon must render in its own color");
     }
 }

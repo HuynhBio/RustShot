@@ -19,7 +19,7 @@ use shot_core::{
 };
 use windows_sys::Win32::Foundation::{FreeLibrary, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
-    BeginPaint, EndPaint, InvalidateRect, SetDIBitsToDevice, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
+    BeginPaint, EndPaint, InvalidateRect, SetDIBitsToDevice,
     DIB_RGB_COLORS, PAINTSTRUCT,
 };
 use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryA};
@@ -231,8 +231,11 @@ pub fn run_overlay(bg: &RawImage, state: &mut AppState) -> Result<OverlayAction,
 }
 
 unsafe fn apply_cursor(kind: CursorKind) {
-    if matches!(kind, CursorKind::Pencil | CursorKind::Highlighter) {
-        // Hide the OS cursor so the custom anti-aliased Pencil/Highlighter icon drawn by
+    if matches!(
+        kind,
+        CursorKind::Pencil | CursorKind::Highlighter | CursorKind::Eraser
+    ) {
+        // Hide the OS cursor so the custom anti-aliased Pencil/Highlighter/Eraser icon drawn by
         // `shot-core` at `(x, y)` acts as the sole crisp pointer.
         SetCursor(ptr::null_mut());
         return;
@@ -247,7 +250,7 @@ unsafe fn apply_cursor(kind: CursorKind) {
         CursorKind::SizeNeSw => IDC_SIZENESW,
         CursorKind::SizeNs => IDC_SIZENS,
         CursorKind::SizeEw => IDC_SIZEWE,
-        CursorKind::Pencil | CursorKind::Highlighter => IDC_CROSS,
+        CursorKind::Pencil | CursorKind::Highlighter | CursorKind::Eraser => IDC_CROSS,
     };
     let hcur = LoadCursorW(ptr::null_mut(), idc);
     if !hcur.is_null() {
@@ -343,20 +346,7 @@ unsafe extern "system" fn overlay_wnd_proc(
                     let scratch = &mut ctx.scratch;
                     DirtyRegion::for_each_band(dirty, SCRATCH_BUF_PIXELS, |band| {
                         composite_band(bg, state, band, scratch);
-                        let mut bmi: BITMAPINFO = core::mem::zeroed();
-                        bmi.bmiHeader = BITMAPINFOHEADER {
-                            biSize: core::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                            biWidth: band.w as i32,
-                            biHeight: -(band.h as i32),
-                            biPlanes: 1,
-                            biBitCount: 32,
-                            biCompression: BI_RGB,
-                            biSizeImage: 0,
-                            biXPelsPerMeter: 0,
-                            biYPelsPerMeter: 0,
-                            biClrUsed: 0,
-                            biClrImportant: 0,
-                        };
+                        let bmi = super::top_down_bmi(band.w, band.h);
                         SetDIBitsToDevice(
                             hdc,
                             band.x,
@@ -457,31 +447,13 @@ unsafe extern "system" fn overlay_wnd_proc(
         WM_CHAR => {
             if ctx.state.can_accept_text_input() {
                 let code = wparam as u16;
-                if (0xD800..=0xDBFF).contains(&code) {
-                    ctx.pending_high_surrogate = Some(code);
-                    return 0;
-                }
-                let ch_opt = if (0xDC00..=0xDFFF).contains(&code) {
-                    ctx.pending_high_surrogate
-                        .take()
-                        .and_then(|hi| {
-                            let cp = 0x10000
-                                + (((hi as u32 - 0xD800) << 10) | (code as u32 - 0xDC00));
-                            char::from_u32(cp)
-                        })
-                } else {
-                    ctx.pending_high_surrogate = None;
-                    if code >= 0x20 {
-                        char::from_u32(code as u32)
-                    } else {
-                        None
+                if let Some(ch) = super::decode_utf16_char(code, &mut ctx.pending_high_surrogate) {
+                    if ch >= '\u{20}' {
+                        let mut utf8 = [0u8; 4];
+                        let s = ch.encode_utf8(&mut utf8);
+                        ctx.state.handle_text_input(s);
+                        sync_text_and_invalidate(hwnd, ctx);
                     }
-                };
-                if let Some(ch) = ch_opt {
-                    let mut utf8 = [0u8; 4];
-                    let s = ch.encode_utf8(&mut utf8);
-                    ctx.state.handle_text_input(s);
-                    sync_text_and_invalidate(hwnd, ctx);
                 }
             }
             0

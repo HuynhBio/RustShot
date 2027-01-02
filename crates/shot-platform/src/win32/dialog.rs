@@ -4,7 +4,6 @@
 
 use alloc::string::String;
 use alloc::vec;
-use alloc::vec::Vec;
 use core::ffi::c_void;
 use core::ptr;
 
@@ -45,11 +44,7 @@ struct OpenFileNameW {
 
 type GetSaveFileNameWFn = unsafe extern "system" fn(*mut OpenFileNameW) -> i32;
 
-fn to_wide_nul(s: &str) -> Vec<u16> {
-    let mut w: Vec<u16> = s.encode_utf16().collect();
-    w.push(0);
-    w
-}
+use super::to_wide_nul;
 
 /// Opens the native Windows Save As dialog filtered to PNG images.
 /// Returns `Ok(Some(path))` on confirm or `Ok(None)` if the user cancelled.
@@ -68,30 +63,37 @@ pub fn pick_save_as_path(default_name: &str, default_dir: &str) -> Result<Option
             let get_save_file_name: GetSaveFileNameWFn = core::mem::transmute(sym);
 
             // Double-NUL terminated filter string: "PNG Image (*.png)\0*.png\0All Files (*.*)\0*.*\0\0"
-            let mut filter: Vec<u16> = "PNG Image (*.png)\0*.png\0All Files (*.*)\0*.*\0\0"
-                .encode_utf16()
-                .collect();
-            let def_ext = to_wide_nul("png");
+            const FILTER_W: [u16; 46] = [
+                b'P' as u16, b'N' as u16, b'G' as u16, b' ' as u16, b'I' as u16, b'm' as u16,
+                b'a' as u16, b'g' as u16, b'e' as u16, b' ' as u16, b'(' as u16, b'*' as u16,
+                b'.' as u16, b'p' as u16, b'n' as u16, b'g' as u16, b')' as u16, 0,
+                b'*' as u16, b'.' as u16, b'p' as u16, b'n' as u16, b'g' as u16, 0,
+                b'A' as u16, b'l' as u16, b'l' as u16, b' ' as u16, b'F' as u16, b'i' as u16,
+                b'l' as u16, b'e' as u16, b's' as u16, b' ' as u16, b'(' as u16, b'*' as u16,
+                b'.' as u16, b'*' as u16, b')' as u16, 0,
+                b'*' as u16, b'.' as u16, b'*' as u16, 0, 0, 0,
+            ];
+            const DEF_EXT_W: [u16; 4] = [b'p' as u16, b'n' as u16, b'g' as u16, 0];
             let init_dir = if default_dir.is_empty() {
                 None
             } else {
                 Some(to_wide_nul(default_dir))
             };
 
-            let mut file_buf = vec![0u16; 1024];
+            let mut file_buf = [0u16; 1024];
             for (i, u) in default_name.encode_utf16().take(file_buf.len() - 1).enumerate() {
                 file_buf[i] = u;
             }
 
             let mut ofn: OpenFileNameW = core::mem::zeroed();
             ofn.l_struct_size = core::mem::size_of::<OpenFileNameW>() as u32;
-            ofn.lpstr_filter = filter.as_mut_ptr();
+            ofn.lpstr_filter = FILTER_W.as_ptr();
             ofn.n_filter_index = 1;
             ofn.lpstr_file = file_buf.as_mut_ptr();
             ofn.n_max_file = file_buf.len() as u32;
             ofn.lpstr_initial_dir = init_dir.as_ref().map_or(ptr::null(), |v| v.as_ptr());
             ofn.flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
-            ofn.lpstr_def_ext = def_ext.as_ptr();
+            ofn.lpstr_def_ext = DEF_EXT_W.as_ptr();
 
             let ok = get_save_file_name(&mut ofn);
             if ok == 0 {

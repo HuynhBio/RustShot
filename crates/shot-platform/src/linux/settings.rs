@@ -22,7 +22,7 @@ use shot_core::shortcuts::{
 use shot_core::{err, AppConfig, DefaultCaptureMode, FontFamily, Language};
 
 use super::dl::DynLib;
-use super::freetype::rasterize_text_entry;
+use super::freetype::FreeTypeSession;
 
 const POLLIN: c_short = 0x0001;
 const ZPIXMAP: c_int = 2;
@@ -348,6 +348,9 @@ pub(super) fn composite_labels_freetype(
     cfg: &AppConfig,
     bar: &SettingsBarState,
 ) {
+    let Some(mut ft) = FreeTypeSession::open() else {
+        return;
+    };
     let labels = bar.text_labels(cfg, 1.0);
     for lbl in labels {
         if lbl.text.is_empty() {
@@ -361,11 +364,14 @@ pub(super) fn composite_labels_freetype(
             italic: false,
             angle_mdeg: 0,
             centered: false,
+            parent_idx: None,
+            caption_pos: shot_core::TextPosition::Top,
+            caption_offset: (0, 0),
             width: 0,
             height: 0,
             alpha: alloc::boxed::Box::new([]),
         };
-        rasterize_text_entry(&mut entry);
+        ft.rasterize_entry(&mut entry);
         if entry.width == 0 || entry.height == 0 {
             continue;
         }
@@ -702,6 +708,7 @@ pub fn run_shortcuts_dialog(cfg: &mut AppConfig) -> Result<bool, i32> {
             if needs_redraw {
                 render_shortcuts_window(&mut buf, w, h, &st, 1.0);
                 let labels = collect_shortcut_labels(cfg, &st, 1.0);
+                if let Some(mut ft) = FreeTypeSession::open() {
                 for lbl in &labels {
                     let mut entry = TextGlyphEntry {
                         text: String::from(lbl.text),
@@ -711,11 +718,14 @@ pub fn run_shortcuts_dialog(cfg: &mut AppConfig) -> Result<bool, i32> {
                         italic: false,
                         angle_mdeg: 0,
                         centered: false,
+                        parent_idx: None,
+                        caption_pos: shot_core::TextPosition::Top,
+                        caption_offset: (0, 0),
                         width: 0,
                         height: 0,
                         alpha: alloc::boxed::Box::new([]),
                     };
-                    rasterize_text_entry(&mut entry);
+                    ft.rasterize_entry(&mut entry);
                     if entry.width > 0 && entry.height > 0 {
                         let gx0 = if lbl.centered {
                             lbl.rect.x + ((lbl.rect.w as i32) - (entry.width as i32)) / 2
@@ -743,6 +753,7 @@ pub fn run_shortcuts_dialog(cfg: &mut AppConfig) -> Result<bool, i32> {
                             }
                         }
                     }
+                }
                 }
                 let ximg = x_create_img(
                     dpy,

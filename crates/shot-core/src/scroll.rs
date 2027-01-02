@@ -51,6 +51,9 @@ pub struct ScrollStitcher {
     footer_h: u32,
     /// Previous full frame (`width × frame_h`) for overlap & sticky-region detection.
     prev_frame: Vec<u32>,
+    /// Reusable full-height row-mean RGB signatures (`prev_sig` cached across frames).
+    prev_sig: Vec<[u8; 3]>,
+    curr_sig: Vec<[u8; 3]>,
     frames_stitched: u32,
     /// Sticky header/footer heights learned across consecutive scroll steps.
     sticky_top: u32,
@@ -68,6 +71,8 @@ impl ScrollStitcher {
             footer: Vec::new(),
             footer_h: 0,
             prev_frame: Vec::new(),
+            prev_sig: Vec::new(),
+            curr_sig: Vec::new(),
             frames_stitched: 0,
             sticky_top: 0,
             sticky_bot: 0,
@@ -98,9 +103,17 @@ impl ScrollStitcher {
         }
 
         if self.frames_stitched == 0 {
+            let x0 = 6usize.min(w / 4);
+            let x1 = w.saturating_sub(18).max(x0 + 8).min(w);
+            let x_step = ((x1 - x0) / 48).max(1);
             self.body.extend_from_slice(&frame[..need]);
             self.body_h = self.frame_h;
             self.prev_frame.extend_from_slice(&frame[..need]);
+            self.prev_sig.resize(h, [0u8; 3]);
+            self.curr_sig.resize(h, [0u8; 3]);
+            for (y, slot) in self.prev_sig.iter_mut().enumerate().take(h) {
+                *slot = row_mean_rgb(frame, y, w, x0, x1, x_step);
+            }
             self.frames_stitched = 1;
             return StitchOutcome::Initial;
         }
@@ -174,13 +187,12 @@ impl ScrollStitcher {
         let mut best_dy = 0usize;
         let mut best_mad = u32::MAX;
 
-        let mut prev_sig = alloc::vec![[0u8; 3]; scroll_h];
-        let mut curr_sig = alloc::vec![[0u8; 3]; scroll_h];
-        for i in 0..scroll_h {
-            let y = scroll_top + i;
-            prev_sig[i] = row_mean_rgb(&self.prev_frame, y, w, x0, x1, x_step);
-            curr_sig[i] = row_mean_rgb(frame, y, w, x0, x1, x_step);
+        // Compute only `curr_sig` into our reusable buffer; `prev_sig` is already cached!
+        for (y, slot) in self.curr_sig.iter_mut().enumerate().take(h) {
+            *slot = row_mean_rgb(frame, y, w, x0, x1, x_step);
         }
+        let prev_sig = &self.prev_sig[scroll_top..scroll_bot];
+        let curr_sig = &self.curr_sig[scroll_top..scroll_bot];
 
         for dy in 1..=max_dy {
             let ov = scroll_h - dy;
@@ -210,6 +222,7 @@ impl ScrollStitcher {
         let max_add = MAX_SCROLL_HEIGHT.saturating_sub(self.total_height()) as usize;
         if best_dy > 0 && best_mad <= 12 {
             self.prev_frame[..need].copy_from_slice(&frame[..need]);
+            core::mem::swap(&mut self.prev_sig, &mut self.curr_sig);
             if self.footer_h > 0 {
                 let fh = self.footer_h as usize;
                 self.footer.clear();
@@ -247,6 +260,7 @@ impl ScrollStitcher {
 
             // Large downward jump (> 1 page): append full scrollable zone.
             self.prev_frame[..need].copy_from_slice(&frame[..need]);
+            core::mem::swap(&mut self.prev_sig, &mut self.curr_sig);
             if self.footer_h > 0 {
                 let fh = self.footer_h as usize;
                 self.footer.clear();

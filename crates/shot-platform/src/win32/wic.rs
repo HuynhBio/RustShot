@@ -307,8 +307,10 @@ pub fn encode_png(img: &RawImage, crop: Rect) -> Result<Vec<u8>, i32> {
             return Err(err::ERR_ENCODE_FAILED);
         }
 
-        let mut out = vec![0u8; size];
+        let mut out = Vec::with_capacity(size);
         ptr::copy_nonoverlapping(locked.cast::<u8>(), out.as_mut_ptr(), size);
+        // SAFETY: `copy_nonoverlapping` initialized all `size` bytes from the locked HGLOBAL.
+        out.set_len(size);
         GlobalUnlock(hglobal);
 
         Ok(out)
