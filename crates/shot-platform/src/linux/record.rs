@@ -65,6 +65,22 @@ type XCreateColormapFn = unsafe extern "C" fn(*mut c_void, c_ulong, *mut c_void,
 type XFreeColormapFn = unsafe extern "C" fn(*mut c_void, c_ulong) -> c_int;
 type XInternAtomFn = unsafe extern "C" fn(*mut c_void, *const c_char, c_int) -> c_ulong;
 type XGetSelectionOwnerFn = unsafe extern "C" fn(*mut c_void, c_ulong) -> c_ulong;
+type XCreateFontCursorFn = unsafe extern "C" fn(*mut c_void, c_uint) -> c_ulong;
+type XFreeCursorFn = unsafe extern "C" fn(*mut c_void, c_ulong) -> c_int;
+type XDefineCursorFn = unsafe extern "C" fn(*mut c_void, c_ulong, c_ulong) -> c_int;
+
+#[inline]
+fn x11_cursor_glyph_for_tool(tool: shot_core::ToolKind) -> c_uint {
+    match tool {
+        shot_core::ToolKind::Select => 68,                           // XC_left_ptr
+        shot_core::ToolKind::Text => 152,                            // XC_xterm
+        shot_core::ToolKind::Pencil => 86,                           // XC_pencil
+        shot_core::ToolKind::Marker | shot_core::ToolKind::Blur => 124, // XC_spraycan
+        shot_core::ToolKind::Eraser => 24,                           // XC_circle
+        _ => 34,                                                     // XC_crosshair
+    }
+}
+
 type XShapeCombineRectsFn = unsafe extern "C" fn(
     *mut c_void,
     c_ulong,
@@ -220,6 +236,10 @@ impl X11LiveOverlay {
             let mut ovl_fx = session.mouse_fx;
             // Magnifier requires opaque background pixels; render it directly on captured video frames.
             ovl_fx.magnifier = false;
+            // Active drawing tool cursor has higher priority than large-cursor shape FX.
+            if session.live_draw.enabled {
+                ovl_fx.large_cursor = false;
+            }
             render_mouse_effects_on_frame(
                 &mut self.buf[..len],
                 self.w,
@@ -1644,6 +1664,9 @@ pub fn run_recording_session(
         let x_next_ev: XNextEventFn = x11.symbol(b"XNextEvent\0")?;
         let x_flush: XFlushFn = x11.symbol(b"XFlush\0")?;
         let x_lookup_ks: XLookupKeysymFn = x11.symbol(b"XLookupKeysym\0")?;
+        let x_create_cur: Option<XCreateFontCursorFn> = x11.symbol(b"XCreateFontCursor\0").ok();
+        let x_free_cur: Option<XFreeCursorFn> = x11.symbol(b"XFreeCursor\0").ok();
+        let x_define_cur: Option<XDefineCursorFn> = x11.symbol(b"XDefineCursor\0").ok();
 
         let dpy = x_open(ptr::null());
         if dpy.is_null() {
@@ -1757,6 +1780,8 @@ pub fn run_recording_session(
             )
         };
         let mut draw_mapped = false;
+        let mut active_xcur: c_ulong = 0;
+        let mut active_xcur_glyph: c_uint = 0;
 
         let mut bar_buf = vec![0xFF18_1A1Fu32; (REC_BAR_W as usize) * (REC_BAR_MAX_H as usize)];
         let mut bar_h = REC_BAR_H;
@@ -1799,6 +1824,29 @@ pub fn run_recording_session(
                 }
                 let _ = x_flush(dpy);
                 draw_mapped = session.live_draw.enabled;
+            }
+            if session.live_draw.enabled && draw_win != 0 {
+                let want_glyph = if session.live_draw.popup_color_pos.is_some() {
+                    68 // XC_left_ptr
+                } else {
+                    x11_cursor_glyph_for_tool(session.live_draw.tool)
+                };
+                if want_glyph != active_xcur_glyph {
+                    if let (Some(mk), Some(def)) = (x_create_cur, x_define_cur) {
+                        let new_cur = mk(dpy, want_glyph);
+                        if new_cur != 0 {
+                            let _ = def(dpy, draw_win, new_cur);
+                            if active_xcur != 0 {
+                                if let Some(fr) = x_free_cur {
+                                    let _ = fr(dpy, active_xcur);
+                                }
+                            }
+                            active_xcur = new_cur;
+                            active_xcur_glyph = want_glyph;
+                            let _ = x_flush(dpy);
+                        }
+                    }
+                }
             }
             let want_h = session.bar_height();
             if want_h != bar_h {
@@ -1987,13 +2035,17 @@ pub fn run_recording_session(
                                     }
                                 } else {
                                     session.live_draw.render_on_frame(&mut frame_scratch, region.w, region.h);
+                                    let mut eff_fx = session.mouse_fx;
+                                    if session.live_draw.enabled {
+                                        eff_fx.large_cursor = false;
+                                    }
                                     render_mouse_effects_on_frame(
                                         &mut frame_scratch,
                                         region.w,
                                         region.h,
                                         region.x,
                                         region.y,
-                                        &session.mouse_fx,
+                                        &eff_fx,
                                         &mut fx_rt,
                                         now,
                                         true,
@@ -2226,6 +2278,11 @@ pub fn run_recording_session(
 
         if !gc.is_null() {
             let _ = x_free_gc(dpy, gc);
+        }
+        if active_xcur != 0 {
+            if let Some(fr) = x_free_cur {
+                let _ = fr(dpy, active_xcur);
+            }
         }
         if let Some(ref mut ovl) = live_ovl {
             ovl.destroy(dpy, x_free_gc, x_destroy_win);

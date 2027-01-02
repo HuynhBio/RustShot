@@ -575,25 +575,26 @@ unsafe fn begin_recording(hwnd: HWND, ctx: &mut RecCtx) {
     let now = monotonic_micros();
     ctx.session.start_recording(now, if actual_fmt == want_fmt { fps } else { 0 });
     sync_bar_window_height(hwnd, ctx);
+    let eff_large = ctx.session.mouse_fx.large_cursor && !ctx.session.live_draw.enabled;
     ctx.cursor_guard.sync(
-        ctx.session.mouse_fx.large_cursor,
+        eff_large,
         ctx.session.mouse_fx.cursor_shape,
         ctx.session.mouse_fx.cursor_color(),
     );
     poll_mouse_state(ctx, now);
-    if let Ok(mut first) =
-        capture_bitblt_with_cursor(ctx.region, !ctx.session.mouse_fx.large_cursor)
-    {
+    if let Ok(mut first) = capture_bitblt_with_cursor(ctx.region, !eff_large) {
         ctx.session
             .live_draw
             .render_on_frame(&mut first.pixels, first.width, first.height);
+        let mut eff_fx = ctx.session.mouse_fx;
+        eff_fx.large_cursor = eff_large;
         render_mouse_effects_on_frame(
             &mut first.pixels,
             first.width,
             first.height,
             ctx.region.x,
             ctx.region.y,
-            &ctx.session.mouse_fx,
+            &eff_fx,
             &mut ctx.fx_rt,
             now,
             true,
@@ -1042,8 +1043,10 @@ unsafe extern "system" fn bar_wnd_proc(
                 if ctx.session.phase == RecordPhase::Recording
                     || ctx.session.phase == RecordPhase::Paused
                 {
+                    let eff_large =
+                        ctx.session.mouse_fx.large_cursor && !ctx.session.live_draw.enabled;
                     ctx.cursor_guard.sync(
-                        ctx.session.mouse_fx.large_cursor,
+                        eff_large,
                         ctx.session.mouse_fx.cursor_shape,
                         ctx.session.mouse_fx.cursor_color(),
                     );
@@ -1133,7 +1136,9 @@ unsafe extern "system" fn bar_wnd_proc(
             poll_mouse_state(ctx, now);
             present_draw_overlay(ctx, now);
             if ctx.session.tick(now) {
-                let want_cursor = !ctx.session.mouse_fx.large_cursor;
+                let eff_large =
+                    ctx.session.mouse_fx.large_cursor && !ctx.session.live_draw.enabled;
+                let want_cursor = !eff_large;
                 let need_alpha = !ctx.session.live_draw.store.is_empty()
                     || ctx.session.mouse_fx.any_enabled();
                 let mut cap_opt = ctx.capturer.take();
@@ -1149,13 +1154,15 @@ unsafe extern "system" fn bar_wnd_proc(
                     let rh = ctx.region.h;
                     update_live_magnifier(ctx, pixels, rw, rh);
                     ctx.session.live_draw.render_on_frame(pixels, rw, rh);
+                    let mut eff_fx = ctx.session.mouse_fx;
+                    eff_fx.large_cursor = eff_large;
                     render_mouse_effects_on_frame(
                         pixels,
                         rw,
                         rh,
                         ctx.region.x,
                         ctx.region.y,
-                        &ctx.session.mouse_fx,
+                        &eff_fx,
                         &mut ctx.fx_rt,
                         now,
                         true,
