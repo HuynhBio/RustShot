@@ -41,10 +41,12 @@ crates/
 │   │                      #         Spotlight, Magnify Loupe, Z-order, Nhân bản Ctrl+D, Opacity, Undo/Redo)
 │   ├── filter.rs          # [ĐÃ CÓ + MỞ RỘNG] Pixelate, Blur, RemoveBg + thêm:
 │   │                      #         crop_image, auto_trim, cut_out_slice, expand_canvas, rotate_90, flip_h/v,
-│   │                      #         resize_bilinear, sharpen_3x3, flood_fill, adjust_lut, beautify_frame, watermark
+│   │                      #         resize_bilinear, sharpen_3x3, flood_fill, selection_mask (Marquee/Lasso/Wand),
+│   │                      #         adjust_lut, beautify_frame, watermark
 │   ├── editor.rs          # [MỚI] EditorState: nhúng `DrawCanvas`, quản lý Viewport (zoom/pan),
-│   │                      #       NewCanvas, ImageHistory, ImageLayer (dán ảnh từ clipboard),
-│   │                      #       Before/After hold, Eyedropper trên ảnh đang zoom, DirtyRegion
+│   │                      #       SelectionMask (chọn/khoanh vùng pixel + Float-to-Layer), NewCanvas,
+│   │                      #       ImageHistory, ImageLayer (dán ảnh từ clipboard), Before/After hold,
+│   │                      #       Eyedropper trên ảnh đang zoom, DirtyRegion
 │   └── editor_ui.rs       # [MỚI] Layout & Vector UI cho cửa sổ Editor (Top Action Bar,
 │                          #       Left/Bottom Tool Rail, Right Inspector thu gọn, Status Bar)
 ├── shot-platform/src/
@@ -146,16 +148,21 @@ Giữ nguyên ngôn ngữ thiết kế tối giản của RustShot (`#181A1F` n�
   6. **Mũi tên cong (`Curved Arrow` — Quadratic Bezier):** Thêm 1 điểm điều khiển ở giữa thân mũi tên để uốn cong mượt mà tránh che chữ/UI.
 - **Cổng kiểm chứng E3:** Render Beautifier 1080p `< 15 ms`, xuất PNG trong suốt chuẩn alpha, unit test cho `Speech Callout`, `Curved Arrow` và `Watermark`.
 
-### Giai đoạn E4 — Công cụ thông minh, Tô màu & Lớp ảnh (Adjustments, Flood Fill, New Canvas, Layers)
-- **Mục tiêu:** Khai thác tối đa các bộ lọc, OCR và thao tác ghép ảnh ngay trong Editor.
+### Giai đoạn E4 — Công cụ khoanh vùng đối tượng, Chỉnh màu, Tô màu & Lớp ảnh
+- **Mục tiêu:** Khoanh chọn/tách đối tượng trực tiếp trên ảnh, khai thác tối đa các bộ lọc, OCR và thao tác ghép ảnh ngay trong Editor.
 - **Công việc:**
-  1. **Chỉnh màu nhanh bằng LUT 256 phần tử (`< 1 KB` code):** Brightness, Contrast, Saturation, Grayscale, Invert — tính trước bảng tra `[u8; 256]` và áp dụng 1-pass siêu nhanh.
-  2. **Đổ màu vùng liên thông (`Flood Fill / Paint Bucket`):** BFS thuần số nguyên theo ngưỡng `tolerance` để tô đổi màu nhanh mảng phẳng.
-  3. **Tích hợp nút Xóa nền (`RemoveBg`) & OCR:** Gọi thẳng `compute_bg_remove_mask_with_algo` (`MultiCueV3` / `CbCr` / `RGB`) và `run_ocr` sẵn có ngay trên ảnh trong Editor.
-  4. **Tạo khung trắng mới (`New Canvas`):** Tạo nhanh ảnh nền trắng/trong suốt kích thước tùy chọn (`1280×720`, `1920×1080`, ...) để ghép bố cục nhiều ảnh.
-  5. **Dán ảnh từ Clipboard (`Ctrl+V` — Sticker / Image Overlay):** Dán ảnh phụ lên trên ảnh chính, di chuyển/resize/xoay/chỉnh Opacity/Z-order bằng chính khung OBB của `DrawCanvas`.
-  6. **So sánh Trước/Sau (`Before/After Hold`):** Giữ phím `\` (hoặc giữ nút con mắt trên Top Bar) để xem tức thì ảnh gốc trước khi chỉnh sửa.
-- **Cổng kiểm chứng E4:** Tạo `New Canvas`, dán 2 ảnh phụ, chỉnh LUT + Flood Fill + RemoveBg + OCR, kiểm tra `Before/After` và xuất ảnh hoàn chỉnh.
+  1. **Bộ công cụ chọn & khoanh vùng pixel (`SelectionMask` — 1 byte/pixel hoặc bitmask gọn):**
+     - **Chọn khung chữ nhật / Elip (`Rect / Ellipse Marquee`):** Kéo khoanh nhanh vùng hình chữ nhật hoặc elip (giữ `Shift` khóa vuông/tròn).
+     - **Khoanh vùng tự do (`Freehand Lasso` & `Polygonal Lasso`):** Vẽ tay tự do hoặc chấm đỉnh đa giác để khoanh sát đối tượng hình dạng bất kỳ (thuật toán scanline polygon fill thuần `#![no_std]`).
+     - **Đũa thần (`Magic Wand`):** Bấm 1 điểm tự động chọn toàn bộ vùng pixel cùng màu/cận màu theo ngưỡng `tolerance` (dùng chung lõi BFS với `Flood Fill`).
+     - **Thao tác trên vùng đã khoanh:** Giữ `Shift` (cộng vùng chọn), `Alt` (trừ vùng chọn), `Ctrl+Shift+I` (đảo ngược vùng chọn), `Esc` (bỏ chọn); hỗ trợ **Copy (`Ctrl+C`)**, **Cut (`Ctrl+X`)**, **Delete (`Del` — xóa thành trong suốt)**, **Kéo tách thành lớp nổi (`Float Selection` → di chuyển/xoay/resize qua OBB)**, **Crop theo vùng chọn**, và **áp cục bộ** `Blur` / `Pixelate` / `Adjust LUT` / `Flood Fill` chỉ bên trong vùng đã chọn.
+  2. **Chỉnh màu nhanh bằng LUT 256 phần tử (`< 1 KB` code):** Brightness, Contrast, Saturation, Grayscale, Invert — tính trước bảng tra `[u8; 256]` và áp dụng 1-pass siêu nhanh (toàn ảnh hoặc chỉ trong `SelectionMask`).
+  3. **Đổ màu vùng liên thông (`Flood Fill / Paint Bucket`):** BFS thuần số nguyên theo ngưỡng `tolerance` để tô đổi màu nhanh mảng phẳng.
+  4. **Tích hợp nút Xóa nền (`RemoveBg`) & OCR:** Gọi thẳng `compute_bg_remove_mask_with_algo` (`MultiCueV3` / `CbCr` / `RGB`) và `run_ocr` sẵn có ngay trên ảnh trong Editor.
+  5. **Tạo khung trắng mới (`New Canvas`):** Tạo nhanh ảnh nền trắng/trong suốt kích thước tùy chọn (`1280×720`, `1920×1080`, ...) để ghép bố cục nhiều ảnh.
+  6. **Dán ảnh từ Clipboard (`Ctrl+V` — Sticker / Image Overlay):** Dán ảnh phụ lên trên ảnh chính, di chuyển/resize/xoay/chỉnh Opacity/Z-order bằng chính khung OBB của `DrawCanvas`.
+  7. **So sánh Trước/Sau (`Before/After Hold`):** Giữ phím `\` (hoặc giữ nút con mắt trên Top Bar) để xem tức thì ảnh gốc trước khi chỉnh sửa.
+- **Cổng kiểm chứng E4:** Khoanh đối tượng bằng Marquee/Lasso/Magic Wand, kéo tách sang vị trí khác hoặc áp Blur/LUT cục bộ, tạo `New Canvas`, dán 2 ảnh phụ, chạy RemoveBg + OCR, kiểm tra `Before/After` và xuất ảnh hoàn chỉnh.
 
 ### Giai đoạn E5 — Hoàn thiện UX, Đa định dạng (PNG/JPG/BMP/WebP) & Kiểm toán KPI
 - **Mục tiêu:** Trải nghiệm mượt mà ngang các trình edit chuyên dụng nhưng nhẹ gấp 20–50 lần.
@@ -177,7 +184,7 @@ Giữ nguyên ngôn ngữ thiết kế tối giản của RustShot (`#181A1F` n�
 | Sau E1 (Editor Shell + Z-order/Ctrl+D/Eyedropper/Opacity) | `+28–38 KB` | `~670 KB` / `~500 KB` |
 | Sau E2 (Crop/Trim/Cut-Out/Rotate/Resize/Sharpen/Spotlight/Loupe) | `+14–20 KB` | `~690 KB` / `~520 KB` |
 | Sau E3 (Beautifier + Callout + Curved Arrow + Watermark) | `+10–15 KB` | `~705 KB` / `~535 KB` |
-| Sau E4–E5 (LUT/FloodFill/NewCanvas/Layers/Before-After/WebP/DnD) | `+15–22 KB` | `~725 KB` / `~555 KB` |
+| Sau E4–E5 (Selection Tools/LUT/FloodFill/Layers/Before-After/WebP/DnD) | `+20–28 KB` | `~730 KB` / `~560 KB` |
 
 → Toàn bộ 5 giai đoạn (đầy đủ cả nhóm 1 & nhóm 2) vẫn nằm **rất xa dưới trần KPI `1024 KB` (1 MB)**!
 
