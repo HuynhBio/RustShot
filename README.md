@@ -18,8 +18,9 @@ Không framework GUI nặng, không tiến trình nền (`0 MB` idle RAM, `0.0%`
 <p>
   <strong>Tiếng Việt</strong> ·
   <a href="README.en.md">English</a> ·
-  <a href="command.md">Lệnh CLI &amp; 36 Phím tắt</a> ·
-  <a href="CHANGELOG.md">Nhật ký thay đổi</a>
+  <a href="command.md">Lệnh CLI &amp; 37 Phím tắt</a> ·
+  <a href="CHANGELOG.md">Nhật ký thay đổi</a> ·
+  <a href="EDIT.MD">Kế hoạch Editor</a>
 </p>
 
 </div>
@@ -84,9 +85,9 @@ RustShot/
   - Hỗ trợ 3 gói model CPU tùy chỉnh trong `RustShot --setting` / `[AI]` (`lite`, `standard`, `multilingual` Việt/Anh/CJK), kèm dự phòng **Windows Native OCR (`Windows.Media.Ocr`, 0 MB model)** ngay trên Windows 10/11.
 - **Lưu nhanh, Lưu thành & Ghim đối chiếu (Pin):** Hỗ trợ xuất PNG chuẩn xác qua WIC (Windows) và `libpng` (Linux), sao chép thẳng vào Clipboard (`Ctrl+C`), xuất luồng PNG thô ra `stdout` (`-r`), hoặc **Ghim ảnh nổi (Pin / `Ctrl+P`)** luôn nổi trên mọi ứng dụng kèm viền cam `1px`, phóng to/thu nhỏ (`25%–400%`), chỉnh **độ trong suốt (`Ctrl + Cuộn chuột`, `25%–100%`)** để đặt đè đối chiếu thông tin, và đặt lại nhanh `100%` (bấm đúp / `0` / `R`).
 
-### Bộ công cụ chú thích sắc nét (SDF Anti-Aliased)
-- **Đầy đủ 12 công cụ vẽ:** Bút chì (Pencil), Đường thẳng (Line), Mũi tên (Arrow), **Mũi tên đo kích thước `|<-- 1200 mm -->|`** (Dimension Arrow, giữ `Ctrl` khóa góc 45°/90°), Bút dạ quang trong suốt (Highlight/Marker — nhìn rõ chữ bên dưới), **Hình chữ nhật rỗng & đặc**, **Hình tròn/Elip rỗng & đặc**, Đánh số thứ tự tự động (**Counter**), **Che mờ / Redact** (Pixelate & Box Blur cho SĐT, email, địa chỉ), và **Văn bản (Text)**.
-- **Gõ ghi chú liền tay & tự xoay dọc theo hình vẽ:** Vẽ xong **Mũi tên**, **Mũi tên đo kích thước**, **Đường thẳng**, **Hình chữ nhật** hoặc **Hình tròn** là có thể gõ ngay lời ghi chú / số đo tiếng Việt UTF-8 mà không cần đổi công cụ; chữ chú thích của mũi tên, thanh đo và đường thẳng tự động **căn giữa và xoay dọc theo thân hình vẽ** (luôn giữ thẳng chiều đọc).
+### Bộ công cụ chú thích sắc nét (SDF Anti-Aliased — Lõi `DrawCanvas` dùng chung)
+- **Đầy đủ 15 công cụ vẽ:** Con trỏ chọn (`Select`), Bút chì (`Pencil`), Đường thẳng (`Line`), Mũi tên (`Arrow` — hỗ trợ cả **1 đầu `--->`** và **2 đầu `<--->`**), **Mũi tên đo kích thước `|<-- 1200 mm -->|`** (`Dimension`, giữ `Shift` khóa góc 45°/90°), Bút dạ quang trong suốt (`Marker` — nhìn rõ chữ bên dưới), **Hình chữ nhật rỗng & đặc**, **Hình tròn/Elip rỗng & đặc**, Đánh số thứ tự tự động (**Counter**), **Che mờ Khối (`Pixelate`) & Bút làm mờ tự do (`Blur Brush`, `Shift+B`)**, **Văn bản (`Text`)**, và **Cục tẩy (`Eraser` — xóa từng phần nét vẽ hoặc xóa hình)**.
+- **Gõ ghi chú liền tay, tự tách khoảng trống `<--- text --->` & xoay liên tục 360°:** Vẽ xong **Mũi tên**, **Đường đo**, **Đường thẳng**, **Hình chữ nhật** hoặc **Hình tròn** là gõ ngay lời ghi chú tiếng Việt UTF-8 không cần đổi công cụ; hỗ trợ 5 vị trí đặt chữ (`TOP / MID / BOT / STA-LFT / END-RGT`), khi đặt ở **`MID`** trên đường thẳng/mũi tên/đường đo thì **thân đường tự động tách khoảng trống quanh chữ (`--- text ---`, `<--- text --->`)**; kéo dời, đổi kích thước hay xoay hình liên tục `360°` đều kéo ghi chú đi theo mượt mà không nhảy vị trí.
 - **Dời, Thay đổi kích thước 8 điểm, Xoay không biến dạng, Đổi độ dày nét & Hoàn tác:**
   - Ở chế độ Chọn (`Select`), bấm chọn bất kỳ hình đã vẽ nào để **kéo dời**, kéo **8 điểm điều khiển (4 góc + 4 cạnh)** cho cả nét Bút chì (Pencil) lẫn các hình khối, hoặc kéo **2 điểm đầu/cuối** cho Đường thẳng / Mũi tên / Thanh đo.
   - **Xoay `±15°`** (`R` / `Shift+R`) lưu gốc hình bất biến nên xoay liên tục nhiều lần không bao giờ bị biến dạng.
@@ -103,9 +104,9 @@ RustShot/
 - **Thanh điều khiển nổi (Mini Control Bar):**
   - Chọn định dạng **`MP4`** hoặc **`GIF`**, bật/tắt **Âm thanh máy tính (Loa)** và **Micro** **bất cứ lúc nào** (trước khi quay, giữa lúc đang quay, hoặc lúc tạm dừng — không cần khởi động lại phiên quay).
   - **6 Hiệu ứng chuột** mở sẵn dưới nút Con trỏ khi bắt đầu quay (bấm nút Con trỏ để cất/mở lại, tất cả mặc định tắt): **Làm nổi con trỏ** (vòng sáng), **Con trỏ to dễ thấy** (Mũi tên / Bàn tay chỉ, 6 màu — Windows thay trực tiếp con trỏ máy tới khi quay xong; Linux hiện trong video), **Làm nổi cú nhấp** (vòng sóng lan tỏa), **Hình con chuột HUD** (sáng nút đang nhấp), **Tiếng nhấp chuột** (tổng hợp PCM 48 kHz), và **Kính lúp** (giữ `Ctrl` phóng to `2×` quanh con trỏ, ngắm xong nhả `Ctrl` rồi nhấp). Trên Windows, tất cả hiệu ứng chuột hiển thị trực tiếp ngay trên màn hình khi đang quay đồng thời ghi đầy đủ con trỏ hệ thống vào video thành phẩm.
-  - **Vẽ, Chỉnh sửa & Làm mờ trực tiếp ngay khi đang quay (đầy đủ như chế độ Chụp ảnh):**
-    - Bấm nút **Bút vẽ** để mở khay **13 công cụ** (Chọn/Sửa `SEL`, Bút chì, Đường thẳng, Mũi tên, Thanh đo, Dạ quang, Khung rỗng/đặc, Tròn rỗng/đặc, Đếm số, Che mờ SĐT/email/địa chỉ, và Nhập văn bản UTF-8).
-    - Hỗ trợ đầy đủ **chọn, di chuyển, kéo 8 điểm / 2 đầu đổi kích thước, xoay `R`/`Shift+R` không biến dạng, cuộn chuột đổi độ dày nét/cỡ chữ, gõ chú thích căn giữa & xoay dọc thân hình vẽ, xóa, `UNDO`/`REDO`, `CLR`**, và **bảng màu HSV 16.7 triệu màu** (gắn sẵn trên thanh quay + **nhấp chuột phải** trên vùng vẽ để bật bảng màu nổi giống hệt chế độ chụp ảnh).
+  - **Vẽ, Chỉnh sửa & Làm mờ trực tiếp ngay khi đang quay (dùng chung 100% lõi `DrawCanvas` với chế độ Chụp ảnh):**
+    - Bấm nút **Bút vẽ** để mở khay **15 công cụ** (nút **`SELECT`** tường minh với mức ưu tiên dưới hiệu ứng con trỏ lớn, Bút chì, Đường thẳng, Mũi tên 1/2 đầu, Thanh đo, Dạ quang, Khung rỗng/đặc, Tròn rỗng/đặc, Đếm số, Che mờ khối `Pixelate`, Bút làm mờ tự do `Blur Brush`, Nhập văn bản UTF-8 và Cục tẩy từng phần).
+    - Hỗ trợ đầy đủ **giữ `Shift` khóa góc `45°` / bước xoay `15°`, con trỏ động theo ngữ cảnh (resize/xoay/di chuyển), thanh nổi mini khi nhập Text (`Font | POS | B | I | Màu`), phím mũi tên dịch chữ, phím tắt chọn nhanh 15 công cụ, làm mờ thật trực tiếp ngay trên màn hình (Windows & Linux X11), `UNDO`/`REDO`, `CLR`**, và **bảng màu HSV theo từng công cụ** (gắn sẵn trên thanh quay + **nhấp chuột phải** trên vùng vẽ).
   - Khi đang quay: hiển thị bộ đếm `MM:SS`, nút **Tạm dừng / Tiếp tục (Pause/Resume)** và **Dừng & Lưu (Stop / Esc)**.
 - **Mã hóa tối ưu theo nền tảng:**
   - **Windows:** Quay **MP4 (H.264)** tăng tốc phần cứng qua **Windows Media Foundation** (`IMFSinkWriter` + NV12), ghi kèm con trỏ chuột hệ thống thực; thu âm **WASAPI Loopback** (âm thanh hệ thống) + **WASAPI Capture** (Micro), trộn PCM stereo 48 kHz và mã hóa **AAC 128 kbps** với bộ đồng bộ PTS chống lệch tiếng khi Pause/Resume.

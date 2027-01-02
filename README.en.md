@@ -18,8 +18,9 @@ No heavy GUI frameworks, no background daemon (`0 MB` idle RAM, `0.0%` idle CPU)
 <p>
   <a href="README.md">Tiếng Việt</a> ·
   <strong>English</strong> ·
-  <a href="command.en.md">CLI &amp; 36 Shortcuts</a> ·
-  <a href="CHANGELOG.en.md">Changelog</a>
+  <a href="command.en.md">CLI &amp; 37 Shortcuts</a> ·
+  <a href="CHANGELOG.en.md">Changelog</a> ·
+  <a href="EDIT.MD">Editor Plan</a>
 </p>
 
 </div>
@@ -84,10 +85,10 @@ RustShot/
   - Supports 3 CPU ONNX model profiles (`lite`, `standard`, `multilingual`) stored in `models/ocr/` next to the executable, plus **Windows Native OCR (`Windows.Media.Ocr`)** fallback.
 - **Save, Save As, Clipboard, Imgur & Pin:** Native PNG encoding/decoding via WIC (Windows) and `libpng` (Linux), direct clipboard copy (`Ctrl+C`), raw PNG stdout (`-r`), Imgur upload (`Ctrl+U`), and **Always-on-Top Pin Window (`Ctrl+P` / `--pin`)** with 1px orange border, zoom (`25%–400%`), opacity (`Ctrl + Scroll`, `25%–100%`), and instant `100%` reset.
 
-### Sharp SDF Anti-Aliased Annotation Suite
-- **Full Toolset:** Pencil, Line, Arrow, **Dimension Arrow (`|<-- 1200 mm -->|`)**, Translucent Highlighter/Marker, Hollow & Filled Rectangles, Hollow & Filled Circles/Ellipses, Auto-Increment **Counter**, **Blur / Redact**, **UTF-8 Text**, and **Eraser** (partial stroke erasing & object removal).
-- **Per-Tool Independent Color, Size, Stroke & Typography:** Each tool remembers its own color, thickness/size, stroke style (`Solid`, `Dashed`, `Dotted`, `DashDot`), and text typography (`Sans` / `Serif` / `Mono`, **Bold**, *Italic*). Right-clicking a tool icon opens its dedicated style popup.
-- **Bound Shape Captions:** After drawing an Arrow, Dimension, Line, Rectangle, or Circle, start typing immediately to attach a UTF-8 caption. Captions support 5 position presets (`TOP / MID / BOT / START / END`), drag/arrow nudging, and stay bound to their parent shape on move, rotate, resize, and delete.
+### Sharp SDF Anti-Aliased Annotation Suite (Shared `DrawCanvas` Engine)
+- **Full 15-Tool Set:** Select (`V`), Pencil, Line, Arrow (**single-head `--->` & double-head `<--->`**), **Dimension Arrow (`|<-- 1200 mm -->|`)**, Translucent Highlighter/Marker, Hollow & Filled Rectangles, Hollow & Filled Circles/Ellipses, Auto-Increment **Counter**, **Pixelate Redact**, **Freehand Blur Brush (`Shift+B`)**, **UTF-8 Text**, and **Eraser** (partial stroke splitting & object removal).
+- **Per-Tool Independent Color, Size, Stroke & Typography:** Each tool remembers its own color, thickness/size, stroke style (`Solid`, `Dashed`, `Dotted`, `DashDot`), arrow head style (`--->` / `<--->`), and text typography (`Sans` / `Serif` / `Mono`, **Bold**, *Italic*). Right-clicking opens its dedicated style popup.
+- **Bound Shape Captions & `<--- text --->` Auto Shaft Gap:** After drawing an Arrow, Dimension, Line, Rectangle, or Circle, start typing immediately to attach a UTF-8 caption with 5 position presets (`TOP / MID / BOT / START / END`). Setting **`MID`** on linear tools automatically splits the shaft cleanly around the text (`--- text ---`, `<--- text --->`). Captions orbit smoothly across all `360°` and stay bound to their parent shape on move, rotate, resize, and delete.
 - **Non-Destructive Transform & Undo/Redo:** In `Select` mode (`V`), move objects, resize via 8-point OBB handles or 2 endpoints, rotate cleanly via mouse handle or `R` / `Shift+R` (`±15°`) without cumulative distortion, scroll to adjust stroke/font size, and Undo/Redo (`Ctrl+Z` / `Ctrl+Shift+Z`).
 
 ### Screen Recording (Hardware MP4 & Built-In GIF + Audio + Mouse FX + Live Drawing)
@@ -95,7 +96,7 @@ RustShot/
 - **Floating Mini Control Bar:**
   - Switch **`MP4` / `GIF`**, toggle **System Audio** and **Microphone** at any time (before, during, or while paused).
   - **6 Mouse FX:** Spotlight, Large Cursor (`Arrow` / `Hand`, 6 color presets), Click Ripple, Mouse HUD, Click Sound, and `2×` Magnifier (`Ctrl`).
-  - **Live On-Screen Drawing:** Full annotation toolset (including Blur/Redact, Text, Shape Captions, Undo/Redo, and right-click HSV color picker) directly while recording.
+  - **Live On-Screen Drawing (100% shared `DrawCanvas` with Screenshot):** Full 15-tool annotation suite including explicit `Select` mode (prioritized below Large Cursor FX), real on-screen `Pixelate` & `Blur Brush` on both Windows and Linux X11, `Shift` 45°/15° snapping, context-sensitive cursors, floating Text mini-toolbar (`Font | POS | B | I | Color`), `<--- text --->` center captions, arrow-key text nudging, single-key tool shortcuts, Undo/Redo, and right-click HSV style picker.
 - **Native Encoders:**
   - **Windows:** Hardware-accelerated H.264 MP4 via **Windows Media Foundation** (`IMFSinkWriter` + NV12) + **WASAPI** Loopback/Mic AAC 128 kbps audio.
   - **Linux (Alpha):** **PipeWire** (`Muffin` / `Mutter` / `xdg-desktop-portal` + `gst-launch-1.0 pipewiresrc`), `zwlr_screencopy`, or X11 `XShmGetImage` piped to `ffmpeg`, with automatic fallback to the built-in `#![no_std]` **GIF89a + LZW** encoder.

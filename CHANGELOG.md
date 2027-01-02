@@ -6,6 +6,33 @@ Mọi thay đổi quan trọng của **RustShot** đều được ghi nhận t�
 
 ---
 
+## [Unreleased]
+
+### Tính năng mới (Added)
+- **Bút làm mờ tự do (`Blur Brush`):** Công cụ vẽ nét làm mờ tự do dạng cọ (2-pass separable box blur + mặt nạ SDF, phím tắt `Shift+B`, `--tool blur-brush`), hoạt động đồng nhất trên cả Screenshot và Record.
+- **Tự động tách đường kẻ cho chữ ở giữa (`<--- text --->`) & Mũi tên 2 đầu (`<--->`):** Khi đặt vị trí ghi chú ở **`MID`** (hoặc kéo chữ vào giữa thân) trên Đường thẳng (`Line`), Mũi tên (`Arrow`) hoặc Đường đo (`Dimension`), thân đường tự động tách khoảng trống gọn gàng quanh chữ theo mọi góc xoay và kiểu nét; bảng Style của Mũi tên bổ sung tùy chọn đầu mũi tên 1 đầu (`--->`) và 2 đầu (`<--->`).
+- **Lớp phủ trực tiếp 32-bit ARGB trên Linux X11 Record (`X11LiveOverlay`) & Live Blur thật:** Hiển thị trực tiếp nét vẽ, hiệu ứng chuột và **Blur / Pixelate thật** ngay trên màn hình khi đang quay trên cả Windows (`UpdateLayeredWindow`) lẫn Linux X11 (từ ảnh nền sạch chụp giống Screenshot).
+- **Nút `Select` tường minh & Thứ tự ưu tiên con trỏ trong Record:** Nút `Select` được tách riêng với màu nhấn xanh `#38BDF8` + nhãn **`SELECT`**, đặt mức ưu tiên con trỏ chuẩn: `Công cụ vẽ đang bật > Hiệu ứng con trỏ lớn (large_cursor) > Select`.
+- **Thư mục lưu mặc định `output/` cạnh file thực thi:** Khi `save_dir` trong `rustshot.ini` để trống, ảnh và video tự động lưu vào `<thư_mục_chứa_RustShot>/output/`.
+- **Tùy chọn `--fresh` / `-Fresh` cho script build:** `scripts/build.sh --fresh` và `scripts/build.ps1 -Fresh` tự động `git fetch` & `git pull --ff-only` trước khi biên dịch.
+- **Kế hoạch công cụ chỉnh sửa ảnh tích hợp ([EDIT.MD](EDIT.MD)):** Tài liệu kiến trúc và lộ trình 5 giai đoạn cho RustShot Editor tái sử dụng `DrawCanvas`.
+
+### Thay đổi & Cải tiến (Changed)
+- **Hợp nhất lõi vẽ `DrawCanvas` (`crates/shot-core/src/canvas.rs`):** Gộp chung 1:1 toàn bộ 15 công cụ vẽ giữa Screenshot và Record (xóa hơn 1.100 dòng trùng lặp), mang đầy đủ **giữ `Shift` khóa góc `45°` / bước xoay `15°`**, **con trỏ động theo ngữ cảnh** (resize/xoay/di chuyển), **thanh nổi mini khi nhập Text (`Font | POS | B | I | Màu`)**, **phím mũi tên dịch chữ (`±2px` / `Shift ±10px`)**, và **phím tắt chọn nhanh 15 công cụ** sang chế độ Record trên cả Windows & Linux.
+- **Thống nhất thuật toán Blur & Pixelate:** Cả Screenshot và Record gọi chung `apply_pixelate_band_from_slice` và `draw_blur_brush_from_bg_slice` (sửa lỗi premultiply 2 lần và viền tối trên overlay trong suốt).
+- **Sắp xếp lại giao diện Cài đặt (`--settings`):** Thiết kế lại thẻ Cài đặt 3 nhóm gọn gàng, bổ sung nút **Phím tắt (37)...** truy cập thẳng vào trình gán phím tắt.
+
+### Sửa lỗi (Fixed)
+- **Xoay ghi chú 360° liên tục:** Sửa lỗi ghi chú bị nhảy sang phía đối diện khi xoay hình cha vượt quá `±90°` sau khi kéo thủ công bằng chuột; tách hệ tọa độ vị trí 360° liên tục khỏi góc chữ xuôi đọc `(-90°, +90°]` và loại bỏ sai số làm tròn tích lũy.
+- **Gõ ghi chú trong Record trên Linux X11:** Tự động gọi `XGrabKeyboard` khi bật chế độ vẽ trực tiếp (và nhả ngay bằng `XUngrabKeyboard` khi tắt vẽ) kèm `XLookupString` để gõ chữ hoa/ký tự `Shift` mượt mà, không còn bị lọt phím vào terminal khởi chạy.
+- **Ổn định quay video & chụp cửa sổ trên Linux X11 (Debian GNOME X11):**
+  - Sửa lỗi `BadShmSeg (X_ShmGetImage)` bằng `Box<XShmSegmentInfo>` trên heap.
+  - Khắc phục triệt để lỗi treo FFmpeg & `packet size 65536 < expected frame_size` bằng chế độ 1-pipe video khi tắt âm thanh, `-probesize 32 -analyzeduration 0`, bộ đệm pipe 1 MB và ghi không chặn `poll(POLLOUT)`.
+  - Khôi phục chọn cửa sổ tương tác rê chuột trên Windows, Wayland và nâng cấp X11 dùng EWMH `_NET_CLIENT_LIST_STACKING` + `_GTK_FRAME_EXTENTS`.
+- **Loại bỏ vệt bóng con trỏ trên vùng làm mờ:** Đảm bảo tính bất biến theo `DirtyRect` cho cả `Pixelate` và các nét `Blur` chồng nhau.
+
+---
+
 ## [0.1.0] - 2027-01-01
 
 Phiên bản phát hành đầu tiên của **RustShot** — công cụ chụp màn hình, chú thích trực quan và quay màn hình siêu nhẹ, đa nền tảng (**Windows & Linux**), tuân thủ kiến trúc Zero-Bloat (`166 KB` binary `release-min`, `0 MB` idle RAM, `0.0%` idle CPU).
