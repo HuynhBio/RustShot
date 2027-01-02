@@ -176,42 +176,42 @@ impl MfMp4Writer {
         // SAFETY: Dynamically loads `mfplat.dll` and `mfreadwrite.dll`; all handles and COM
         // interfaces are owned by RAII guards so any early return cleans up completely.
         unsafe {
-            let mfplat_raw = LoadLibraryA(b"mfplat.dll\0".as_ptr());
+            let mfplat_raw = LoadLibraryA(c"mfplat.dll".as_ptr().cast());
             if mfplat_raw.is_null() {
                 return Err(err::ERR_LIBRARY_LOAD);
             }
             let mfplat = DllGuard(mfplat_raw);
 
-            let mfrw_raw = LoadLibraryA(b"mfreadwrite.dll\0".as_ptr());
+            let mfrw_raw = LoadLibraryA(c"mfreadwrite.dll".as_ptr().cast());
             if mfrw_raw.is_null() {
                 return Err(err::ERR_LIBRARY_LOAD);
             }
             let mfreadwrite = DllGuard(mfrw_raw);
 
             let mf_startup: MfStartupFn = core::mem::transmute(
-                GetProcAddress(mfplat.0, b"MFStartup\0".as_ptr()).ok_or(err::ERR_LIBRARY_LOAD)?,
+                GetProcAddress(mfplat.0, c"MFStartup".as_ptr().cast()).ok_or(err::ERR_LIBRARY_LOAD)?,
             );
             let mf_shutdown: MfShutdownFn = core::mem::transmute(
-                GetProcAddress(mfplat.0, b"MFShutdown\0".as_ptr()).ok_or(err::ERR_LIBRARY_LOAD)?,
+                GetProcAddress(mfplat.0, c"MFShutdown".as_ptr().cast()).ok_or(err::ERR_LIBRARY_LOAD)?,
             );
             let create_attrs: MfCreateAttributesFn = core::mem::transmute(
-                GetProcAddress(mfplat.0, b"MFCreateAttributes\0".as_ptr())
+                GetProcAddress(mfplat.0, c"MFCreateAttributes".as_ptr().cast())
                     .ok_or(err::ERR_LIBRARY_LOAD)?,
             );
             let create_media_type: MfCreateMediaTypeFn = core::mem::transmute(
-                GetProcAddress(mfplat.0, b"MFCreateMediaType\0".as_ptr())
+                GetProcAddress(mfplat.0, c"MFCreateMediaType".as_ptr().cast())
                     .ok_or(err::ERR_LIBRARY_LOAD)?,
             );
             let create_buffer: MfCreateMemoryBufferFn = core::mem::transmute(
-                GetProcAddress(mfplat.0, b"MFCreateMemoryBuffer\0".as_ptr())
+                GetProcAddress(mfplat.0, c"MFCreateMemoryBuffer".as_ptr().cast())
                     .ok_or(err::ERR_LIBRARY_LOAD)?,
             );
             let create_sample: MfCreateSampleFn = core::mem::transmute(
-                GetProcAddress(mfplat.0, b"MFCreateSample\0".as_ptr())
+                GetProcAddress(mfplat.0, c"MFCreateSample".as_ptr().cast())
                     .ok_or(err::ERR_LIBRARY_LOAD)?,
             );
             let create_sink_writer: MfCreateSinkWriterFromUrlFn = core::mem::transmute(
-                GetProcAddress(mfreadwrite.0, b"MFCreateSinkWriterFromURL\0".as_ptr())
+                GetProcAddress(mfreadwrite.0, c"MFCreateSinkWriterFromURL".as_ptr().cast())
                     .ok_or(err::ERR_LIBRARY_LOAD)?,
             );
 

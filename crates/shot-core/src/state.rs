@@ -475,9 +475,7 @@ impl AppState {
         if self.color_picker_active {
             return Some(8.0);
         }
-        if self.selection.is_none() {
-            return None;
-        }
+        self.selection?;
         match self.active_tool {
             ToolKind::Pencil
             | ToolKind::Line
@@ -647,6 +645,8 @@ impl AppState {
                 );
                 self.dirty.mark(padded);
                 self.dirty.mark(dimension_badge_rect(r, screen_w, screen_h));
+                self.dirty
+                    .mark(toolbar::pin_button_visual_rect(r, screen_w, screen_h));
                 self.dirty
                     .mark(toolbar::toolbar_visual_rect(r, screen_w, screen_h));
                 if let Some(btn) = self.hovered_button {
@@ -1104,10 +1104,11 @@ impl AppState {
             self.finish_text_edit();
 
             match self.active_tool {
-                ToolKind::Pencil => {
+                ToolKind::Pencil | ToolKind::Marker => {
+                    let tool = self.active_tool;
                     let id = self.store.begin_pencil_stroke(pt);
                     let ann = Annotation {
-                        kind: ToolKind::Pencil,
+                        kind: tool,
                         color: self.active_color,
                         thickness: self.thickness,
                         p1: pt,
@@ -1116,9 +1117,7 @@ impl AppState {
                     };
                     self.store.push(ann);
                     self.dirty.mark(self.store.bounds(&ann));
-                    self.drag = DragMode::Drawing {
-                        tool: ToolKind::Pencil,
-                    };
+                    self.drag = DragMode::Drawing { tool };
                 }
                 ToolKind::Counter => {
                     let val = self.counter_next;
@@ -1186,7 +1185,7 @@ impl AppState {
                 // and box shapes, 2-point endpoints for lines/arrows/dimensions).
                 if let Some(sel_idx) = self.selected_ann {
                     if let Some(ann) = self.store.get(sel_idx).copied() {
-                        if ann.kind == ToolKind::Pencil {
+                        if ann.kind.is_freehand() {
                             let tb = self
                                 .store
                                 .pencil_tight_bounds(ann.extra_id)
@@ -1335,8 +1334,18 @@ impl AppState {
                     let old_hover = self.hovered_button;
                     self.hovered_button = new_hover;
                     if let Some(s) = self.selection {
-                        self.dirty
-                            .mark(toolbar::toolbar_visual_rect(s, screen_w, screen_h));
+                        if old_hover == Some(ToolbarButton::Pin)
+                            || new_hover == Some(ToolbarButton::Pin)
+                        {
+                            self.dirty
+                                .mark(toolbar::pin_button_visual_rect(s, screen_w, screen_h));
+                        }
+                        if old_hover.is_some_and(|b| b != ToolbarButton::Pin)
+                            || new_hover.is_some_and(|b| b != ToolbarButton::Pin)
+                        {
+                            self.dirty
+                                .mark(toolbar::toolbar_visual_rect(s, screen_w, screen_h));
+                        }
                         if let Some(old_btn) = old_hover {
                             self.dirty.mark(toolbar::tooltip_rect(
                                 s,
@@ -1417,7 +1426,7 @@ impl AppState {
                 };
                 let old_bounds = self.store.bounds(&old_ann);
 
-                if tool == ToolKind::Pencil {
+                if tool.is_freehand() {
                     self.store.append_pencil_point(old_ann.extra_id, pt);
                     if let Some(last) = self.store.last_active_mut() {
                         last.p2 = pt;
@@ -1902,9 +1911,9 @@ impl AppState {
                     let need_new = self
                         .rotate_origin
                         .as_ref()
-                        .map_or(true, |o| o.idx != sel_idx);
+                        .is_none_or(|o| o.idx != sel_idx);
                     if need_new {
-                        let tb = if old_ann.kind == ToolKind::Pencil {
+                        let tb = if old_ann.kind.is_freehand() {
                             self.store
                                 .pencil_tight_bounds(old_ann.extra_id)
                                 .unwrap_or(ob)
@@ -1913,7 +1922,7 @@ impl AppState {
                         };
                         let cx = tb.x as f32 + (tb.w as f32 - 1.0) * 0.5;
                         let cy = tb.y as f32 + (tb.h as f32 - 1.0) * 0.5;
-                        let pencil_pts = if old_ann.kind == ToolKind::Pencil {
+                        let pencil_pts = if old_ann.kind.is_freehand() {
                             self.store.pencil_points(old_ann.extra_id).to_vec()
                         } else {
                             Vec::new()
@@ -2001,9 +2010,9 @@ impl AppState {
                         let need_new = self
                             .rotate_origin
                             .as_ref()
-                            .map_or(true, |o| o.idx != sel_idx);
+                            .is_none_or(|o| o.idx != sel_idx);
                         if need_new {
-                            let tb = if old_ann.kind == ToolKind::Pencil {
+                            let tb = if old_ann.kind.is_freehand() {
                                 self.store
                                     .pencil_tight_bounds(old_ann.extra_id)
                                     .unwrap_or(ob)
@@ -2012,7 +2021,7 @@ impl AppState {
                             };
                             let cx = tb.x as f32 + (tb.w as f32 - 1.0) * 0.5;
                             let cy = tb.y as f32 + (tb.h as f32 - 1.0) * 0.5;
-                            let pencil_pts = if old_ann.kind == ToolKind::Pencil {
+                            let pencil_pts = if old_ann.kind.is_freehand() {
                                 self.store.pencil_points(old_ann.extra_id).to_vec()
                             } else {
                                 Vec::new()

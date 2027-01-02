@@ -59,10 +59,8 @@ fn find_rc_exe() -> Option<PathBuf> {
     let mut best: Option<PathBuf> = None;
     for entry in entries.flatten() {
         let candidate = entry.path().join("x64").join("rc.exe");
-        if candidate.is_file() {
-            if best.as_ref().map_or(true, |b| candidate > *b) {
-                best = Some(candidate);
-            }
+        if candidate.is_file() && best.as_ref().is_none_or(|b| candidate > *b) {
+            best = Some(candidate);
         }
     }
     best

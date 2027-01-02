@@ -105,11 +105,11 @@ impl PlatformBackend for Win32Backend {
 
         // SAFETY: Dynamically loads `shell32.dll` for `ShellExecuteW` and frees module.
         unsafe {
-            let dll = LoadLibraryA(b"shell32.dll\0".as_ptr());
+            let dll = LoadLibraryA(c"shell32.dll".as_ptr().cast());
             if dll.is_null() {
                 return Err(err::ERR_LIBRARY_LOAD);
             }
-            let ok = match GetProcAddress(dll, b"ShellExecuteW\0".as_ptr()) {
+            let ok = match GetProcAddress(dll, c"ShellExecuteW".as_ptr().cast()) {
                 Some(sym) => {
                     let shell_exec: ShellExecuteWFn = core::mem::transmute(sym);
                     let ret = shell_exec(

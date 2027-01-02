@@ -101,60 +101,111 @@ pub fn composite_band(bg: &RawImage, state: &AppState, band: Rect, scratch: &mut
     let dim_alpha = state.config.dim_alpha;
 
     // 1. Base pass: copy from single `bg` buffer, dimming everything outside `lit`.
-    for row in 0..bh {
-        let sy = band.y + row as i32;
-        if sy < 0 || sy as u32 >= bg.height {
-            continue;
-        }
-        let src_row_off = (sy as usize) * bg_stride;
-        let dst_row_off = row * bw;
-
-        let in_lit_y = match lit {
-            Some(s) => sy >= s.y && sy < s.y + s.h as i32,
+    // Clamp horizontal band bounds once and split each lit row into 3 branchless spans
+    // (`[col_lo..lit_c0]` dimmed, `[lit_c0..lit_c1]` un-dimmed/bg-removed, `[lit_c1..col_hi]` dimmed)
+    // so LLVM can auto-vectorize (SIMD) and elide per-pixel bounds checks.
+    let col_lo = if band.x < 0 { (-band.x) as usize } else { 0 }.min(bw);
+    let col_hi = ((bg.width as i32 - band.x).max(0) as usize).min(bw);
+    if col_lo < col_hi {
+        let lit_bounds = lit.map(|s| {
+            let c0 = (s.x - band.x).clamp(col_lo as i32, col_hi as i32) as usize;
+            let c1 = (s.x + s.w as i32 - band.x).clamp(col_lo as i32, col_hi as i32) as usize;
+            (s, c0, c1)
+        });
+        let use_bg_remove_global = match lit_bounds {
+            Some((s, _, _)) => {
+                state.bg_remove_mode.is_active()
+                    && sel == Some(s)
+                    && state.bg_remove_cache_rect == Some(s)
+                    && state.bg_remove_mask.alpha.len() == (s.w as usize) * (s.h as usize)
+            }
             None => false,
         };
-
-        if !in_lit_y {
-            for col in 0..bw {
-                let sx = band.x + col as i32;
-                if sx >= 0 && (sx as u32) < bg.width {
-                    scratch[dst_row_off + col] =
-                        dim_pixel_alpha(bg.pixels[src_row_off + sx as usize], dim_alpha);
+        let dim_span = |dst: &mut [u32], src: &[u32]| {
+            if dim_alpha == 128 {
+                for (d, &p) in dst.iter_mut().zip(src.iter()) {
+                    *d = dim_pixel(p);
+                }
+            } else if dim_alpha == 0 {
+                for (d, &p) in dst.iter_mut().zip(src.iter()) {
+                    *d = p | 0xFF00_0000;
+                }
+            } else {
+                for (d, &p) in dst.iter_mut().zip(src.iter()) {
+                    *d = dim_pixel_alpha(p, dim_alpha);
                 }
             }
-        } else if let Some(s) = lit {
-            let sx1 = s.x;
-            let sx2 = s.x + s.w as i32;
-            let use_bg_remove = state.bg_remove_mode.is_active()
-                && sel == Some(s)
-                && state.bg_remove_cache_rect == Some(s)
-                && state.bg_remove_mask.alpha.len() == (s.w as usize) * (s.h as usize);
-            let ly_in_sel = if use_bg_remove { (sy - s.y) as usize } else { 0 };
-            for col in 0..bw {
-                let sx = band.x + col as i32;
-                if sx >= 0 && (sx as u32) < bg.width {
-                    let px = bg.pixels[src_row_off + sx as usize];
-                    scratch[dst_row_off + col] = if sx >= sx1 && sx < sx2 {
-                        if use_bg_remove {
+        };
+
+        for row in 0..bh {
+            let sy = band.y + row as i32;
+            if sy < 0 || sy as u32 >= bg.height {
+                continue;
+            }
+            let src_row_off = (sy as usize) * bg_stride;
+            let dst_row_off = row * bw;
+            let src_x0 = (band.x + col_lo as i32) as usize;
+            let span_len = col_hi - col_lo;
+
+            let in_lit_y = match lit_bounds {
+                Some((s, _, _)) => sy >= s.y && sy < s.y + s.h as i32,
+                None => false,
+            };
+
+            if !in_lit_y {
+                dim_span(
+                    &mut scratch[dst_row_off + col_lo..dst_row_off + col_hi],
+                    &bg.pixels[src_row_off + src_x0..src_row_off + src_x0 + span_len],
+                );
+            } else if let Some((s, lit_c0, lit_c1)) = lit_bounds {
+                // Left dimmed span
+                if lit_c0 > col_lo {
+                    let n = lit_c0 - col_lo;
+                    dim_span(
+                        &mut scratch[dst_row_off + col_lo..dst_row_off + lit_c0],
+                        &bg.pixels[src_row_off + src_x0..src_row_off + src_x0 + n],
+                    );
+                }
+                // Middle un-dimmed (or background-removed) span
+                if lit_c1 > lit_c0 {
+                    let mid_src_x = (band.x + lit_c0 as i32) as usize;
+                    let mid_len = lit_c1 - lit_c0;
+                    let dst_mid = &mut scratch[dst_row_off + lit_c0..dst_row_off + lit_c1];
+                    if use_bg_remove_global {
+                        let ly_in_sel = (sy - s.y) as usize;
+                        let lx0 = (band.x + lit_c0 as i32 - s.x) as usize;
+                        let is_trans = state.bg_remove_mode == BgRemoveMode::Transparent;
+                        for (i, d) in dst_mid.iter_mut().enumerate() {
+                            let sx = band.x + (lit_c0 + i) as i32;
                             let out = apply_bg_remove_at(
                                 bg,
                                 s,
                                 &state.bg_remove_mask,
-                                (sx - sx1) as usize,
+                                lx0 + i,
                                 ly_in_sel,
                                 state.bg_remove_mode,
                             );
-                            if state.bg_remove_mode == BgRemoveMode::Transparent {
+                            *d = if is_trans {
                                 composite_over_checkerboard(out, sx, sy)
                             } else {
                                 out
-                            }
-                        } else {
-                            px | 0xFF00_0000
+                            };
                         }
                     } else {
-                        dim_pixel_alpha(px, dim_alpha)
-                    };
+                        let src_mid = &bg.pixels[src_row_off + mid_src_x..src_row_off + mid_src_x + mid_len];
+                        for (d, &p) in dst_mid.iter_mut().zip(src_mid.iter()) {
+                            *d = p | 0xFF00_0000;
+                        }
+                    }
+                }
+                // Right dimmed span
+                if col_hi > lit_c1 {
+                    let r_src_x = (band.x + lit_c1 as i32) as usize;
+                    let n = col_hi - lit_c1;
+                    dim_span(
+                        &mut scratch[dst_row_off + lit_c1..dst_row_off + col_hi],
+                        &bg.pixels[src_row_off + r_src_x..src_row_off + r_src_x + n],
+                    );
                 }
             }
         }
@@ -173,6 +224,7 @@ pub fn composite_band(bg: &RawImage, state: &AppState, band: Rect, scratch: &mut
                 let is_box_shape = matches!(
                     ann.kind,
                     ToolKind::Pencil
+                        | ToolKind::Marker
                         | ToolKind::RectOutline
                         | ToolKind::RectFilled
                         | ToolKind::Circle
@@ -180,7 +232,7 @@ pub fn composite_band(bg: &RawImage, state: &AppState, band: Rect, scratch: &mut
                         | ToolKind::Pixelate
                         | ToolKind::Blur
                 );
-                let box_r = if ann.kind == ToolKind::Pencil {
+                let box_r = if ann.kind.is_freehand() {
                     state.store.pencil_tight_bounds(ann.extra_id).unwrap_or(b)
                 } else if is_box_shape {
                     let x1 = (ann.p1.0 as i32).min(ann.p2.0 as i32);

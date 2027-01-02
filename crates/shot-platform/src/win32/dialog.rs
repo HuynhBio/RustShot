@@ -57,13 +57,13 @@ pub fn pick_save_as_path(default_name: &str, default_dir: &str) -> Result<Option
     // SAFETY: Dynamically loads `comdlg32.dll`, calls `GetSaveFileNameW` with valid UTF-16
     // buffers, and frees the library handle before return.
     unsafe {
-        let dll = LoadLibraryA(b"comdlg32.dll\0".as_ptr());
+        let dll = LoadLibraryA(c"comdlg32.dll".as_ptr().cast());
         if dll.is_null() {
             return Err(err::ERR_LIBRARY_LOAD);
         }
 
         let res = (|| -> Result<Option<String>, i32> {
-            let sym = GetProcAddress(dll, b"GetSaveFileNameW\0".as_ptr())
+            let sym = GetProcAddress(dll, c"GetSaveFileNameW".as_ptr().cast())
                 .ok_or(err::ERR_LIBRARY_LOAD)?;
             let get_save_file_name: GetSaveFileNameWFn = core::mem::transmute(sym);
 
@@ -135,19 +135,19 @@ type CoTaskMemFreeFn = unsafe extern "system" fn(*mut c_void);
 pub fn pick_folder_path(hwnd_owner: HWND, title: &str) -> Option<String> {
     // SAFETY: Dynamically loads `shell32.dll` and `ole32.dll`, frees returned PIDL and DLLs.
     unsafe {
-        let shell = LoadLibraryA(b"shell32.dll\0".as_ptr());
+        let shell = LoadLibraryA(c"shell32.dll".as_ptr().cast());
         if shell.is_null() {
             return None;
         }
-        let ole = LoadLibraryA(b"ole32.dll\0".as_ptr());
+        let ole = LoadLibraryA(c"ole32.dll".as_ptr().cast());
 
         let result = (|| -> Option<String> {
             let browse: ShBrowseForFolderWFn =
-                core::mem::transmute(GetProcAddress(shell, b"SHBrowseForFolderW\0".as_ptr())?);
+                core::mem::transmute(GetProcAddress(shell, c"SHBrowseForFolderW".as_ptr().cast())?);
             let get_path: ShGetPathFromIdListWFn =
-                core::mem::transmute(GetProcAddress(shell, b"SHGetPathFromIDListW\0".as_ptr())?);
+                core::mem::transmute(GetProcAddress(shell, c"SHGetPathFromIDListW".as_ptr().cast())?);
             let co_free: Option<CoTaskMemFreeFn> = if !ole.is_null() {
-                GetProcAddress(ole, b"CoTaskMemFree\0".as_ptr())
+                GetProcAddress(ole, c"CoTaskMemFree".as_ptr().cast())
                     .map(|f| core::mem::transmute::<_, CoTaskMemFreeFn>(f))
             } else {
                 None

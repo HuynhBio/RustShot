@@ -574,12 +574,14 @@ hide_buttons = pin, blur, cancel
         assert_eq!(cfg.hidden_buttons_mask, (1 << 13) | (1 << 7) | (1 << 17));
 
         // Roundtrip serialization preserves mode, language, and hotkeys.
-        let mut custom = AppConfig::default();
-        custom.language = Language::Vi;
-        custom.default_mode = DefaultCaptureMode::Window;
-        custom.hotkey_region = String::from("Ctrl+Shift+A");
-        custom.hotkey_full = String::from("Ctrl+Shift+F");
-        custom.hotkey_window = String::from("Ctrl+Shift+W");
+        let mut custom = AppConfig {
+            language: Language::Vi,
+            default_mode: DefaultCaptureMode::Window,
+            hotkey_region: String::from("Ctrl+Shift+A"),
+            hotkey_full: String::from("Ctrl+Shift+F"),
+            hotkey_window: String::from("Ctrl+Shift+W"),
+            ..AppConfig::default()
+        };
         custom.sync_shortcuts_from_hotkeys();
         custom.shortcuts.set(ShortcutAction::Save, "Ctrl+Shift+S");
         custom.ai.enabled = true;

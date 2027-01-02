@@ -1709,7 +1709,7 @@ pub fn run_recording_session_wayland(
                                 region.x,
                                 region.y,
                                 &ctx.session.mouse_fx,
-                                &fx_rt,
+                                &mut fx_rt,
                                 now,
                                 true,
                             );

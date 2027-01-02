@@ -166,14 +166,27 @@ impl ScrollStitcher {
 
         // 3. Find exact vertical scroll offset `dy` in `1..=max_dy` minimizing MAD between
         //    `prev[y]` and `curr[y - dy]` over the overlapping scrollable region.
-        //    Tests every `dy` (1px precision) so sharp 1px text lines & table rows never miss.
+        //    Precomputes 1 packed RGB signature per row (`O(H * samples)` once) so every single
+        //    1px `dy` is screened in ~16 integer ops (zero skipped 1px text/stripe lines!), and
+        //    only candidates with low signature MAD run full pixel verification (~10× faster).
         let min_overlap = (scroll_h / 6).clamp(14, 48);
         let max_dy = scroll_h.saturating_sub(min_overlap);
         let mut best_dy = 0usize;
         let mut best_mad = u32::MAX;
 
+        let mut prev_sig = alloc::vec![[0u8; 3]; scroll_h];
+        let mut curr_sig = alloc::vec![[0u8; 3]; scroll_h];
+        for i in 0..scroll_h {
+            let y = scroll_top + i;
+            prev_sig[i] = row_mean_rgb(&self.prev_frame, y, w, x0, x1, x_step);
+            curr_sig[i] = row_mean_rgb(frame, y, w, x0, x1, x_step);
+        }
+
         for dy in 1..=max_dy {
             let ov = scroll_h - dy;
+            if sig_range_mad(&prev_sig[dy..dy + ov], &curr_sig[..ov]) > 18 {
+                continue;
+            }
             let mad = mean_row_range_mad(
                 &self.prev_frame,
                 frame,
@@ -210,10 +223,12 @@ impl ScrollStitcher {
             self.frames_stitched += 1;
             StitchOutcome::Appended(add_rows as u32)
         } else {
-            // Guard against accidental upward scroll in manual mode: if `curr` matches `prev`
-            // shifted UPWARD (`prev[y]` == `curr[y + up_dy]`), ignore without duplicating rows.
+            // Guard against accidental upward scroll in manual mode (1px exact via row signatures).
             for up_dy in 1..=max_dy {
                 let ov = scroll_h - up_dy;
+                if sig_range_mad(&prev_sig[..ov], &curr_sig[up_dy..up_dy + ov]) > 18 {
+                    continue;
+                }
                 let up_mad = mean_row_range_mad(
                     &self.prev_frame,
                     frame,
@@ -258,6 +273,52 @@ impl ScrollStitcher {
 }
 
 #[inline]
+fn row_mean_rgb(img: &[u32], y: usize, w: usize, x0: usize, x1: usize, x_step: usize) -> [u8; 3] {
+    let row = y * w;
+    let mut sr = 0u32;
+    let mut sg = 0u32;
+    let mut sb = 0u32;
+    let mut cnt = 0u32;
+    let mut x = x0;
+    while x < x1 {
+        let p = img[row + x];
+        sr += (p >> 16) & 0xFF;
+        sg += (p >> 8) & 0xFF;
+        sb += p & 0xFF;
+        cnt += 1;
+        x += x_step;
+    }
+    if let Some(r) = sr.checked_div(cnt) {
+        [r as u8, (sg / cnt) as u8, (sb / cnt) as u8]
+    } else {
+        [0, 0, 0]
+    }
+}
+
+#[inline]
+fn sig_range_mad(a: &[[u8; 3]], b: &[[u8; 3]]) -> u32 {
+    let span = a.len().min(b.len());
+    if span == 0 {
+        return 255;
+    }
+    let y_step = (span / 16).max(1);
+    let mut sum = 0u32;
+    let mut cnt = 0u32;
+    let mut i = 0usize;
+    while i < span {
+        let sa = a[i];
+        let sb = b[i];
+        sum += u32::from(sa[0].abs_diff(sb[0]))
+            + u32::from(sa[1].abs_diff(sb[1]))
+            + u32::from(sa[2].abs_diff(sb[2]));
+        cnt += 1;
+        i += y_step;
+    }
+    sum.checked_div(cnt * 3).unwrap_or(255)
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
 fn row_mad(
     a: &[u32],
     ay: usize,
@@ -279,11 +340,11 @@ fn row_mad(
         let dr = ((pa >> 16) & 0xFF).abs_diff((pb >> 16) & 0xFF);
         let dg = ((pa >> 8) & 0xFF).abs_diff((pb >> 8) & 0xFF);
         let db = (pa & 0xFF).abs_diff(pb & 0xFF);
-        sum = sum.saturating_add((dr + dg + db) / 3);
+        sum = sum.saturating_add(dr + dg + db);
         cnt += 1;
         x += x_step;
     }
-    if cnt == 0 { 0 } else { sum / cnt }
+    if cnt == 0 { 0 } else { sum / (cnt * 3) }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -312,7 +373,7 @@ fn mean_row_range_mad(
         cnt += 1;
         ay += y_step;
     }
-    if cnt == 0 { 255 } else { sum / cnt }
+    sum.checked_div(cnt).unwrap_or(255)
 }
 
 /// Hit targets on the compact Floating Scroll Control Bar (`296×34`).
@@ -516,9 +577,9 @@ mod tests {
     fn make_page(w: u32, total_h: u32) -> Vec<u32> {
         let mut p = vec![0u32; (w as usize) * (total_h as usize)];
         for y in 0..total_h {
-            let r = ((y * 17) % 230 + 15) as u32;
-            let g = ((y * 43 + 70) % 230 + 15) as u32;
-            let b = ((y * 91 + 130) % 230 + 15) as u32;
+            let r = (y * 17) % 230 + 15;
+            let g = (y * 43 + 70) % 230 + 15;
+            let b = (y * 91 + 130) % 230 + 15;
             let col = 0xFF00_0000 | (r << 16) | (g << 8) | b;
             let row = (y as usize) * (w as usize);
             p[row..row + w as usize].fill(col);

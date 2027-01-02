@@ -1505,7 +1505,7 @@ pub fn run_recording_session(
                         region.x,
                         region.y,
                         &session.mouse_fx,
-                        &fx_rt,
+                        &mut fx_rt,
                         now,
                         true,
                     );

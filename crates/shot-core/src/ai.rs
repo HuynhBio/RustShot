@@ -495,7 +495,7 @@ pub fn sort_boxes_reading_order(boxes: &mut [Rect]) {
                 break;
             }
         }
-        boxes[i..j].sort_by_key(|r| r.x);
+        boxes[i..j].sort_unstable_by_key(|r| r.x);
         i = j;
     }
 }

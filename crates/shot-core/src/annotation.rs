@@ -26,6 +26,15 @@ pub enum ToolKind {
     Text,
 }
 
+impl ToolKind {
+    /// Returns `true` for freehand polyline stroke tools (`Pencil` and `Marker` highlighter).
+    #[inline]
+    #[must_use]
+    pub const fn is_freehand(self) -> bool {
+        matches!(self, Self::Pencil | Self::Marker)
+    }
+}
+
 /// Compact vector annotation stored in a flat `Vec<Annotation>` for zero-bitmap undo/redo.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Annotation {
@@ -122,7 +131,7 @@ pub fn atan2_mdeg_upright(dx: f32, dy: f32) -> i32 {
     let ay = if dy < 0.0 { -dy } else { dy };
     let atan_unit = |t: f32| -> f32 {
         let t2 = t * t;
-        t * (0.999_866_0 + t2 * (-0.330_299_5 + t2 * (0.180_141_0 + t2 * (-0.085_133_0 + t2 * 0.020_835_1))))
+        t * (0.999_866 + t2 * (-0.330_299 + t2 * (0.180_141 + t2 * (-0.085_133 + t2 * 0.020_835))))
     };
     let mut rad = if ax >= ay {
         atan_unit(ay / ax)
@@ -267,7 +276,7 @@ impl AnnotationStore {
         let ann = &mut self.items[idx];
         ann.p1 = (clamp16(ann.p1.0 as i32 + dx), clamp16(ann.p1.1 as i32 + dy));
         ann.p2 = (clamp16(ann.p2.0 as i32 + dx), clamp16(ann.p2.1 as i32 + dy));
-        if ann.kind == ToolKind::Pencil {
+        if ann.kind.is_freehand() {
             let pid = ann.extra_id as usize;
             if let Some(&(start, len)) = self.pencil_ranges.get(pid) {
                 let s = start as usize;
@@ -314,7 +323,7 @@ impl AnnotationStore {
         orig_bounds: Rect,
         new_bounds: Rect,
     ) {
-        if idx >= self.active_len || self.items[idx].kind != ToolKind::Pencil {
+        if idx >= self.active_len || !self.items[idx].kind.is_freehand() {
             return;
         }
         let pid = self.items[idx].extra_id as usize;
@@ -377,31 +386,32 @@ impl AnnotationStore {
             return;
         }
         // Exact `(cos θ, sin θ)` table for all 24 increments of 15° (`0°..345°`), zero `libm`.
+        const S45: f32 = core::f32::consts::FRAC_1_SQRT_2;
         const COS_SIN_15: [(f32, f32); 24] = [
-            (1.000_000_0, 0.000_000_0),   // 0°
-            (0.965_925_8, 0.258_819_0),   // 15°
-            (0.866_025_4, 0.500_000_0),   // 30°
-            (0.707_106_8, 0.707_106_8),   // 45°
-            (0.500_000_0, 0.866_025_4),   // 60°
-            (0.258_819_0, 0.965_925_8),   // 75°
-            (0.000_000_0, 1.000_000_0),   // 90°
-            (-0.258_819_0, 0.965_925_8),  // 105°
-            (-0.500_000_0, 0.866_025_4),  // 120°
-            (-0.707_106_8, 0.707_106_8),  // 135°
-            (-0.866_025_4, 0.500_000_0),  // 150°
-            (-0.965_925_8, 0.258_819_0),  // 165°
-            (-1.000_000_0, 0.000_000_0),  // 180°
-            (-0.965_925_8, -0.258_819_0), // 195°
-            (-0.866_025_4, -0.500_000_0), // 210°
-            (-0.707_106_8, -0.707_106_8), // 225°
-            (-0.500_000_0, -0.866_025_4), // 240°
-            (-0.258_819_0, -0.965_925_8), // 255°
-            (0.000_000_0, -1.000_000_0),  // 270°
-            (0.258_819_0, -0.965_925_8),  // 285°
-            (0.500_000_0, -0.866_025_4),  // 300°
-            (0.707_106_8, -0.707_106_8),  // 315°
-            (0.866_025_4, -0.500_000_0),  // 330°
-            (0.965_925_8, -0.258_819_0),  // 345°
+            (1.0, 0.0),            // 0°
+            (0.965_926, 0.258_819),   // 15°
+            (0.866_025, 0.5),         // 30°
+            (S45, S45),               // 45°
+            (0.5, 0.866_025),         // 60°
+            (0.258_819, 0.965_926),   // 75°
+            (0.0, 1.0),               // 90°
+            (-0.258_819, 0.965_926),  // 105°
+            (-0.5, 0.866_025),        // 120°
+            (-S45, S45),              // 135°
+            (-0.866_025, 0.5),        // 150°
+            (-0.965_926, 0.258_819),  // 165°
+            (-1.0, 0.0),              // 180°
+            (-0.965_926, -0.258_819), // 195°
+            (-0.866_025, -0.5),       // 210°
+            (-S45, -S45),             // 225°
+            (-0.5, -0.866_025),       // 240°
+            (-0.258_819, -0.965_926), // 255°
+            (0.0, -1.0),              // 270°
+            (0.258_819, -0.965_926),  // 285°
+            (0.5, -0.866_025),        // 300°
+            (S45, -S45),              // 315°
+            (0.866_025, -0.5),        // 330°
+            (0.965_926, -0.258_819),  // 345°
         ];
         let step = ((deg.rem_euclid(360) + 7) / 15) as usize % 24;
         let (cos_a, sin_a) = COS_SIN_15[step];
@@ -437,7 +447,7 @@ impl AnnotationStore {
                 ann.p1 = (round_i16(cx - rx), round_i16(cy - ry));
                 ann.p2 = (round_i16(cx + rx), round_i16(cy + ry));
             }
-            ToolKind::Pencil => {
+            ToolKind::Pencil | ToolKind::Marker => {
                 ann.p1 = rot(orig_p1);
                 ann.p2 = rot(orig_p2);
                 let pid = ann.extra_id as usize;
@@ -463,7 +473,7 @@ impl AnnotationStore {
             return;
         }
         let ann = self.items[idx];
-        let b = if ann.kind == ToolKind::Pencil {
+        let b = if ann.kind.is_freehand() {
             self.pencil_tight_bounds(ann.extra_id)
                 .unwrap_or_else(|| self.bounds(&ann))
         } else {
@@ -471,7 +481,7 @@ impl AnnotationStore {
         };
         let cx = b.x as f32 + (b.w as f32 - 1.0) * 0.5;
         let cy = b.y as f32 + (b.h as f32 - 1.0) * 0.5;
-        let pts = if ann.kind == ToolKind::Pencil {
+        let pts = if ann.kind.is_freehand() {
             self.pencil_points(ann.extra_id).to_vec()
         } else {
             Vec::new()
@@ -506,15 +516,21 @@ impl AnnotationStore {
         for idx in (0..self.active_len).rev() {
             let ann = &self.items[idx];
             let hit = match ann.kind {
-                ToolKind::Line | ToolKind::Arrow | ToolKind::Dimension | ToolKind::Marker => {
+                ToolKind::Line | ToolKind::Arrow | ToolKind::Dimension => {
                     let tol = (ann.thickness as i64 + 8).max(10);
                     seg_dist_sq(x, y, ann.p1, ann.p2) <= tol * tol
                 }
-                ToolKind::Pencil => {
+                ToolKind::Pencil | ToolKind::Marker => {
                     let pts = self.pencil_points(ann.extra_id);
-                    let tol = (ann.thickness as i64 + 8).max(10);
+                    let tol = if ann.kind == ToolKind::Marker {
+                        (((ann.thickness as i64) * 3).max(12) / 2 + 6).max(10)
+                    } else {
+                        (ann.thickness as i64 + 8).max(10)
+                    };
                     let tol2 = tol * tol;
-                    if pts.len() == 1 {
+                    if pts.is_empty() {
+                        seg_dist_sq(x, y, ann.p1, ann.p2) <= tol2
+                    } else if pts.len() == 1 {
                         seg_dist_sq(x, y, pts[0], pts[0]) <= tol2
                     } else {
                         pts.windows(2).any(|w| seg_dist_sq(x, y, w[0], w[1]) <= tol2)
@@ -735,6 +751,25 @@ impl AnnotationStore {
             }
             ToolKind::Marker => {
                 let m_pad = ((ann.thickness as i32 * 3).max(12) / 2) + 4;
+                let pts = self.pencil_points(ann.extra_id);
+                if !pts.is_empty() {
+                    let mut min_x = pts[0].0 as i32;
+                    let mut max_x = min_x;
+                    let mut min_y = pts[0].1 as i32;
+                    let mut max_y = min_y;
+                    for &(x, y) in pts {
+                        min_x = min_x.min(x as i32);
+                        max_x = max_x.max(x as i32);
+                        min_y = min_y.min(y as i32);
+                        max_y = max_y.max(y as i32);
+                    }
+                    return Rect::new(
+                        min_x - m_pad,
+                        min_y - m_pad,
+                        (max_x - min_x + m_pad * 2 + 1) as u32,
+                        (max_y - min_y + m_pad * 2 + 1) as u32,
+                    );
+                }
                 let x1 = (ann.p1.0 as i32).min(ann.p2.0 as i32) - m_pad;
                 let y1 = (ann.p1.1 as i32).min(ann.p2.1 as i32) - m_pad;
                 let x2 = (ann.p1.0 as i32).max(ann.p2.0 as i32) + m_pad;

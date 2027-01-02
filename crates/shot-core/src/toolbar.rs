@@ -74,6 +74,33 @@ impl ToolbarButton {
         Self::Cancel,
     ];
 
+    /// Buttons laid out inside the bottom floating toolbar (`Pin` floats at the top of the selection frame).
+    pub const BAR_BUTTONS: [Self; 23] = [
+        Self::Pencil,
+        Self::Line,
+        Self::Arrow,
+        Self::Dimension,
+        Self::Marker,
+        Self::RectOutline,
+        Self::RectFilled,
+        Self::Circle,
+        Self::CircleFilled,
+        Self::Counter,
+        Self::Pixelate,
+        Self::Text,
+        Self::ColorSwatch,
+        Self::Undo,
+        Self::Redo,
+        Self::RemoveBg,
+        Self::Ocr,
+        Self::Record,
+        Self::Scroll,
+        Self::Copy,
+        Self::SaveAs,
+        Self::Save,
+        Self::Cancel,
+    ];
+
     #[inline]
     pub const fn as_tool(self) -> Option<ToolKind> {
         match self {
@@ -116,7 +143,7 @@ impl ToolbarButton {
             (Language::En, Self::Line) => "Line (Ctrl: 45 deg)",
             (Language::En, Self::Arrow) => "Arrow (Ctrl: 45 deg, type note)",
             (Language::En, Self::Dimension) => "Dimension Arrow (Ctrl: 45 deg, type size)",
-            (Language::En, Self::Marker) => "Highlighter Marker",
+            (Language::En, Self::Marker) => "Highlighter Marker (Freehand)",
             (Language::En, Self::RectOutline) => "Rectangle Outline",
             (Language::En, Self::RectFilled) => "Filled Rectangle (type note)",
             (Language::En, Self::Circle) => "Circle / Ellipse",
@@ -127,7 +154,7 @@ impl ToolbarButton {
             (Language::En, Self::ColorSwatch) => "Color Picker (Click / Right-click)",
             (Language::En, Self::Undo) => "Undo (Ctrl+Z)",
             (Language::En, Self::Redo) => "Redo (Ctrl+Shift+Z)",
-            (Language::En, Self::RemoveBg) => "Remove BG: Transparent / White (Shift: Fast V2)",
+            (Language::En, Self::RemoveBg) => "Remove BG: Transparent / White (Ctrl+B / Scroll: Threshold)",
             (Language::En, Self::Ocr) => "OCR Scan Text (Ctrl+E / Shift: Edit)",
             (Language::En, Self::Record) => "Record Region (MP4 / GIF)",
             (Language::En, Self::Scroll) => "Scrolling Capture (Long Page)",
@@ -141,7 +168,7 @@ impl ToolbarButton {
             (Language::Vi, Self::Line) => "Đường thẳng (Ctrl: 45 độ)",
             (Language::Vi, Self::Arrow) => "Mũi tên (Ctrl: 45 độ, gõ ghi chú)",
             (Language::Vi, Self::Dimension) => "Mũi tên đo kích thước (Ctrl: 45 độ, gõ số đo)",
-            (Language::Vi, Self::Marker) => "Bút dạ quang",
+            (Language::Vi, Self::Marker) => "Bút dạ quang (Vẽ tự do)",
             (Language::Vi, Self::RectOutline) => "Hình chữ nhật viền",
             (Language::Vi, Self::RectFilled) => "Hình chữ nhật đặc (gõ ghi chú)",
             (Language::Vi, Self::Circle) => "Hình tròn / Elip",
@@ -152,7 +179,7 @@ impl ToolbarButton {
             (Language::Vi, Self::ColorSwatch) => "Chọn màu (Bấm / Chuột phải)",
             (Language::Vi, Self::Undo) => "Hoàn tác (Ctrl+Z)",
             (Language::Vi, Self::Redo) => "Làm lại (Ctrl+Shift+Z)",
-            (Language::Vi, Self::RemoveBg) => "Tách nền: Trong suốt / Trắng (Shift: Nhanh V2)",
+            (Language::Vi, Self::RemoveBg) => "Tách nền: Trong suốt / Trắng (Ctrl+B / Cuộn: Ngưỡng)",
             (Language::Vi, Self::Ocr) => "Quét chữ OCR (Ctrl+E / Shift: Xem & Sửa)",
             (Language::Vi, Self::Record) => "Quay màn hình (MP4 / GIF)",
             (Language::Vi, Self::Scroll) => "Chụp cuộn (Trang dài)",
@@ -357,14 +384,14 @@ const D_CIRC: u8 = 1 << 5;
 const D_BREVE: u8 = 1 << 6;
 const D_HORN: u8 = 1 << 7;
 
-/// Computes total width of the unified single-row toolbar.
+/// Computes total width of the unified single-row bottom toolbar.
 const fn total_toolbar_width() -> u32 {
     let mut w = BAR_PAD_X * 2;
     let mut i = 0;
-    while i < ToolbarButton::ALL.len() {
-        let btn = ToolbarButton::ALL[i];
+    while i < ToolbarButton::BAR_BUTTONS.len() {
+        let btn = ToolbarButton::BAR_BUTTONS[i];
         w += btn.width();
-        if i + 1 < ToolbarButton::ALL.len() {
+        if i + 1 < ToolbarButton::BAR_BUTTONS.len() {
             if btn.has_divider_after() {
                 w += DIVIDER_SLOT_W;
             } else {
@@ -377,6 +404,29 @@ const fn total_toolbar_width() -> u32 {
 }
 
 const TOOLBAR_W: u32 = total_toolbar_width();
+const PIN_BTN_W: u32 = 28;
+const PIN_BTN_GAP: i32 = 6;
+
+/// Computes the screen-space rectangle of the floating **Pin** button centered horizontally
+/// at the top of the screenshot selection frame (nudged right of the Dimension Badge on narrow crops).
+#[must_use]
+pub fn pin_button_rect(selection: Rect, screen_w: u32, screen_h: u32) -> Rect {
+    let badge = crate::compositor::dimension_badge_rect(selection, screen_w, screen_h);
+    let w = PIN_BTN_W;
+    let h = badge.h;
+    let max_x = (screen_w as i32 - w as i32 - 4).max(0);
+    let centered_x = selection.x + (selection.w as i32) / 2 - (w as i32) / 2;
+    let min_after_badge = badge.x + badge.w as i32 + PIN_BTN_GAP;
+    let x = centered_x.max(min_after_badge).clamp(4.min(max_x), max_x);
+    Rect::new(x, badge.y, w, h)
+}
+
+/// Returns the top Pin button rectangle expanded by 2px at the bottom to include its drop shadow.
+#[must_use]
+pub fn pin_button_visual_rect(selection: Rect, screen_w: u32, screen_h: u32) -> Rect {
+    let r = pin_button_rect(selection, screen_w, screen_h);
+    Rect::new(r.x, r.y, r.w, r.h + 3)
+}
 
 /// Computes the unified single-row toolbar bounding rectangle positioned near `selection`.
 #[must_use]
@@ -409,11 +459,11 @@ pub fn toolbar_visual_rect(selection: Rect, screen_w: u32, screen_h: u32) -> Rec
     Rect::new(r.x, r.y, r.w, r.h + 3)
 }
 
-/// Computes the screen-space rectangle of a specific toolbar button.
+/// Computes the screen-space rectangle of a specific bottom-toolbar button.
 #[must_use]
 pub fn button_rect(bar: Rect, target: ToolbarButton) -> Rect {
     let mut x = bar.x + BAR_PAD_X as i32;
-    for btn in ToolbarButton::ALL {
+    for btn in ToolbarButton::BAR_BUTTONS {
         let bw = btn.width();
         let bh = btn.height();
         let by = bar.y + ((bar.h.saturating_sub(bh)) / 2) as i32;
@@ -442,7 +492,8 @@ pub fn hit_test(
     hit_test_masked(selection, screen_w, screen_h, x, y, 0)
 }
 
-/// Hit-tests `(x, y)` against visible floating toolbar buttons, skipping bits set in `hidden_mask`.
+/// Hit-tests `(x, y)` against the top Pin button and visible bottom toolbar buttons,
+/// skipping bits set in `hidden_mask`.
 #[must_use]
 pub fn hit_test_masked(
     selection: Rect,
@@ -452,11 +503,18 @@ pub fn hit_test_masked(
     y: i32,
     hidden_mask: u32,
 ) -> Option<ToolbarButton> {
+    if (hidden_mask & (1u32 << (ToolbarButton::Pin as u32))) == 0 {
+        let pr = pin_button_rect(selection, screen_w, screen_h);
+        if x >= pr.x && y >= pr.y && x < pr.x + pr.w as i32 && y < pr.y + pr.h as i32 {
+            return Some(ToolbarButton::Pin);
+        }
+    }
+
     let bar = toolbar_rect(selection, screen_w, screen_h);
     if x < bar.x || y < bar.y || x >= bar.x + bar.w as i32 || y >= bar.y + bar.h as i32 {
         return None;
     }
-    for btn in ToolbarButton::ALL {
+    for btn in ToolbarButton::BAR_BUTTONS {
         if (hidden_mask & (1u32 << (btn as u32))) != 0 {
             continue;
         }
@@ -554,6 +612,7 @@ pub fn color_picker_hit_test(cx: i32, cy: i32, x: i32, y: i32) -> Option<ColorPi
 }
 
 /// Renders the interactive HSV Color Picker popup clipped strictly to `band`.
+#[allow(clippy::too_many_arguments)]
 pub fn render_color_wheel_band(
     scratch: &mut [u32],
     band: Rect,
@@ -719,6 +778,45 @@ pub fn render_toolbar_band_full(
     hidden_mask: u32,
     bg_remove_mode: BgRemoveMode,
 ) {
+    // 0. Top-of-selection floating Pin button (next to Dimension Pill Badge).
+    if (hidden_mask & (1u32 << (ToolbarButton::Pin as u32))) == 0 {
+        let pin_vis = pin_button_visual_rect(selection, screen_w, screen_h);
+        if pin_vis.intersect(band).is_some() {
+            let pr = pin_button_rect(selection, screen_w, screen_h);
+            let is_hovered = hovered == Some(ToolbarButton::Pin);
+            let shadow = Rect::new(pr.x + 1, pr.y + 2, pr.w.saturating_sub(2), pr.h);
+            fill_rounded_rect_clipped(scratch, band, shadow, 6, theme::SHADOW_COLOR);
+            fill_rounded_rect_clipped(
+                scratch,
+                band,
+                pr,
+                6,
+                if is_hovered {
+                    theme::BTN_HOVER_BG
+                } else {
+                    theme::SURFACE_BG
+                },
+            );
+            stroke_rounded_rect_clipped(
+                scratch,
+                band,
+                pr,
+                6,
+                if is_hovered {
+                    theme::ACCENT_ORANGE
+                } else {
+                    theme::SURFACE_BORDER
+                },
+            );
+            let icon_col = if is_hovered {
+                theme::ACCENT_ORANGE
+            } else {
+                theme::ICON_DEFAULT
+            };
+            draw_icon_clipped(scratch, band, pr, ToolbarButton::Pin, icon_col, active_color);
+        }
+    }
+
     let bar = toolbar_rect(selection, screen_w, screen_h);
     let vis_bar = toolbar_visual_rect(selection, screen_w, screen_h);
     if vis_bar.intersect(band).is_none() {
@@ -733,7 +831,7 @@ pub fn render_toolbar_band_full(
     fill_rounded_rect_clipped(scratch, band, bar, BAR_RADIUS, theme::SURFACE_BG);
     stroke_rounded_rect_clipped(scratch, band, bar, BAR_RADIUS, theme::SURFACE_BORDER);
 
-    for btn in ToolbarButton::ALL {
+    for btn in ToolbarButton::BAR_BUTTONS {
         let r = button_rect(bar, btn);
         let is_hidden = (hidden_mask & (1u32 << (btn as u32))) != 0;
 
@@ -1022,8 +1120,13 @@ pub fn tooltip_rect(
 ) -> Rect {
     let text = btn.tooltip(lang);
     let char_count = text.chars().count() as u32;
-    let bar = toolbar_rect(selection, screen_w, screen_h);
-    let br = button_rect(bar, btn);
+    let (anchor, br) = if btn == ToolbarButton::Pin {
+        let pr = pin_button_rect(selection, screen_w, screen_h);
+        (pr, pr)
+    } else {
+        let bar = toolbar_rect(selection, screen_w, screen_h);
+        (bar, button_rect(bar, btn))
+    };
     let w = TIP_PAD_X * 2 + char_count * TIP_CHAR_W;
     let h = TIP_H;
 
@@ -1031,8 +1134,8 @@ pub fn tooltip_rect(
     let max_x = (screen_w as i32 - w as i32 - 8).max(0);
     let x = (btn_cx - (w as i32) / 2).clamp(8.min(max_x), max_x);
 
-    let above_y = bar.y - h as i32 - TIP_GAP;
-    let below_y = bar.y + bar.h as i32 + TIP_GAP + 2;
+    let above_y = anchor.y - h as i32 - TIP_GAP;
+    let below_y = anchor.y + anchor.h as i32 + TIP_GAP + 2;
     let y = if above_y >= 8 {
         above_y
     } else {
@@ -1531,14 +1634,25 @@ mod tests {
     fn toolbar_hit_test_matches_each_button() {
         let sel = Rect::new(300, 200, 600, 240);
         let bar = toolbar_rect(sel, 1920, 1080);
-        for btn in ToolbarButton::ALL {
+        for btn in ToolbarButton::BAR_BUTTONS {
             let r = button_rect(bar, btn);
             let hit = hit_test(sel, 1920, 1080, r.x + 5, r.y + 5);
             assert_eq!(hit, Some(btn));
         }
+        // Pin button floats centered at the top of the selection frame.
+        let pin_r = pin_button_rect(sel, 1920, 1080);
+        assert!(pin_r.y < sel.y, "Pin button should sit above selection top edge");
+        assert_eq!(
+            pin_r.x + (pin_r.w as i32) / 2,
+            sel.x + (sel.w as i32) / 2,
+            "Pin button should be horizontally centered above selection"
+        );
+        assert_eq!(
+            hit_test(sel, 1920, 1080, pin_r.x + 5, pin_r.y + 5),
+            Some(ToolbarButton::Pin)
+        );
         assert_eq!(hit_test(sel, 1920, 1080, 0, 0), None);
 
-        let pin_r = button_rect(bar, ToolbarButton::Pin);
         let mask = 1u32 << (ToolbarButton::Pin as u32);
         assert_eq!(
             hit_test_masked(sel, 1920, 1080, pin_r.x + 5, pin_r.y + 5, mask),
@@ -1603,8 +1717,8 @@ mod tests {
             ToolKind::Arrow,
             Some(ToolbarButton::Save),
         );
-        assert!(scratch.iter().any(|&p| p == theme::ACCENT_HOVER));
-        assert!(scratch.iter().any(|&p| p == theme::WHITE));
+        assert!(scratch.contains(&theme::ACCENT_HOVER));
+        assert!(scratch.contains(&theme::WHITE));
     }
 
     #[test]
@@ -1647,6 +1761,6 @@ mod tests {
             ToolbarButton::Line,
             Language::Vi,
         );
-        assert!(scratch.iter().any(|&p| p == theme::WHITE));
+        assert!(scratch.contains(&theme::WHITE));
     }
 }

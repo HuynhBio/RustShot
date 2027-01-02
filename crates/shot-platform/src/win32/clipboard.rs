@@ -28,7 +28,7 @@ pub fn copy_image(img: Option<(&RawImage, Rect)>, png_bytes: &[u8]) -> Result<()
         let mut ok_any = false;
 
         if !png_bytes.is_empty() {
-            let png_fmt = RegisterClipboardFormatA(b"PNG\0".as_ptr());
+            let png_fmt = RegisterClipboardFormatA(c"PNG".as_ptr().cast());
             if png_fmt != 0 && set_clipboard_bytes(png_fmt, png_bytes).is_ok() {
                 ok_any = true;
             }
@@ -55,6 +55,7 @@ pub fn copy_image(img: Option<(&RawImage, Rect)>, png_bytes: &[u8]) -> Result<()
 pub fn copy_text(text: &str) -> Result<(), i32> {
     let mut wide: Vec<u16> = text.encode_utf16().collect();
     wide.push(0);
+    // SAFETY: `wide` is a live, initialized `Vec<u16>`; reinterpreting as `len * 2` bytes is valid.
     let bytes = unsafe {
         core::slice::from_raw_parts(wide.as_ptr().cast::<u8>(), wide.len() * 2)
     };

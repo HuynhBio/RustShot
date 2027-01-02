@@ -168,9 +168,9 @@ pub fn enumerate_monitors() -> Vec<MonitorInfo> {
     // SAFETY: Dynamically loads `shcore.dll` (optional) for `GetDpiForMonitor` and frees it
     // immediately after the synchronous `EnumDisplayMonitors` call.
     unsafe {
-        let shcore = LoadLibraryA(b"shcore.dll\0".as_ptr());
+        let shcore = LoadLibraryA(c"shcore.dll".as_ptr().cast());
         let get_dpi = if !shcore.is_null() {
-            GetProcAddress(shcore, b"GetDpiForMonitor\0".as_ptr())
+            GetProcAddress(shcore, c"GetDpiForMonitor".as_ptr().cast())
                 .map(|f| core::mem::transmute::<_, GetDpiForMonitorFn>(f))
         } else {
             None
@@ -340,18 +340,18 @@ fn capture_dxgi(target: Rect) -> Result<RawImage, i32> {
 
     // SAFETY: Standard DXGI factory creation and COM interface traversal.
     unsafe {
-        let dxgi_mod = LoadLibraryA(b"dxgi.dll\0".as_ptr());
+        let dxgi_mod = LoadLibraryA(c"dxgi.dll".as_ptr().cast());
         if dxgi_mod.is_null() {
             return Err(err::ERR_LIBRARY_LOAD);
         }
-        let d3d11_mod = LoadLibraryA(b"d3d11.dll\0".as_ptr());
+        let d3d11_mod = LoadLibraryA(c"d3d11.dll".as_ptr().cast());
         if d3d11_mod.is_null() {
             FreeLibrary(dxgi_mod);
             return Err(err::ERR_LIBRARY_LOAD);
         }
 
-        let create_factory_sym = GetProcAddress(dxgi_mod, b"CreateDXGIFactory1\0".as_ptr());
-        let create_device_sym = GetProcAddress(d3d11_mod, b"D3D11CreateDevice\0".as_ptr());
+        let create_factory_sym = GetProcAddress(dxgi_mod, c"CreateDXGIFactory1".as_ptr().cast());
+        let create_device_sym = GetProcAddress(d3d11_mod, c"D3D11CreateDevice".as_ptr().cast());
         let (Some(cf_fn), Some(cd_fn)) = (create_factory_sym, create_device_sym) else {
             FreeLibrary(d3d11_mod);
             FreeLibrary(dxgi_mod);
@@ -828,9 +828,9 @@ pub fn enumerate_windows() -> Vec<Rect> {
 
     // SAFETY: Dynamically loads `dwmapi.dll` (optional) for crisp frame bounds, then frees it.
     unsafe {
-        let dwm_dll = LoadLibraryA(b"dwmapi.dll\0".as_ptr());
+        let dwm_dll = LoadLibraryA(c"dwmapi.dll".as_ptr().cast());
         let dwm_get = if !dwm_dll.is_null() {
-            GetProcAddress(dwm_dll, b"DwmGetWindowAttribute\0".as_ptr())
+            GetProcAddress(dwm_dll, c"DwmGetWindowAttribute".as_ptr().cast())
                 .map(|f| core::mem::transmute::<_, DwmGetWindowAttributeFn>(f))
         } else {
             None
@@ -855,9 +855,9 @@ pub fn active_window_rect() -> Option<Rect> {
         if hwnd.is_null() {
             return None;
         }
-        let dwm_dll = LoadLibraryA(b"dwmapi.dll\0".as_ptr());
+        let dwm_dll = LoadLibraryA(c"dwmapi.dll".as_ptr().cast());
         let dwm_get = if !dwm_dll.is_null() {
-            GetProcAddress(dwm_dll, b"DwmGetWindowAttribute\0".as_ptr())
+            GetProcAddress(dwm_dll, c"DwmGetWindowAttribute".as_ptr().cast())
                 .map(|f| core::mem::transmute::<_, DwmGetWindowAttributeFn>(f))
         } else {
             None

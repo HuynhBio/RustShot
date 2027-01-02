@@ -240,9 +240,9 @@ struct ClickSoundPlayer {
 
 impl ClickSoundPlayer {
     unsafe fn new() -> Self {
-        let winmm = LoadLibraryA(b"winmm.dll\0".as_ptr());
+        let winmm = LoadLibraryA(c"winmm.dll".as_ptr().cast());
         let play_sound = if !winmm.is_null() {
-            GetProcAddress(winmm, b"PlaySoundA\0".as_ptr())
+            GetProcAddress(winmm, c"PlaySoundA".as_ptr().cast())
                 .map(|f| core::mem::transmute::<_, PlaySoundAFn>(f))
         } else {
             None
@@ -608,7 +608,7 @@ unsafe fn begin_recording(hwnd: HWND, ctx: &mut RecCtx) {
             ctx.region.x,
             ctx.region.y,
             &ctx.session.mouse_fx,
-            &ctx.fx_rt,
+            &mut ctx.fx_rt,
             now,
             true,
         );
@@ -869,9 +869,9 @@ unsafe extern "system" fn catcher_wnd_proc(
                 ctx.session.live_draw.clear();
                 present_draw_overlay(ctx, monotonic_micros());
             } else if vk == VK_ESCAPE {
-                if ctx.session.live_draw.close_popup_color() {
-                    present_draw_overlay(ctx, monotonic_micros());
-                } else if ctx.session.live_draw.selected_ann.take().is_some() {
+                if ctx.session.live_draw.close_popup_color()
+                    || ctx.session.live_draw.selected_ann.take().is_some()
+                {
                     present_draw_overlay(ctx, monotonic_micros());
                 } else if ctx.session.live_draw.tool != ToolKind::Select {
                     ctx.session.live_draw.set_tool(ToolKind::Select);
@@ -1245,7 +1245,7 @@ unsafe extern "system" fn bar_wnd_proc(
                         ctx.region.x,
                         ctx.region.y,
                         &ctx.session.mouse_fx,
-                        &ctx.fx_rt,
+                        &mut ctx.fx_rt,
                         now,
                         true,
                     );

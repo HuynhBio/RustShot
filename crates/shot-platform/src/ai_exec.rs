@@ -206,8 +206,10 @@ mod tests {
 
     #[test]
     fn missing_models_returns_none_cleanly() {
-        let mut cfg = AiConfig::default();
-        cfg.models_dir = String::from("nonexistent_models_dir_98765");
+        let cfg = AiConfig {
+            models_dir: String::from("nonexistent_models_dir_98765"),
+            ..AiConfig::default()
+        };
         let img = RawImage::new(32, 32, alloc::vec![0xFFFF_FFFFu32; 32 * 32].into_boxed_slice());
         assert_eq!(run_ai_ocr_onnx(&img, img.full_rect(), &cfg), Ok(None));
     }

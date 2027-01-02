@@ -15,6 +15,7 @@ const CLEAR_CODE: u16 = 256;
 const EOI_CODE: u16 = 257;
 const FIRST_FREE_CODE: u16 = 258;
 const MAX_TABLE_SIZE: usize = 4096;
+const LZW_HASH_SIZE: usize = 8192;
 
 /// Streaming GIF89a encoder that writes compressed LZW sub-blocks directly into an output `Vec<u8>`.
 pub struct GifEncoder {
@@ -23,6 +24,8 @@ pub struct GifEncoder {
     out: Vec<u8>,
     prev_indices: Vec<u8>,
     curr_indices: Vec<u8>,
+    lzw_keys: Vec<u32>,
+    lzw_vals: Vec<u16>,
     frame_count: u32,
     finished: bool,
 }
@@ -62,6 +65,8 @@ impl GifEncoder {
             out,
             prev_indices: Vec::new(),
             curr_indices: vec![0u8; total],
+            lzw_keys: vec![0u32; LZW_HASH_SIZE],
+            lzw_vals: vec![0u16; LZW_HASH_SIZE],
             frame_count: 0,
             finished: false,
         }
@@ -151,11 +156,22 @@ impl GifEncoder {
         self.out.extend_from_slice(&sub_h.to_le_bytes());
         self.out.push(0x00); // No local color table, non-interlaced
 
-        // LZW Minimum Code Size + compressed sub-blocks
+        // LZW Minimum Code Size + compressed sub-blocks (reusing pre-allocated hash table)
         self.out.push(LZW_MIN_CODE_SIZE);
-        lzw_encode_subrect(&self.curr_indices, w, x0, y0, sub_w as usize, sub_h as usize, &mut self.out);
+        lzw_encode_subrect(
+            &self.curr_indices,
+            w,
+            x0,
+            y0,
+            sub_w as usize,
+            sub_h as usize,
+            &mut self.lzw_keys,
+            &mut self.lzw_vals,
+            &mut self.out,
+        );
 
-        self.prev_indices.copy_from_slice(&self.curr_indices);
+        // O(1) buffer swap instead of full-frame `memcpy`.
+        core::mem::swap(&mut self.prev_indices, &mut self.curr_indices);
         self.frame_count = self.frame_count.saturating_add(1);
     }
 
@@ -235,6 +251,7 @@ pub const fn quantize_bgra(px: u32) -> u8 {
 }
 
 /// Open-addressed hash table LZW encoder for a rectangular sub-region (no `std::collections`).
+#[allow(clippy::too_many_arguments)]
 fn lzw_encode_subrect(
     indices: &[u8],
     stride: usize,
@@ -242,13 +259,13 @@ fn lzw_encode_subrect(
     y0: usize,
     sub_w: usize,
     sub_h: usize,
+    keys: &mut [u32],
+    vals: &mut [u16],
     out: &mut Vec<u8>,
 ) {
     // 8192-slot open-addressing table: key = (prefix << 8) | suffix, stored as u32 (0 = empty).
-    const HASH_SIZE: usize = 8192;
-    const HASH_MASK: usize = HASH_SIZE - 1;
-    let mut keys = vec![0u32; HASH_SIZE];
-    let mut vals = vec![0u16; HASH_SIZE];
+    const HASH_MASK: usize = LZW_HASH_SIZE - 1;
+    keys.fill(0);
 
     let mut bit_buf: u32 = 0;
     let mut bit_count: u8 = 0;

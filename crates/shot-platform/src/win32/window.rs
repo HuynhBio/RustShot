@@ -71,23 +71,23 @@ struct Imm32Lib {
 
 impl Imm32Lib {
     unsafe fn load() -> Option<Self> {
-        let module = LoadLibraryA(b"imm32.dll\0".as_ptr());
+        let module = LoadLibraryA(c"imm32.dll".as_ptr().cast());
         if module.is_null() {
             return None;
         }
         let (Some(g), Some(s), Some(r)) = (
-            GetProcAddress(module, b"ImmGetContext\0".as_ptr()),
-            GetProcAddress(module, b"ImmGetCompositionStringW\0".as_ptr()),
-            GetProcAddress(module, b"ImmReleaseContext\0".as_ptr()),
+            GetProcAddress(module, c"ImmGetContext".as_ptr().cast()),
+            GetProcAddress(module, c"ImmGetCompositionStringW".as_ptr().cast()),
+            GetProcAddress(module, c"ImmReleaseContext".as_ptr().cast()),
         ) else {
             FreeLibrary(module);
             return None;
         };
         Some(Self {
             module,
-            get_ctx: core::mem::transmute(g),
-            get_str: core::mem::transmute(s),
-            rel_ctx: core::mem::transmute(r),
+            get_ctx: core::mem::transmute::<unsafe extern "system" fn() -> isize, ImmGetContextFn>(g),
+            get_str: core::mem::transmute::<unsafe extern "system" fn() -> isize, ImmGetCompositionStringWFn>(s),
+            rel_ctx: core::mem::transmute::<unsafe extern "system" fn() -> isize, ImmReleaseContextFn>(r),
         })
     }
 

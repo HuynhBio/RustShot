@@ -7,8 +7,8 @@ use alloc::vec;
 
 use crate::annotation::{Annotation, AnnotationStore, ToolKind};
 use crate::filter::{
-    apply_bg_remove_at, apply_box_blur_band, apply_pixelate_band, compute_bg_remove_mask,
-    BgRemoveMode, BG_REMOVE_DEFAULT_TOLERANCE,
+    apply_bg_remove_at, apply_box_blur_band, apply_pixelate_band, compute_bg_remove_mask_with_algo,
+    BgRemoveMode, NonAiBgAlgo, BG_REMOVE_DEFAULT_TOLERANCE,
 };
 use crate::{RawImage, Rect};
 
@@ -114,7 +114,7 @@ pub fn bake_export_with_bg_remove(
     bake_export_with_mask(bg, crop, store, bg_mode, bg_tol, None)
 }
 
-/// Bakes optional background removal (reusing a precomputed AI/V2 `mask` when provided) +
+/// Bakes optional background removal (reusing a precomputed `mask` when provided) +
 /// all active annotations onto the cropped region of `bg` for PNG / Clipboard / Pin export.
 #[must_use]
 pub fn bake_export_with_mask(
@@ -123,6 +123,29 @@ pub fn bake_export_with_mask(
     store: &AnnotationStore,
     bg_mode: BgRemoveMode,
     bg_tol: u8,
+    precomputed_mask: Option<&crate::filter::BgRemoveMask>,
+) -> RawImage {
+    bake_export_with_mask_algo(
+        bg,
+        crop,
+        store,
+        bg_mode,
+        bg_tol,
+        NonAiBgAlgo::RgbSoftThreshold,
+        precomputed_mask,
+    )
+}
+
+/// Bakes optional background removal (reusing a precomputed `mask` when provided, or falling back
+/// to the user's selected `bg_algo`) + all active annotations onto `crop` inside `bg`.
+#[must_use]
+pub fn bake_export_with_mask_algo(
+    bg: &RawImage,
+    crop: Rect,
+    store: &AnnotationStore,
+    bg_mode: BgRemoveMode,
+    bg_tol: u8,
+    bg_algo: NonAiBgAlgo,
     precomputed_mask: Option<&crate::filter::BgRemoveMask>,
 ) -> RawImage {
     let Some(vis) = bg.clamp_crop(crop) else {
@@ -138,7 +161,7 @@ pub fn bake_export_with_mask(
         let mask = match precomputed_mask {
             Some(m) if m.alpha.len() == w * h => m,
             _ => {
-                computed = compute_bg_remove_mask(bg, vis, bg_tol);
+                computed = compute_bg_remove_mask_with_algo(bg, vis, bg_tol, bg_algo);
                 &computed
             }
         };
@@ -196,6 +219,7 @@ fn fill_disc(scratch: &mut [u32], band: Rect, cx: i32, cy: i32, radius: i32, col
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_thick_line(
     scratch: &mut [u32],
     band: Rect,
@@ -206,30 +230,19 @@ fn draw_thick_line(
     thickness: u8,
     color: u32,
 ) {
-    let radius = (thickness as i32 / 2).max(0);
-    let mut x = x0;
-    let mut y = y0;
-    let dx = (x1 - x0).abs();
-    let dy = -(y1 - y0).abs();
-    let sx = if x0 < x1 { 1 } else { -1 };
-    let sy = if y0 < y1 { 1 } else { -1 };
-    let mut err = dx + dy;
-
-    loop {
-        fill_disc(scratch, band, x, y, radius, color);
-        if x == x1 && y == y1 {
-            break;
-        }
-        let e2 = err * 2;
-        if e2 >= dy {
-            err += dy;
-            x += sx;
-        }
-        if e2 <= dx {
-            err += dx;
-            y += sy;
-        }
-    }
+    // Single-pass SDF capsule visits each covered pixel exactly once (eliminates O(L*R^2)
+    // overlapping-disc overdraw and semi-transparent alpha darkening while adding smooth AA).
+    let radius = ((thickness as f32) * 0.5).max(0.55);
+    draw_capsule_aa(
+        scratch,
+        band,
+        x0 as f32 + 0.5,
+        y0 as f32 + 0.5,
+        x1 as f32 + 0.5,
+        y1 as f32 + 0.5,
+        radius,
+        color,
+    );
 }
 
 fn isqrt_i64(n: i64) -> i64 {
@@ -713,20 +726,25 @@ fn render_one_band(scratch: &mut [u32], band: Rect, ann: &Annotation, store: &An
             draw_dimension(scratch, band, ann.p1, ann.p2, ann.thickness, ann.color | 0xFF00_0000);
         }
         ToolKind::Marker => {
-            // Single-pass SDF capsule blend (~35% alpha) so each pixel is blended exactly once,
-            // keeping underlying text and content clearly visible without overdraw opacity buildup.
+            // Single-pass max-coverage polyline blend (~35% alpha) so freehand highlighter
+            // strokes stay completely uniform with zero overdraw darkening at joints or loops.
             let marker_color = (ann.color & 0x00FF_FFFF) | 0x5A00_0000;
-            let width = (ann.thickness.saturating_mul(3)).max(12) as f32;
-            draw_capsule_aa(
-                scratch,
-                band,
-                ann.p1.0 as f32 + 0.5,
-                ann.p1.1 as f32 + 0.5,
-                ann.p2.0 as f32 + 0.5,
-                ann.p2.1 as f32 + 0.5,
-                width * 0.5,
-                marker_color,
-            );
+            let half_w = ((ann.thickness.saturating_mul(3)).max(12) as f32) * 0.5;
+            let pts = store.pencil_points(ann.extra_id);
+            if pts.is_empty() {
+                draw_capsule_aa(
+                    scratch,
+                    band,
+                    ann.p1.0 as f32 + 0.5,
+                    ann.p1.1 as f32 + 0.5,
+                    ann.p2.0 as f32 + 0.5,
+                    ann.p2.1 as f32 + 0.5,
+                    half_w,
+                    marker_color,
+                );
+            } else {
+                draw_marker_polyline_aa(scratch, band, pts, half_w, marker_color);
+            }
         }
         ToolKind::RectOutline => {
             draw_rect_outline(
@@ -853,6 +871,117 @@ fn blend_cov(scratch: &mut [u32], band: Rect, x: i32, y: i32, color: u32, cov: f
         return;
     }
     put_blend(scratch, band, x, y, (a << 24) | (color & 0x00FF_FFFF));
+}
+
+/// Renders a freehand translucent highlighter polyline with uniform opacity (zero joint
+/// overdraw darkening) by rasterizing max AA coverage into a tight band-clipped mask first.
+fn draw_marker_polyline_aa(
+    scratch: &mut [u32],
+    band: Rect,
+    pts: &[(i16, i16)],
+    half_w: f32,
+    color: u32,
+) {
+    if pts.is_empty() {
+        return;
+    }
+    if pts.len() <= 2 {
+        let a = pts[0];
+        let b = pts[pts.len() - 1];
+        draw_capsule_aa(
+            scratch,
+            band,
+            a.0 as f32 + 0.5,
+            a.1 as f32 + 0.5,
+            b.0 as f32 + 0.5,
+            b.1 as f32 + 0.5,
+            half_w,
+            color,
+        );
+        return;
+    }
+
+    let pad = ceil_i32(half_w + 1.5);
+    let mut b_min_x = pts[0].0 as i32;
+    let mut b_max_x = b_min_x;
+    let mut b_min_y = pts[0].1 as i32;
+    let mut b_max_y = b_min_y;
+    for &(px, py) in pts.iter().skip(1) {
+        b_min_x = b_min_x.min(px as i32);
+        b_max_x = b_max_x.max(px as i32);
+        b_min_y = b_min_y.min(py as i32);
+        b_max_y = b_max_y.max(py as i32);
+    }
+    let vis_x0 = (b_min_x - pad).max(band.x);
+    let vis_x1 = (b_max_x + pad).min(band.x + band.w as i32 - 1);
+    let vis_y0 = (b_min_y - pad).max(band.y);
+    let vis_y1 = (b_max_y + pad).min(band.y + band.h as i32 - 1);
+    if vis_x0 > vis_x1 || vis_y0 > vis_y1 {
+        return;
+    }
+
+    let vw = (vis_x1 - vis_x0 + 1) as usize;
+    let vh = (vis_y1 - vis_y0 + 1) as usize;
+    let mut cov_mask = vec![0u8; vw * vh];
+    let edge = half_w + 0.5;
+    let seg_pad = half_w + 1.5;
+
+    for seg in pts.windows(2) {
+        let x0 = seg[0].0 as f32 + 0.5;
+        let y0 = seg[0].1 as f32 + 0.5;
+        let x1 = seg[1].0 as f32 + 0.5;
+        let y1 = seg[1].1 as f32 + 0.5;
+        let sx0 = floor_i32(x0.min(x1) - seg_pad).max(vis_x0);
+        let sx1 = ceil_i32(x0.max(x1) + seg_pad).min(vis_x1);
+        let sy0 = floor_i32(y0.min(y1) - seg_pad).max(vis_y0);
+        let sy1 = ceil_i32(y0.max(y1) + seg_pad).min(vis_y1);
+        if sx0 > sx1 || sy0 > sy1 {
+            continue;
+        }
+        let abx = x1 - x0;
+        let aby = y1 - y0;
+        let len2 = abx * abx + aby * aby;
+        for y in sy0..=sy1 {
+            let py = y as f32 + 0.5 - y0;
+            let row = ((y - vis_y0) as usize) * vw;
+            for x in sx0..=sx1 {
+                let px = x as f32 + 0.5 - x0;
+                let t = if len2 > 1e-6 {
+                    ((px * abx + py * aby) / len2).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                let dx = px - abx * t;
+                let dy = py - aby * t;
+                let dist = sqrt_f32(dx * dx + dy * dy);
+                let cov = (edge - dist).clamp(0.0, 1.0);
+                if cov > 0.0 {
+                    let c = (cov * 255.0 + 0.5) as u8;
+                    let idx = row + (x - vis_x0) as usize;
+                    if c > cov_mask[idx] {
+                        cov_mask[idx] = c;
+                    }
+                }
+            }
+        }
+    }
+
+    let base_a = (color >> 24) & 0xFF;
+    let rgb = color & 0x00FF_FFFF;
+    let stride = band.w as usize;
+    for ly in 0..vh {
+        let m_row = ly * vw;
+        let dst_row = ((vis_y0 - band.y) as usize + ly) * stride + (vis_x0 - band.x) as usize;
+        for lx in 0..vw {
+            let c = cov_mask[m_row + lx] as u32;
+            if c > 0 {
+                let a = (base_a * c + 127) / 255;
+                if a > 0 {
+                    scratch[dst_row + lx] = blend_pixel(scratch[dst_row + lx], (a << 24) | rgb);
+                }
+            }
+        }
+    }
 }
 
 /// Draws an anti-aliased line segment with round caps using exact Euclidean capsule SDF.
@@ -1267,6 +1396,38 @@ mod tests {
         draw_arc_aa(&mut buf, band, 16.0, 16.0, 6.0, -90.0, 90.0, 0.75, 0xFFFF_FFFF);
         draw_rounded_rect_stroke_aa(&mut buf, band, -4.0, -4.0, 20.0, 20.0, 3.0, 0.75, 0xFFFF_FFFF);
         draw_rounded_rect_fill_aa(&mut buf, band, 20.0, 20.0, 16.0, 16.0, 2.0, 0x80FF_FFFF);
+    }
+
+    #[test]
+    fn freehand_marker_polyline_renders_uniform_alpha_without_joint_darkening() {
+        let mut store = AnnotationStore::new();
+        let pid = store.begin_pencil_stroke((10, 20));
+        store.append_pencil_point(pid, (40, 20));
+        store.append_pencil_point(pid, (40, 60));
+        store.append_pencil_point(pid, (70, 60));
+        store.push(Annotation {
+            kind: ToolKind::Marker,
+            color: 0xFFFF_FF00,
+            thickness: 4,
+            p1: (10, 20),
+            p2: (70, 60),
+            extra_id: pid,
+        });
+
+        let band = Rect::new(0, 0, 100, 100);
+        let mut buf = vec![0xFFFF_FFFFu32; 100 * 100];
+        render_annotations_band(&mut buf, band, &store);
+
+        // Straight segment midpoint (25, 20) and sharp 90° joint (40, 20) MUST have identical
+        // translucent color (zero double-blended joint darkening!).
+        let mid_px = buf[20 * 100 + 25];
+        let joint_px = buf[20 * 100 + 40];
+        let vertical_px = buf[40 * 100 + 40];
+        assert_ne!(mid_px, 0xFFFF_FFFF);
+        assert_eq!(mid_px, joint_px, "joint must not darken from double blending");
+        assert_eq!(mid_px, vertical_px, "vertical stroke must match horizontal opacity");
+        // Hit-testing works along the vertical bend too.
+        assert_eq!(store.hit_test(40, 45), Some(0));
     }
 }
 

@@ -12,7 +12,7 @@ use cli::{parse_args, usage_bytes, CliOptions, Command, VERSION_BYTES};
 use shot_core::filter::detect_window_rects;
 use shot_core::fmt_ascii::format_i32;
 use shot_core::ini::{format_timestamp_filename, AppConfig};
-use shot_core::raster::bake_export_with_mask;
+use shot_core::raster::bake_export_with_mask_algo;
 use shot_core::rec_ui::RecordFormat;
 use shot_core::{AppState, DefaultCaptureMode, OverlayAction, OverlayConfig, RawImage, Rect};
 use shot_platform::io::{sleep_ms, write_file_bytes, write_stderr, write_stdout};
@@ -101,11 +101,12 @@ fn history_file_path(cfg: &AppConfig) -> String {
 }
 
 fn append_history_line(cfg: &AppConfig, line: &str) {
+    use std::io::Write;
     let path = history_file_path(cfg);
-    let mut content = std::fs::read(&path).unwrap_or_default();
-    content.extend_from_slice(line.as_bytes());
-    content.push(b'\n');
-    let _ = write_file_bytes(&path, &content);
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+        let _ = f.write_all(line.as_bytes());
+        let _ = f.write_all(b"\n");
+    }
 }
 
 fn load_last_region(cfg: &AppConfig) -> Option<Rect> {
@@ -230,9 +231,8 @@ fn export_capture(
 }
 
 fn run() -> i32 {
-    init_dpi_awareness();
-    let cfg = load_app_config();
-
+    // Parse CLI arguments BEFORE touching DPI/disk config so `--version` / invalid args
+    // exit in minimal time with zero unnecessary filesystem I/O.
     let args: Vec<String> = std::env::args().skip(1).collect();
     let opts = match parse_args(&args) {
         Ok(o) => o,
@@ -242,15 +242,17 @@ fn run() -> i32 {
         }
     };
 
+    if opts.command == Command::Version {
+        let _ = write_stdout(VERSION_BYTES);
+        return 0;
+    }
+
+    init_dpi_awareness();
+    let cfg = load_app_config();
     let active_lang = opts.language.unwrap_or(cfg.language);
 
     if opts.command == Command::Help {
         let _ = write_stdout(usage_bytes(active_lang));
-        return 0;
-    }
-
-    if opts.command == Command::Version {
-        let _ = write_stdout(VERSION_BYTES);
         return 0;
     }
 
@@ -403,18 +405,21 @@ fn run() -> i32 {
                 }
             };
 
+            let bg_algo = state.ai_config.bg_engine.non_ai_algo();
+
             match action {
                 OverlayAction::Cancel => 0,
                 OverlayAction::Save(rect) => {
                     if state.store.is_empty() && !state.bg_remove_mode.is_active() {
                         export_capture(&backend, bg, rect, &opts, &cfg, false)
                     } else {
-                        let baked = bake_export_with_mask(
+                        let baked = bake_export_with_mask_algo(
                             &bg,
                             rect,
                             &state.store,
                             state.bg_remove_mode,
                             state.bg_remove_tolerance,
+                            bg_algo,
                             cached_mask(rect),
                         );
                         drop(bg);
@@ -438,12 +443,13 @@ fn run() -> i32 {
                     if state.store.is_empty() && !state.bg_remove_mode.is_active() {
                         export_capture(&backend, bg, rect, &save_opts, &cfg, false)
                     } else {
-                        let baked = bake_export_with_mask(
+                        let baked = bake_export_with_mask_algo(
                             &bg,
                             rect,
                             &state.store,
                             state.bg_remove_mode,
                             state.bg_remove_tolerance,
+                            bg_algo,
                             cached_mask(rect),
                         );
                         drop(bg);
@@ -455,12 +461,13 @@ fn run() -> i32 {
                     if state.store.is_empty() && !state.bg_remove_mode.is_active() {
                         export_capture(&backend, bg, rect, &opts, &cfg, true)
                     } else {
-                        let baked = bake_export_with_mask(
+                        let baked = bake_export_with_mask_algo(
                             &bg,
                             rect,
                             &state.store,
                             state.bg_remove_mode,
                             state.bg_remove_tolerance,
+                            bg_algo,
                             cached_mask(rect),
                         );
                         drop(bg);
@@ -476,6 +483,7 @@ fn run() -> i32 {
                         &state.store,
                         state.bg_remove_mode,
                         state.bg_remove_tolerance,
+                        bg_algo,
                         cached_mask(rect),
                     ) {
                         write_err_code(b"error: pin window failed: ", code);
@@ -579,12 +587,13 @@ fn run() -> i32 {
                     let png = if state.store.is_empty() && !state.bg_remove_mode.is_active() {
                         backend.encode_png(&bg, rect)
                     } else {
-                        let baked = bake_export_with_mask(
+                        let baked = bake_export_with_mask_algo(
                             &bg,
                             rect,
                             &state.store,
                             state.bg_remove_mode,
                             state.bg_remove_tolerance,
+                            bg_algo,
                             cached_mask(rect),
                         );
                         backend.encode_png(&baked, baked.full_rect())
@@ -620,12 +629,13 @@ fn run() -> i32 {
                     let png = if state.store.is_empty() && !state.bg_remove_mode.is_active() {
                         backend.encode_png(&bg, rect)
                     } else {
-                        let baked = bake_export_with_mask(
+                        let baked = bake_export_with_mask_algo(
                             &bg,
                             rect,
                             &state.store,
                             state.bg_remove_mode,
                             state.bg_remove_tolerance,
+                            bg_algo,
                             cached_mask(rect),
                         );
                         backend.encode_png(&baked, baked.full_rect())

@@ -50,39 +50,39 @@ pub fn upload_imgur(png_bytes: &[u8], client_id: &str) -> Result<String, i32> {
 
     // SAFETY: Standard WinHTTP dynamic loading and handle lifecycle cleanup.
     unsafe {
-        let dll = LoadLibraryA(b"winhttp.dll\0".as_ptr());
+        let dll = LoadLibraryA(c"winhttp.dll".as_ptr().cast());
         if dll.is_null() {
             return Err(err::ERR_LIBRARY_LOAD);
         }
 
         let res = (|| -> Result<String, i32> {
             let open: WinHttpOpenFn = core::mem::transmute(
-                GetProcAddress(dll, b"WinHttpOpen\0".as_ptr()).ok_or(err::ERR_LIBRARY_LOAD)?,
+                GetProcAddress(dll, c"WinHttpOpen".as_ptr().cast()).ok_or(err::ERR_LIBRARY_LOAD)?,
             );
             let connect: WinHttpConnectFn = core::mem::transmute(
-                GetProcAddress(dll, b"WinHttpConnect\0".as_ptr()).ok_or(err::ERR_LIBRARY_LOAD)?,
+                GetProcAddress(dll, c"WinHttpConnect".as_ptr().cast()).ok_or(err::ERR_LIBRARY_LOAD)?,
             );
             let open_req: WinHttpOpenRequestFn = core::mem::transmute(
-                GetProcAddress(dll, b"WinHttpOpenRequest\0".as_ptr())
+                GetProcAddress(dll, c"WinHttpOpenRequest".as_ptr().cast())
                     .ok_or(err::ERR_LIBRARY_LOAD)?,
             );
             let add_hdrs: WinHttpAddRequestHeadersFn = core::mem::transmute(
-                GetProcAddress(dll, b"WinHttpAddRequestHeaders\0".as_ptr())
+                GetProcAddress(dll, c"WinHttpAddRequestHeaders".as_ptr().cast())
                     .ok_or(err::ERR_LIBRARY_LOAD)?,
             );
             let send_req: WinHttpSendRequestFn = core::mem::transmute(
-                GetProcAddress(dll, b"WinHttpSendRequest\0".as_ptr())
+                GetProcAddress(dll, c"WinHttpSendRequest".as_ptr().cast())
                     .ok_or(err::ERR_LIBRARY_LOAD)?,
             );
             let recv_resp: WinHttpReceiveResponseFn = core::mem::transmute(
-                GetProcAddress(dll, b"WinHttpReceiveResponse\0".as_ptr())
+                GetProcAddress(dll, c"WinHttpReceiveResponse".as_ptr().cast())
                     .ok_or(err::ERR_LIBRARY_LOAD)?,
             );
             let read_data: WinHttpReadDataFn = core::mem::transmute(
-                GetProcAddress(dll, b"WinHttpReadData\0".as_ptr()).ok_or(err::ERR_LIBRARY_LOAD)?,
+                GetProcAddress(dll, c"WinHttpReadData".as_ptr().cast()).ok_or(err::ERR_LIBRARY_LOAD)?,
             );
             let close: WinHttpCloseHandleFn = core::mem::transmute(
-                GetProcAddress(dll, b"WinHttpCloseHandle\0".as_ptr())
+                GetProcAddress(dll, c"WinHttpCloseHandle".as_ptr().cast())
                     .ok_or(err::ERR_LIBRARY_LOAD)?,
             );
 
@@ -204,38 +204,38 @@ pub fn download_url_to_file(
 
     // SAFETY: Standard WinHTTP streaming download with guaranteed cleanup.
     unsafe {
-        let dll = LoadLibraryA(b"winhttp.dll\0".as_ptr());
+        let dll = LoadLibraryA(c"winhttp.dll".as_ptr().cast());
         if dll.is_null() {
             return Err(err::ERR_LIBRARY_LOAD);
         }
         let res = (|| -> Result<(), i32> {
             let open: WinHttpOpenFn = core::mem::transmute(
-                GetProcAddress(dll, b"WinHttpOpen\0".as_ptr()).ok_or(err::ERR_LIBRARY_LOAD)?,
+                GetProcAddress(dll, c"WinHttpOpen".as_ptr().cast()).ok_or(err::ERR_LIBRARY_LOAD)?,
             );
             let connect: WinHttpConnectFn = core::mem::transmute(
-                GetProcAddress(dll, b"WinHttpConnect\0".as_ptr()).ok_or(err::ERR_LIBRARY_LOAD)?,
+                GetProcAddress(dll, c"WinHttpConnect".as_ptr().cast()).ok_or(err::ERR_LIBRARY_LOAD)?,
             );
             let open_req: WinHttpOpenRequestFn = core::mem::transmute(
-                GetProcAddress(dll, b"WinHttpOpenRequest\0".as_ptr())
+                GetProcAddress(dll, c"WinHttpOpenRequest".as_ptr().cast())
                     .ok_or(err::ERR_LIBRARY_LOAD)?,
             );
             let send_req: WinHttpSendRequestFn = core::mem::transmute(
-                GetProcAddress(dll, b"WinHttpSendRequest\0".as_ptr())
+                GetProcAddress(dll, c"WinHttpSendRequest".as_ptr().cast())
                     .ok_or(err::ERR_LIBRARY_LOAD)?,
             );
             let recv_resp: WinHttpReceiveResponseFn = core::mem::transmute(
-                GetProcAddress(dll, b"WinHttpReceiveResponse\0".as_ptr())
+                GetProcAddress(dll, c"WinHttpReceiveResponse".as_ptr().cast())
                     .ok_or(err::ERR_LIBRARY_LOAD)?,
             );
             let query_hdrs: WinHttpQueryHeadersFn = core::mem::transmute(
-                GetProcAddress(dll, b"WinHttpQueryHeaders\0".as_ptr())
+                GetProcAddress(dll, c"WinHttpQueryHeaders".as_ptr().cast())
                     .ok_or(err::ERR_LIBRARY_LOAD)?,
             );
             let read_data: WinHttpReadDataFn = core::mem::transmute(
-                GetProcAddress(dll, b"WinHttpReadData\0".as_ptr()).ok_or(err::ERR_LIBRARY_LOAD)?,
+                GetProcAddress(dll, c"WinHttpReadData".as_ptr().cast()).ok_or(err::ERR_LIBRARY_LOAD)?,
             );
             let close: WinHttpCloseHandleFn = core::mem::transmute(
-                GetProcAddress(dll, b"WinHttpCloseHandle\0".as_ptr())
+                GetProcAddress(dll, c"WinHttpCloseHandle".as_ptr().cast())
                     .ok_or(err::ERR_LIBRARY_LOAD)?,
             );
 

@@ -239,7 +239,7 @@ impl ShortcutAction {
             (Language::Vi, Self::Undo) => "Hoàn tác",
             (Language::Vi, Self::Redo) => "Làm lại",
             (Language::Vi, Self::ColorPicker) => "Bảng chọn màu",
-            (Language::Vi, Self::RemoveBg) => "Tách nền (AI / V2)",
+            (Language::Vi, Self::RemoveBg) => "Tách nền",
             (Language::Vi, Self::ToolPencil) => "Công cụ: Bút chì",
             (Language::Vi, Self::ToolLine) => "Công cụ: Đường thẳng",
             (Language::Vi, Self::ToolArrow) => "Công cụ: Mũi tên",
@@ -260,10 +260,53 @@ impl ShortcutAction {
     }
 }
 
-/// Complete customizable shortcut map persisted in `rustshot.ini`.
+/// Inline fixed-capacity UTF-8/ASCII shortcut string (0 heap allocations per shortcut).
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct InlineShortcut {
+    buf: [u8; 24],
+    len: u8,
+}
+
+impl InlineShortcut {
+    #[inline]
+    fn from_str(s: &str) -> Self {
+        let mut out = Self {
+            buf: [0u8; 24],
+            len: 0,
+        };
+        out.set(s);
+        out
+    }
+
+    #[inline]
+    fn set(&mut self, s: &str) {
+        let bytes = s.as_bytes();
+        let mut n = bytes.len().min(self.buf.len());
+        while n > 0 && !s.is_char_boundary(n) {
+            n -= 1;
+        }
+        self.buf[..n].copy_from_slice(&bytes[..n]);
+        self.len = n as u8;
+    }
+
+    #[inline]
+    fn as_str(&self) -> &str {
+        core::str::from_utf8(&self.buf[..self.len as usize]).unwrap_or("")
+    }
+}
+
+impl core::fmt::Debug for InlineShortcut {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Complete customizable shortcut map persisted in `rustshot.ini` (zero heap allocations,
+/// O(1) pre-parsed key lookup on every keydown).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ShortcutMap {
-    bindings: [String; ShortcutAction::COUNT],
+    bindings: [InlineShortcut; ShortcutAction::COUNT],
+    parsed: [Option<(KeyCode, Modifiers)>; ShortcutAction::COUNT],
 }
 
 impl Default for ShortcutMap {
@@ -275,21 +318,22 @@ impl Default for ShortcutMap {
 impl ShortcutMap {
     #[must_use]
     pub fn new() -> Self {
-        Self {
-            bindings: core::array::from_fn(|i| String::from(ShortcutAction::ALL[i].default_binding())),
-        }
+        let bindings =
+            core::array::from_fn(|i| InlineShortcut::from_str(ShortcutAction::ALL[i].default_binding()));
+        let parsed = core::array::from_fn(|i| parse_key_combo(bindings[i].as_str()));
+        Self { bindings, parsed }
     }
 
     #[inline]
     #[must_use]
     pub fn get(&self, action: ShortcutAction) -> &str {
-        &self.bindings[action as usize]
+        self.bindings[action as usize].as_str()
     }
 
     pub fn set(&mut self, action: ShortcutAction, binding: &str) {
-        let slot = &mut self.bindings[action as usize];
-        slot.clear();
-        slot.push_str(binding);
+        let idx = action as usize;
+        self.bindings[idx].set(binding);
+        self.parsed[idx] = parse_key_combo(self.bindings[idx].as_str());
     }
 
     pub fn reset_defaults(&mut self) {
@@ -309,10 +353,11 @@ impl ShortcutMap {
         false
     }
 
-    /// Returns `true` if `(key, mods)` matches the configured binding for `action`.
+    /// Returns `true` if `(key, mods)` matches the configured binding for `action` (O(1) cached).
+    #[inline]
     #[must_use]
     pub fn matches(&self, action: ShortcutAction, key: KeyCode, mods: Modifiers) -> bool {
-        let Some((want_key, want_mods)) = parse_key_combo(self.get(action)) else {
+        let Some((want_key, want_mods)) = self.parsed[action as usize] else {
             return false;
         };
         want_key == key && want_mods.ctrl == mods.ctrl && want_mods.shift == mods.shift
@@ -809,7 +854,7 @@ mod tests {
         let (w, h) = ShortcutDialogState::physical_size(1.0);
         let mut buf = vec![0u32; (w * h) as usize];
         render_shortcuts_window(&mut buf, w, h, &st, 1.0);
-        assert!(buf.iter().any(|&p| p == theme::ACCENT_ORANGE));
+        assert!(buf.contains(&theme::ACCENT_ORANGE));
     }
 }
 

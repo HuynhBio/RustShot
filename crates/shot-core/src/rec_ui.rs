@@ -383,7 +383,7 @@ impl LiveDrawState {
             // 1. Check grab handles on currently selected annotation.
             if let Some(sel_idx) = self.selected_ann {
                 if let Some(ann) = self.store.get(sel_idx).copied() {
-                    if ann.kind == ToolKind::Pencil {
+                    if ann.kind.is_freehand() {
                         let tb = self
                             .store
                             .pencil_tight_bounds(ann.extra_id)
@@ -463,13 +463,14 @@ impl LiveDrawState {
         self.selected_ann = None;
         self.rotate_origin = None;
         match self.tool {
-            ToolKind::Pencil => {
+            ToolKind::Pencil | ToolKind::Marker => {
+                let tool = self.tool;
                 self.drawing = true;
                 self.drag = LiveDragMode::Drawing;
                 let pid = self.store.begin_pencil_stroke(p);
                 self.active_pencil_id = Some(pid);
                 self.store.push(Annotation {
-                    kind: ToolKind::Pencil,
+                    kind: tool,
                     color: self.color(),
                     thickness: self.thickness.max(2),
                     p1: p,
@@ -569,9 +570,9 @@ impl LiveDrawState {
         let need_new = self
             .rotate_origin
             .as_ref()
-            .map_or(true, |o| o.idx != sel_idx);
+            .is_none_or(|o| o.idx != sel_idx);
         if need_new {
-            let tb = if old_ann.kind == ToolKind::Pencil {
+            let tb = if old_ann.kind.is_freehand() {
                 self.store
                     .pencil_tight_bounds(old_ann.extra_id)
                     .unwrap_or_else(|| self.store.bounds(&old_ann))
@@ -580,7 +581,7 @@ impl LiveDrawState {
             };
             let cx = tb.x as f32 + (tb.w as f32 - 1.0) * 0.5;
             let cy = tb.y as f32 + (tb.h as f32 - 1.0) * 0.5;
-            let pencil_pts = if old_ann.kind == ToolKind::Pencil {
+            let pencil_pts = if old_ann.kind.is_freehand() {
                 self.store.pencil_points(old_ann.extra_id).to_vec()
             } else {
                 Vec::new()
@@ -757,6 +758,9 @@ impl LiveDrawState {
             LiveDragMode::Drawing => {
                 if let Some(pid) = self.active_pencil_id {
                     self.store.append_pencil_point(pid, p);
+                    if let Some(last) = self.store.last_active_mut() {
+                        last.p2 = p;
+                    }
                 } else if let Some(last) = self.store.last_active_mut() {
                     last.p2 = p;
                 }
@@ -929,8 +933,8 @@ impl LiveDrawState {
         // Draw selection outline + grab handles for the currently selected annotation (screen-only).
         if let Some(sel_idx) = self.selected_ann {
             if let Some(ann) = self.store.get(sel_idx) {
-                let is_box = ann.kind == ToolKind::Pencil || live_is_box_shape(ann.kind);
-                let box_r = if ann.kind == ToolKind::Pencil {
+                let is_box = ann.kind.is_freehand() || live_is_box_shape(ann.kind);
+                let box_r = if ann.kind.is_freehand() {
                     self.store
                         .pencil_tight_bounds(ann.extra_id)
                         .unwrap_or_else(|| self.store.bounds(ann))
@@ -1029,17 +1033,8 @@ pub fn bgra_to_nv12(bgra: &[u32], w: usize, h: usize, nv12: &mut [u8]) {
 
     let (y_plane, uv_plane) = nv12.split_at_mut(y_plane_len);
 
-    // 1. Luma (Y) plane: Y = ((66*R + 129*G + 25*B + 128) >> 8) + 16
-    for i in 0..y_plane_len {
-        let px = bgra[i];
-        let b = (px & 0xFF) as i32;
-        let g = ((px >> 8) & 0xFF) as i32;
-        let r = ((px >> 16) & 0xFF) as i32;
-        let y = ((66 * r + 129 * g + 25 * b + 128) >> 8) + 16;
-        y_plane[i] = y.clamp(16, 235) as u8;
-    }
-
-    // 2. Chroma (interleaved UV) plane subsampled 2×2.
+    // Single-pass 2-row fused conversion: each 2×2 BGRA block is read from RAM once
+    // to emit all 4 luma (Y) samples and 1 interleaved (U, V) pair (cuts memory traffic by 50%).
     let half_h = h / 2;
     let half_w = w / 2;
     for cy in 0..half_h {
@@ -1053,17 +1048,29 @@ pub fn bgra_to_nv12(bgra: &[u32], w: usize, h: usize, nv12: &mut [u8]) {
             let p2 = bgra[r1 + x0];
             let p3 = bgra[r1 + x0 + 1];
 
-            let b = (((p0 & 0xFF) + (p1 & 0xFF) + (p2 & 0xFF) + (p3 & 0xFF)) >> 2) as i32;
-            let g = ((((p0 >> 8) & 0xFF)
-                + ((p1 >> 8) & 0xFF)
-                + ((p2 >> 8) & 0xFF)
-                + ((p3 >> 8) & 0xFF))
-                >> 2) as i32;
-            let r = ((((p0 >> 16) & 0xFF)
-                + ((p1 >> 16) & 0xFF)
-                + ((p2 >> 16) & 0xFF)
-                + ((p3 >> 16) & 0xFF))
-                >> 2) as i32;
+            let b0 = (p0 & 0xFF) as i32;
+            let g0 = ((p0 >> 8) & 0xFF) as i32;
+            let r0c = ((p0 >> 16) & 0xFF) as i32;
+            y_plane[r0 + x0] = (((66 * r0c + 129 * g0 + 25 * b0 + 128) >> 8) + 16).clamp(16, 235) as u8;
+
+            let b1 = (p1 & 0xFF) as i32;
+            let g1 = ((p1 >> 8) & 0xFF) as i32;
+            let r1c = ((p1 >> 16) & 0xFF) as i32;
+            y_plane[r0 + x0 + 1] = (((66 * r1c + 129 * g1 + 25 * b1 + 128) >> 8) + 16).clamp(16, 235) as u8;
+
+            let b2 = (p2 & 0xFF) as i32;
+            let g2 = ((p2 >> 8) & 0xFF) as i32;
+            let r2c = ((p2 >> 16) & 0xFF) as i32;
+            y_plane[r1 + x0] = (((66 * r2c + 129 * g2 + 25 * b2 + 128) >> 8) + 16).clamp(16, 235) as u8;
+
+            let b3 = (p3 & 0xFF) as i32;
+            let g3 = ((p3 >> 8) & 0xFF) as i32;
+            let r3c = ((p3 >> 16) & 0xFF) as i32;
+            y_plane[r1 + x0 + 1] = (((66 * r3c + 129 * g3 + 25 * b3 + 128) >> 8) + 16).clamp(16, 235) as u8;
+
+            let b = (b0 + b1 + b2 + b3) >> 2;
+            let g = (g0 + g1 + g2 + g3) >> 2;
+            let r = (r0c + r1c + r2c + r3c) >> 2;
 
             let u = ((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128;
             let v = ((112 * r - 94 * g - 18 * b + 128) >> 8) + 128;
@@ -1625,7 +1632,7 @@ impl RecordSessionState {
         if self.live_draw.enabled {
             let dy = self.draw_row_y() as i32;
             // Row A (`dy + 2..dy + 24`): 13 tool icons (`Select` + 12 draw tools, `x = 9 + i * 24`, width `22`).
-            if y >= dy + 1 && y < dy + 25 {
+            if y > dy && y < dy + 25 {
                 let rel = x - 9;
                 if rel >= 0 {
                     let idx = rel / 24;
@@ -2288,7 +2295,7 @@ mod tests {
         assert_ne!(checkerboard, before);
         let mut fx_buf = vec![0u32; (REC_BAR_W as usize) * (REC_BAR_MAX_H as usize)];
         render_rec_bar(&mut fx_buf, &fx_st);
-        assert!(fx_buf.iter().any(|&p| p == COL_REC_RED));
+        assert!(fx_buf.contains(&COL_REC_RED));
 
         // Verify saturating PCM mixer & A/V sync PTS drift resync.
         let mut a = [30_000i16, -30_000];
@@ -2310,7 +2317,7 @@ mod tests {
 
         let mut buf = vec![0u32; (REC_BAR_W as usize) * (REC_BAR_H as usize)];
         render_rec_bar(&mut buf, &st);
-        assert!(buf.iter().any(|&p| p == COL_REC_RED));
+        assert!(buf.contains(&COL_REC_RED));
     }
 
     #[test]

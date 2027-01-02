@@ -4,7 +4,7 @@
 
 use alloc::string::String;
 
-use crate::ai::{AiProfile, BgEnginePref, OcrEnginePref};
+use crate::ai::{BgEnginePref, OcrEnginePref};
 use crate::ini::{AppConfig, DefaultCaptureMode, Language};
 use crate::raster::{
     blend_pixel, draw_capsule_aa, draw_circle_fill_aa, draw_circle_ring_aa,
@@ -58,7 +58,6 @@ pub enum SettingsHit {
     SaveDir,
     Hotkey(HotkeySlot),
     AiEnabled,
-    AiProfile,
     AiBgEngine,
     AiOcrEngine,
     Cancel,
@@ -143,7 +142,7 @@ impl SettingsBarState {
         let lx = (px as f32) / s;
         let ly = (py as f32) / s;
 
-        let list: &[(SettingsHit, (f32, f32, f32, f32))] = match variant {
+        let list: &[ControlRect] = match variant {
             BarVariant::FullSettings => &CONTROL_RECTS,
             BarVariant::CompactMode => &COMPACT_CONTROL_RECTS,
         };
@@ -264,11 +263,6 @@ impl SettingsBarState {
                 cfg.ai.enabled = !cfg.ai.enabled;
                 None
             }
-            SettingsHit::AiProfile => {
-                self.listening = None;
-                cfg.ai.profile = cfg.ai.profile.cycle();
-                None
-            }
             SettingsHit::AiBgEngine => {
                 self.listening = None;
                 cfg.ai.bg_engine = cfg.ai.bg_engine.cycle();
@@ -348,9 +342,9 @@ impl SettingsBarState {
         s
     }
 
-    /// Returns the text labels (Row 1 + Row 2 AI toggle & config pills) in physical pixels.
+    /// Returns the text labels (Row 1 + Row 2 AI OCR & background removal pills) in physical pixels.
     #[must_use]
-    pub fn text_labels<'a>(&self, cfg: &'a AppConfig, dpi_scale: f32) -> [SettingsLabel<'a>; 11] {
+    pub fn text_labels<'a>(&self, cfg: &'a AppConfig, dpi_scale: f32) -> [SettingsLabel<'a>; 10] {
         let s = dpi_scale.clamp(1.0, 4.0);
         let to_rect = |x: f32, y: f32, w: f32, h: f32| {
             Rect::new(
@@ -428,23 +422,14 @@ impl SettingsBarState {
                 empty,
                 empty,
                 empty,
-                empty,
             ];
         }
 
         let ai_toggle_lbl = match (cfg.language, cfg.ai.enabled) {
-            (Language::Vi, true) => "AI: BẬT",
-            (Language::Vi, false) => "AI: TẮT",
-            (Language::En, true) => "AI: ON",
-            (Language::En, false) => "AI: OFF",
-        };
-        let ai_profile_lbl = match (cfg.language, cfg.ai.profile) {
-            (Language::Vi, AiProfile::Lite) => "Gói AI: Siêu nhẹ (Lite)",
-            (Language::Vi, AiProfile::Standard) => "Gói AI: Tiêu chuẩn (Std)",
-            (Language::Vi, AiProfile::Multilingual) => "Gói AI: Đa ngôn ngữ (CJK)",
-            (Language::En, AiProfile::Lite) => "AI Pack: Lite (<20MB)",
-            (Language::En, AiProfile::Standard) => "AI Pack: Standard",
-            (Language::En, AiProfile::Multilingual) => "AI Pack: Multilingual",
+            (Language::Vi, true) => "AI OCR: BẬT",
+            (Language::Vi, false) => "AI OCR: TẮT",
+            (Language::En, true) => "AI OCR: ON",
+            (Language::En, false) => "AI OCR: OFF",
         };
         let ai_bg_lbl = match (cfg.language, cfg.ai.bg_engine) {
             (Language::Vi, BgEnginePref::RgbSoftThreshold) => "Tách nền: RGB Ngưỡng mềm",
@@ -520,7 +505,7 @@ impl SettingsBarState {
                 centered: true,
             },
             SettingsLabel {
-                rect: to_rect(57.0, 52.0, 114.0, 30.0),
+                rect: to_rect(57.0, 52.0, 136.0, 30.0),
                 text: ai_toggle_lbl,
                 color: if cfg.ai.enabled {
                     theme::ACCENT_ORANGE
@@ -533,24 +518,9 @@ impl SettingsBarState {
                 centered: true,
             },
             SettingsLabel {
-                rect: to_rect(181.0, 52.0, 236.0, 30.0),
-                text: ai_profile_lbl,
-                color: if !cfg.ai.enabled {
-                    COL_ICON_MUTED
-                } else if self.hovered == Some(SettingsHit::AiProfile) {
-                    theme::WHITE
-                } else {
-                    theme::ACCENT_ORANGE
-                },
-                bold: false,
-                centered: true,
-            },
-            SettingsLabel {
-                rect: to_rect(427.0, 52.0, 238.0, 30.0),
+                rect: to_rect(205.0, 52.0, 348.0, 30.0),
                 text: ai_bg_lbl,
-                color: if !cfg.ai.enabled {
-                    COL_ICON_MUTED
-                } else if self.hovered == Some(SettingsHit::AiBgEngine) {
+                color: if self.hovered == Some(SettingsHit::AiBgEngine) {
                     theme::WHITE
                 } else {
                     theme::ICON_DEFAULT
@@ -559,7 +529,7 @@ impl SettingsBarState {
                 centered: true,
             },
             SettingsLabel {
-                rect: to_rect(675.0, 52.0, 238.0, 30.0),
+                rect: to_rect(565.0, 52.0, 348.0, 30.0),
                 text: ai_ocr_lbl,
                 color: if !cfg.ai.enabled {
                     COL_ICON_MUTED
@@ -577,21 +547,23 @@ impl SettingsBarState {
 
 /// Returns the last path segment of `save_dir` (e.g. `"Captures"`), or `"Default"` / `"Mặc định"`.
 fn short_dir_label(path: &str, lang: Language) -> &str {
-    let trimmed = path.trim_end_matches(|c| c == '\\' || c == '/');
+    let trimmed = path.trim_end_matches(['\\', '/']);
     if trimmed.is_empty() {
         return match lang {
             Language::En => "Default",
             Language::Vi => "Mặc định",
         };
     }
-    match trimmed.rfind(|c| c == '\\' || c == '/') {
+    match trimmed.rfind(['\\', '/']) {
         Some(idx) if idx + 1 < trimmed.len() => &trimmed[idx + 1..],
         _ => trimmed,
     }
 }
 
+type ControlRect = (SettingsHit, (f32, f32, f32, f32));
+
 // Logical control rectangles `(x, y, w, h)` at `dpi_scale = 1.0`.
-const CONTROL_RECTS: [(SettingsHit, (f32, f32, f32, f32)); 14] = [
+const CONTROL_RECTS: [ControlRect; 13] = [
     (SettingsHit::ModeRegion, (59.0, 12.0, 30.0, 28.0)),
     (SettingsHit::ModeFullscreen, (91.0, 12.0, 30.0, 28.0)),
     (SettingsHit::ModeWindow, (123.0, 12.0, 30.0, 28.0)),
@@ -602,14 +574,13 @@ const CONTROL_RECTS: [(SettingsHit, (f32, f32, f32, f32)); 14] = [
     (SettingsHit::Hotkey(HotkeySlot::Window), (632.0, 10.0, 124.0, 32.0)),
     (SettingsHit::Cancel, (777.0, 10.0, 66.0, 32.0)),
     (SettingsHit::Save, (851.0, 10.0, 62.0, 32.0)),
-    (SettingsHit::AiEnabled, (57.0, 52.0, 114.0, 30.0)),
-    (SettingsHit::AiProfile, (181.0, 52.0, 236.0, 30.0)),
-    (SettingsHit::AiBgEngine, (427.0, 52.0, 238.0, 30.0)),
-    (SettingsHit::AiOcrEngine, (675.0, 52.0, 238.0, 30.0)),
+    (SettingsHit::AiEnabled, (57.0, 52.0, 136.0, 30.0)),
+    (SettingsHit::AiBgEngine, (205.0, 52.0, 348.0, 30.0)),
+    (SettingsHit::AiOcrEngine, (565.0, 52.0, 348.0, 30.0)),
 ];
 
 // Compact 3-group Mode Bar rectangles (`326×52` logical px, `theme-gui.md`).
-const COMPACT_CONTROL_RECTS: [(SettingsHit, (f32, f32, f32, f32)); 5] = [
+const COMPACT_CONTROL_RECTS: [ControlRect; 5] = [
     (SettingsHit::ModeRegion, (67.0, 12.0, 30.0, 28.0)),
     (SettingsHit::ModeFullscreen, (99.0, 12.0, 30.0, 28.0)),
     (SettingsHit::ModeWindow, (131.0, 12.0, 30.0, 28.0)),
@@ -837,10 +808,9 @@ pub fn render_settings_bar(
             }
         }
         for &(hit, rx, rw) in &[
-            (SettingsHit::AiEnabled, 57.0f32, 114.0f32),
-            (SettingsHit::AiProfile, 181.0, 236.0),
-            (SettingsHit::AiBgEngine, 427.0, 238.0),
-            (SettingsHit::AiOcrEngine, 675.0, 238.0),
+            (SettingsHit::AiEnabled, 57.0f32, 136.0f32),
+            (SettingsHit::AiBgEngine, 205.0, 348.0),
+            (SettingsHit::AiOcrEngine, 565.0, 348.0),
         ] {
             let is_hover = state.hovered == Some(hit);
             let is_toggle_on = hit == SettingsHit::AiEnabled && cfg.ai.enabled;
@@ -851,7 +821,7 @@ pub fn render_settings_bar(
             } else {
                 COL_PILL_BG
             };
-            let border = if is_toggle_on || (hit == SettingsHit::AiProfile && cfg.ai.enabled) {
+            let border = if is_toggle_on {
                 theme::ACCENT_ORANGE
             } else {
                 COL_BAR_BORDER
@@ -1124,12 +1094,14 @@ mod tests {
         assert_eq!(st.handle_escape(), None);
         assert_eq!(st.listening, None);
 
-        // Click AI toggle pill on Row 2 -> enables AI; click AI Profile pill -> cycles profile
+        // Click AI OCR toggle pill on Row 2 -> enables AI; click BG pill -> cycles non-AI algo
         assert!(!cfg.ai.enabled);
         st.handle_click(&mut cfg, 100, 66, 1.0);
         assert!(cfg.ai.enabled);
-        st.handle_click(&mut cfg, 240, 66, 1.0);
-        assert_eq!(cfg.ai.profile, AiProfile::Multilingual);
+        st.handle_click(&mut cfg, 300, 66, 1.0);
+        assert_eq!(cfg.ai.bg_engine, BgEnginePref::CbCrChromaKey);
+        st.handle_click(&mut cfg, 700, 66, 1.0);
+        assert_eq!(cfg.ai.ocr_engine, OcrEnginePref::ViEn);
 
         // Click Save -> returns Save outcome
         assert_eq!(

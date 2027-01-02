@@ -179,7 +179,7 @@ impl OrtLibHandle {
         #[cfg(windows)]
         {
             use windows_sys::Win32::System::LibraryLoader::GetProcAddress;
-            let sym = GetProcAddress(self.module, b"OrtGetApiBase\0".as_ptr());
+            let sym = GetProcAddress(self.module, c"OrtGetApiBase".as_ptr().cast());
             let Some(f) = sym else {
                 return Err(err::ERR_LIBRARY_LOAD);
             };
@@ -276,7 +276,7 @@ impl OrtSessionRunner {
                 api,
                 create_env(
                     ORT_LOGGING_LEVEL_ERROR,
-                    b"RustShot\0".as_ptr().cast::<c_char>(),
+                    c"RustShot".as_ptr(),
                     &mut env,
                 ),
             )?;

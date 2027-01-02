@@ -46,9 +46,9 @@ pub fn apply_pixelate_band(scratch: &mut [u32], band: Rect, region: Rect, block_
                 }
             }
 
-            if count > 0 {
+            if let Some(avg_r) = sum_r.checked_div(count) {
                 let avg = 0xFF00_0000
-                    | ((sum_r / count) << 16)
+                    | (avg_r << 16)
                     | ((sum_g / count) << 8)
                     | (sum_b / count);
                 for y in y_start..y_end {
@@ -83,6 +83,9 @@ pub fn apply_box_blur_band(scratch: &mut [u32], band: Rect, region: Rect, radius
     let max_tmp_rows = (SCRATCH_BUF_PIXELS / vw.max(1)).max(2 * r + 1).min(vh);
     let out_step = max_tmp_rows.saturating_sub(2 * r).max(1);
     let mut tmp = vec![0u32; vw * max_tmp_rows];
+    let mut col_r = vec![0u32; vw];
+    let mut col_g = vec![0u32; vw];
+    let mut col_b = vec![0u32; vw];
 
     let mut y_out = 0usize;
     while y_out < vh {
@@ -91,47 +94,89 @@ pub fn apply_box_blur_band(scratch: &mut [u32], band: Rect, region: Rect, radius
         let src_y1 = (out_end + r).min(vh);
         let tmp_h = src_y1 - src_y0;
 
-        // Pass 1: Horizontal blur for rows `src_y0..src_y1` into `tmp`.
+        // Pass 1: O(W * H) horizontal sliding-window blur for rows `src_y0..src_y1` into `tmp`.
+        let init_x1 = r.min(vw - 1);
         for ty in 0..tmp_h {
             let sy = src_y0 + ty;
             let src_row = (off_y + sy) * stride + off_x;
             let dst_row = ty * vw;
+            let mut sr = 0u32;
+            let mut sg = 0u32;
+            let mut sb = 0u32;
+            for sx in 0..=init_x1 {
+                let px = scratch[src_row + sx];
+                sb += px & 0xFF;
+                sg += (px >> 8) & 0xFF;
+                sr += (px >> 16) & 0xFF;
+            }
+            let mut count = (init_x1 + 1) as u32;
             for x in 0..vw {
-                let x0 = x.saturating_sub(r);
-                let x1 = (x + r).min(vw - 1);
-                let count = (x1 - x0 + 1) as u32;
-                let mut sr = 0u32;
-                let mut sg = 0u32;
-                let mut sb = 0u32;
-                for sx in x0..=x1 {
-                    let px = scratch[src_row + sx];
+                tmp[dst_row + x] =
+                    0xFF00_0000 | ((sr / count) << 16) | ((sg / count) << 8) | (sb / count);
+                let add_x = x + 1 + r;
+                if add_x < vw {
+                    let px = scratch[src_row + add_x];
                     sb += px & 0xFF;
                     sg += (px >> 8) & 0xFF;
                     sr += (px >> 16) & 0xFF;
+                    count += 1;
                 }
-                tmp[dst_row + x] =
-                    0xFF00_0000 | ((sr / count) << 16) | ((sg / count) << 8) | (sb / count);
+                if x >= r {
+                    let px = scratch[src_row + (x - r)];
+                    sb -= px & 0xFF;
+                    sg -= (px >> 8) & 0xFF;
+                    sr -= (px >> 16) & 0xFF;
+                    count -= 1;
+                }
             }
         }
 
-        // Pass 2: Vertical blur for `y_out..out_end` reading from `tmp` back into `scratch`.
+        // Pass 2: O(W * H) row-major vertical sliding-window blur from `tmp` back into `scratch`.
+        col_r.fill(0);
+        col_g.fill(0);
+        col_b.fill(0);
+        let init_y0 = y_out.saturating_sub(r) - src_y0;
+        let init_y1 = (y_out + r).min(vh - 1) - src_y0;
+        for ty in init_y0..=init_y1 {
+            let t_row = ty * vw;
+            for x in 0..vw {
+                let px = tmp[t_row + x];
+                col_b[x] += px & 0xFF;
+                col_g[x] += (px >> 8) & 0xFF;
+                col_r[x] += (px >> 16) & 0xFF;
+            }
+        }
+        let mut count = (init_y1 - init_y0 + 1) as u32;
         for y in y_out..out_end {
-            let y0 = y.saturating_sub(r) - src_y0;
-            let y1 = (y + r).min(vh - 1) - src_y0;
-            let count = (y1 - y0 + 1) as u32;
             let dst_row = (off_y + y) * stride + off_x;
             for x in 0..vw {
-                let mut sr = 0u32;
-                let mut sg = 0u32;
-                let mut sb = 0u32;
-                for ty in y0..=y1 {
-                    let px = tmp[ty * vw + x];
-                    sb += px & 0xFF;
-                    sg += (px >> 8) & 0xFF;
-                    sr += (px >> 16) & 0xFF;
+                scratch[dst_row + x] = 0xFF00_0000
+                    | ((col_r[x] / count) << 16)
+                    | ((col_g[x] / count) << 8)
+                    | (col_b[x] / count);
+            }
+            if y + 1 < out_end {
+                let add_y = y + 1 + r;
+                if add_y < vh {
+                    let t_row = (add_y - src_y0) * vw;
+                    for x in 0..vw {
+                        let px = tmp[t_row + x];
+                        col_b[x] += px & 0xFF;
+                        col_g[x] += (px >> 8) & 0xFF;
+                        col_r[x] += (px >> 16) & 0xFF;
+                    }
+                    count += 1;
                 }
-                scratch[dst_row + x] =
-                    0xFF00_0000 | ((sr / count) << 16) | ((sg / count) << 8) | (sb / count);
+                if y >= r {
+                    let t_row = (y - r - src_y0) * vw;
+                    for x in 0..vw {
+                        let px = tmp[t_row + x];
+                        col_b[x] -= px & 0xFF;
+                        col_g[x] -= (px >> 8) & 0xFF;
+                        col_r[x] -= (px >> 16) & 0xFF;
+                    }
+                    count -= 1;
+                }
             }
         }
 
@@ -301,7 +346,7 @@ pub fn detect_window_rects(img: &RawImage) -> Vec<Rect> {
     // Deduplicate parallel edges by sharpness * length so crisp 1px window borders always
     // beat softer outer drop-shadow rings.
     let dedup_segs = |segs: &mut Vec<Seg>| {
-        segs.sort_unstable_by(|a, b| b.score().cmp(&a.score()));
+        segs.sort_unstable_by_key(|a| core::cmp::Reverse(a.score()));
         let mut kept: Vec<Seg> = Vec::with_capacity(64);
         for s in segs.iter().copied() {
             let dup = kept.iter().any(|k| {
@@ -753,8 +798,8 @@ impl HarmonicBgGrid {
 
         for i in 0..256 {
             let c = cnt[i] as u64;
-            if c > 0 {
-                r[i] = ((sum_r[i] + c / 2) / c) as i32;
+            if let Some(rv) = (sum_r[i] + c / 2).checked_div(c) {
+                r[i] = rv as i32;
                 g[i] = ((sum_g[i] + c / 2) / c) as i32;
                 b[i] = ((sum_b[i] + c / 2) / c) as i32;
                 pinned[i] = true;
@@ -1188,14 +1233,14 @@ fn analyze_border_bg(img: &RawImage, vis: Rect, tol: u32) -> BorderBgModel {
                     sw += wt;
                 }
             }
-            if sw == 0 {
-                (255, 255, 255)
-            } else {
+            if let Some(rv) = (sr + sw / 2).checked_div(sw) {
                 (
-                    ((sr + sw / 2) / sw) as u8,
+                    rv as u8,
                     ((sg + sw / 2) / sw) as u8,
                     ((sb + sw / 2) / sw) as u8,
                 )
+            } else {
+                (255, 255, 255)
             }
         };
 
@@ -2843,7 +2888,7 @@ mod tests {
         // naturally containing the underlying gradient background.
         for y in 20..36 {
             for x in 20..36 {
-                let on_stroke = x < 24 || x >= 32 || y < 24 || y >= 32;
+                let on_stroke = !(24..32).contains(&x) || !(24..32).contains(&y);
                 if on_stroke {
                     px[(y * w + x) as usize] = 0xFF12_1820;
                 }
@@ -3133,7 +3178,7 @@ mod tests {
             32,
             NonAiBgAlgo::RgbSoftThreshold,
         );
-        assert_eq!(mask.alpha[1 * w + 1], 0, "outer white bg must be transparent");
+        assert_eq!(mask.alpha[w + 1], 0, "outer white bg must be transparent");
         assert_eq!(mask.alpha[12 * w + 12], 0, "inner white hole must be transparent");
         assert_eq!(mask.alpha[7 * w + 7], 255, "solid ring pixel must be opaque");
         let aa = mask.alpha[12 * w + 4];

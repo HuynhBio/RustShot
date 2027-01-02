@@ -8,7 +8,6 @@
 //! 5. Click Sound (pure integer synthesized 48 kHz PCM WAV click)
 //! 6. Magnifier (hold `Ctrl` to 2× zoom around cursor, release `Ctrl` to aim & click)
 
-use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::raster::{
@@ -142,6 +141,11 @@ pub struct MouseFxRuntime {
     pub buttons_down: u8,
     pub ctrl_held: bool,
     pub ripples: [Option<ClickRipple>; MAX_RIPPLES],
+    /// Cached 44×44 large-cursor bitmap `(shape, color)` so SDF rasterization runs once on change.
+    cursor_cache_key: Option<(CursorShape, u32)>,
+    cursor_cache: Vec<u32>,
+    /// Reusable 136×136 magnifier lens scratch buffer (0 heap allocations per frame).
+    lens_scratch: Vec<u32>,
 }
 
 impl MouseFxRuntime {
@@ -154,6 +158,9 @@ impl MouseFxRuntime {
             buttons_down: 0,
             ctrl_held: false,
             ripples: [None; MAX_RIPPLES],
+            cursor_cache_key: None,
+            cursor_cache: Vec::new(),
+            lens_scratch: Vec::new(),
         }
     }
 
@@ -394,8 +401,8 @@ pub fn render_magnifier_standalone(
                 // Subtle center crosshair (`1px` orange ticks around center).
                 let adx = dx.abs();
                 let ady = dy.abs();
-                if (adx <= 0.7 && ady >= 3.0 && ady <= 10.0)
-                    || (ady <= 0.7 && adx >= 3.0 && adx <= 10.0)
+                if (adx <= 0.7 && (3.0..=10.0).contains(&ady))
+                    || (ady <= 0.7 && (3.0..=10.0).contains(&adx))
                 {
                     px = blend_pixel(px, 0xCCEA_580C);
                 }
@@ -426,7 +433,7 @@ pub fn render_mouse_effects_on_frame(
     origin_x: i32,
     origin_y: i32,
     cfg: &MouseFxConfig,
-    rt: &MouseFxRuntime,
+    rt: &mut MouseFxRuntime,
     now_us: u64,
     draw_large_cursor_in_video: bool,
 ) {
@@ -442,8 +449,11 @@ pub fn render_mouse_effects_on_frame(
     if cfg.magnifier && rt.ctrl_held && rt.cursor_valid && lx >= 0 && ly >= 0 && lx < w as i32 && ly < h as i32 {
         let lens_d: u32 = 136;
         let lens_r = (lens_d / 2) as i32;
-        let mut lens = vec![0u32; (lens_d as usize) * (lens_d as usize)];
-        render_magnifier_standalone(pixels, w, h, lx, ly, &mut lens, lens_d);
+        let need = (lens_d as usize) * (lens_d as usize);
+        if rt.lens_scratch.len() < need {
+            rt.lens_scratch.resize(need, 0);
+        }
+        render_magnifier_standalone(pixels, w, h, lx, ly, &mut rt.lens_scratch[..need], lens_d);
         let dst_x0 = lx - lens_r;
         let dst_y0 = ly - lens_r;
         for gy in 0..lens_d as i32 {
@@ -458,7 +468,7 @@ pub fn render_mouse_effects_on_frame(
                 if px_i < 0 || px_i >= w as i32 {
                     continue;
                 }
-                let src = lens[src_row + gx as usize];
+                let src = rt.lens_scratch[src_row + gx as usize];
                 if (src >> 24) != 0 {
                     pixels[dst_row + px_i as usize] = blend_pixel(pixels[dst_row + px_i as usize], src);
                 }
@@ -521,11 +531,16 @@ pub fn render_mouse_effects_on_frame(
         }
     }
 
-    // 4. Large Visible Cursor (composited directly into video on Linux).
+    // 4. Large Visible Cursor (cached 44×44 bitmap composited into video without per-frame SDF re-raster).
     if cfg.large_cursor && draw_large_cursor_in_video && in_bounds {
         let cur_sz = 44u32;
-        let mut cur_buf = vec![0u32; (cur_sz as usize) * (cur_sz as usize)];
-        render_large_cursor_rgba(&mut cur_buf, cur_sz, cfg.cursor_shape, cfg.cursor_color());
+        let key = (cfg.cursor_shape, cfg.cursor_color());
+        let need = (cur_sz as usize) * (cur_sz as usize);
+        if rt.cursor_cache_key != Some(key) || rt.cursor_cache.len() != need {
+            rt.cursor_cache.resize(need, 0);
+            render_large_cursor_rgba(&mut rt.cursor_cache, cur_sz, key.0, key.1);
+            rt.cursor_cache_key = Some(key);
+        }
         let (hx, hy) = cursor_hotspot(cfg.cursor_shape, cur_sz);
         let x0 = lx - hx as i32;
         let y0 = ly - hy as i32;
@@ -541,7 +556,7 @@ pub fn render_mouse_effects_on_frame(
                 if px_i < 0 || px_i >= w as i32 {
                     continue;
                 }
-                let src = cur_buf[src_row + gx as usize];
+                let src = rt.cursor_cache[src_row + gx as usize];
                 if (src >> 24) != 0 {
                     pixels[dst_row + px_i as usize] = blend_pixel(pixels[dst_row + px_i as usize], src);
                 }
@@ -818,6 +833,7 @@ fn approx_sqrt(x: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::vec;
 
     #[test]
     fn mouse_fx_defaults_all_off_and_tracks_ripples() {
@@ -871,7 +887,7 @@ mod tests {
 
         let mut rt = MouseFxRuntime::new();
         rt.update(160, 120, MOUSE_BTN_LEFT, true, 1_000_000);
-        render_mouse_effects_on_frame(&mut frame, w, h, 0, 0, &cfg, &rt, 1_050_000, true);
+        render_mouse_effects_on_frame(&mut frame, w, h, 0, 0, &cfg, &mut rt, 1_050_000, true);
         assert_ne!(frame, baseline);
 
         // Premultiplied live overlay must preserve valid premul invariant (R,G,B <= A) everywhere.

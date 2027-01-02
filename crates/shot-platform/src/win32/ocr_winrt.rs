@@ -73,6 +73,7 @@ struct WinRtApi {
 impl Drop for WinRtApi {
     fn drop(&mut self) {
         if !self.module.is_null() {
+            // SAFETY: `self.module` was returned by `LoadLibraryA` and is freed once on drop.
             unsafe {
                 FreeLibrary(self.module);
             }
@@ -82,7 +83,7 @@ impl Drop for WinRtApi {
 
 impl WinRtApi {
     unsafe fn load() -> Result<Self, i32> {
-        let module = LoadLibraryA(b"combase.dll\0".as_ptr());
+        let module = LoadLibraryA(c"combase.dll".as_ptr().cast());
         if module.is_null() {
             return Err(err::ERR_UNSUPPORTED);
         }
@@ -117,12 +118,12 @@ impl WinRtApi {
         };
         Ok(Self {
             module,
-            ro_init: core::mem::transmute(p_init),
-            ro_uninit: core::mem::transmute(p_uninit),
-            ro_get_factory: core::mem::transmute(p_fact),
-            win_create_str: core::mem::transmute(p_cstr),
-            win_delete_str: core::mem::transmute(p_dstr),
-            win_get_raw: core::mem::transmute(p_raw),
+            ro_init: core::mem::transmute::<*const c_void, FnRoInitialize>(p_init),
+            ro_uninit: core::mem::transmute::<*const c_void, FnRoUninitialize>(p_uninit),
+            ro_get_factory: core::mem::transmute::<*const c_void, FnRoGetActivationFactory>(p_fact),
+            win_create_str: core::mem::transmute::<*const c_void, FnWindowsCreateString>(p_cstr),
+            win_delete_str: core::mem::transmute::<*const c_void, FnWindowsDeleteString>(p_dstr),
+            win_get_raw: core::mem::transmute::<*const c_void, FnWindowsGetStringRawBuffer>(p_raw),
         })
     }
 

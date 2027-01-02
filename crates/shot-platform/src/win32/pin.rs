@@ -190,7 +190,7 @@ unsafe extern "system" fn pin_wnd_proc(
                     biClrUsed: 0,
                     biClrImportant: 0,
                 };
-                SetStretchBltMode(hdc, HALFTONE as i32);
+                SetStretchBltMode(hdc, HALFTONE);
                 SetBrushOrgEx(hdc, 0, 0, ptr::null_mut());
                 StretchDIBits(
                     hdc,

@@ -4,8 +4,8 @@
 //! and chunked `shot_core::ai::Sha256` verification before renaming `.part` files into `models/`.
 
 use shot_core::ai::{
-    sha256_to_hex, AiProfile, Sha256, DICT_OCR_MULTI, DICT_OCR_VI_EN, MODEL_OCR_DET,
-    MODEL_OCR_REC_MULTI, MODEL_OCR_REC_VI_EN,
+    sha256_to_hex, AiProfile, OcrEnginePref, Sha256, DICT_OCR_MULTI, DICT_OCR_VI_EN,
+    MODEL_OCR_DET, MODEL_OCR_REC_MULTI, MODEL_OCR_REC_VI_EN,
 };
 use shot_core::fmt_ascii::format_u64;
 use shot_core::AppConfig;
@@ -214,10 +214,15 @@ fn ensure_ort_runtime(backend: &impl PlatformBackend, install_dir: &str) -> bool
     extracted
 }
 
-/// Ensures `onnxruntime` + all models for `cfg.ai.profile` are installed (auto-downloads missing files).
-/// Called automatically when the user turns AI ON in `RustShot --setting` and saves.
+/// Ensures `onnxruntime` + the OCR models matching `cfg.ai.ocr_engine` are installed
+/// (auto-downloads missing files). Called automatically when the user turns AI OCR ON in Settings.
 pub fn ensure_ai_models_installed(backend: &impl PlatformBackend, cfg: &AppConfig) -> i32 {
-    run_ai_command(backend, AiCliAction::Install(Some(cfg.ai.profile)), cfg)
+    let profile = match cfg.ai.ocr_engine {
+        OcrEnginePref::OsNative => return 0,
+        OcrEnginePref::MultilingualCjk => AiProfile::Multilingual,
+        OcrEnginePref::Auto | OcrEnginePref::ViEn => AiProfile::Standard,
+    };
+    run_ai_command(backend, AiCliAction::Install(Some(profile)), cfg)
 }
 
 /// Executes `RustShot ai status | install [profile] | remove` and returns process exit code.
