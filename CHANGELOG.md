@@ -1,5 +1,7 @@
 # Nhật ký thay đổi (Changelog)
 
+> **Ngôn ngữ / Language:** **Tiếng Việt** | [English](CHANGELOG.en.md)
+
 Mọi thay đổi quan trọng của **RustShot** đều được ghi nhận tại tệp này theo chuẩn [Keep a Changelog](https://keepachangelog.com/vi/1.1.0/) và quy tắc đánh phiên bản [Semantic Versioning](https://semver.org/).
 
 ---

@@ -1,5 +1,7 @@
 # Danh sách đầy đủ lệnh & phím tắt của RustShot
 
+> **Ngôn ngữ / Language:** **Tiếng Việt** | [English](command.en.md)
+
 Tài liệu tổng hợp toàn bộ hệ thống lệnh CLI tối ưu của `RustShot` (định nghĩa tại `crates/shot-app/src/cli.rs`), cùng 36 phím tắt trong giao diện chụp (`crates/shot-core/src/shortcuts.rs`).
 
 ---

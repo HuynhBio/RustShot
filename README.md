@@ -1,5 +1,7 @@
 # RustShot
 
+> **Ngôn ngữ / Language:** **Tiếng Việt** | [English](README.en.md)
+
 **RustShot** là công cụ chụp màn hình, chú thích trực quan và quay màn hình (MP4 / GIF kèm âm thanh) siêu nhẹ, đa nền tảng (**Windows & Linux**), được viết hoàn toàn bằng **Rust** theo triết lý **Zero-Bloat** (không dùng framework GUI nặng, không chạy tiến trình nền, tối ưu tuyệt đối dung lượng và tài nguyên hệ thống).
 
 - **Phiên bản:** `0.1.0`
