@@ -301,10 +301,10 @@ impl PlatformBackend for LinuxBackend {
             }
         }
         if has_env(b"DISPLAY\0") {
-            // Pure X11 (XFCE, i3, bspwm, MATE, KDE/GNOME X11): crosshair click-to-pick window!
-            let rect = x11::pick_window_rect()?;
-            let img = x11::capture_region(rect)?;
-            return Ok(Some(img));
+            // Pure X11 (GNOME/KDE/XFCE/MATE/i3): use RustShot's interactive hover-to-snap
+            // overlay powered by EWMH `_NET_CLIENT_LIST_STACKING` + `_GTK_FRAME_EXTENTS`
+            // so the user sees the crisp orange focus frame over each window before clicking.
+            return Err(err::ERR_UNSUPPORTED);
         }
         Ok(None)
     }

@@ -681,6 +681,56 @@ type XGetWindowPropertyFn = unsafe extern "C" fn(
 type XFreeFn = unsafe extern "C" fn(*mut c_void) -> c_int;
 
 const IS_VIEWABLE: c_int = 2;
+const XA_ATOM: c_ulong = 4;
+const XA_CARDINAL: c_ulong = 6;
+const XA_WINDOW: c_ulong = 33;
+
+unsafe fn read_x11_ulong_prop(
+    dpy: *mut c_void,
+    win: c_ulong,
+    atom: c_ulong,
+    req_type: c_ulong,
+    max_items: c_long,
+    get_prop: XGetWindowPropertyFn,
+    free_fn: XFreeFn,
+) -> Vec<c_ulong> {
+    if atom == 0 {
+        return Vec::new();
+    }
+    let mut actual_type: c_ulong = 0;
+    let mut actual_fmt: c_int = 0;
+    let mut nitems: c_ulong = 0;
+    let mut bytes_after: c_ulong = 0;
+    let mut prop: *mut u8 = ptr::null_mut();
+    let mut out = Vec::new();
+    if get_prop(
+        dpy,
+        win,
+        atom,
+        0,
+        max_items,
+        0,
+        req_type,
+        &mut actual_type,
+        &mut actual_fmt,
+        &mut nitems,
+        &mut bytes_after,
+        &mut prop,
+    ) == 0
+        && !prop.is_null()
+    {
+        if actual_fmt == 32 && nitems > 0 {
+            let count = (nitems as usize).min(max_items as usize);
+            out.reserve(count);
+            let p = prop.cast::<c_ulong>();
+            for i in 0..count {
+                out.push(ptr::read_unaligned(p.add(i)));
+            }
+        }
+        let _ = free_fn(prop.cast::<c_void>());
+    }
+    out
+}
 
 unsafe fn query_x11_window_rect(
     dpy: *mut c_void,
@@ -708,12 +758,55 @@ unsafe fn query_x11_window_rect(
     Some(Rect::new(rx, ry, attrs.width as u32, attrs.height as u32))
 }
 
+unsafe fn adjust_x11_frame_extents(
+    dpy: *mut c_void,
+    win: c_ulong,
+    mut r: Rect,
+    atom_net_frame: c_ulong,
+    atom_gtk_frame: c_ulong,
+    get_prop: XGetWindowPropertyFn,
+    free_fn: XFreeFn,
+) -> Rect {
+    // Expand by server-side WM frame (`_NET_FRAME_EXTENTS`: left, right, top, bottom).
+    let net_ext = read_x11_ulong_prop(dpy, win, atom_net_frame, XA_CARDINAL, 4, get_prop, free_fn);
+    if net_ext.len() == 4 {
+        let l = (net_ext[0] as i32).clamp(0, 128);
+        let ri = (net_ext[1] as i32).clamp(0, 128);
+        let t = (net_ext[2] as i32).clamp(0, 128);
+        let b = (net_ext[3] as i32).clamp(0, 128);
+        r = Rect::new(
+            r.x - l,
+            r.y - t,
+            r.w.saturating_add((l + ri) as u32),
+            r.h.saturating_add((t + b) as u32),
+        );
+    }
+    // Inset by GTK3/GTK4 client-side shadow margin (`_GTK_FRAME_EXTENTS`: left, right, top, bottom).
+    let gtk_ext = read_x11_ulong_prop(dpy, win, atom_gtk_frame, XA_CARDINAL, 4, get_prop, free_fn);
+    if gtk_ext.len() == 4 {
+        let l = (gtk_ext[0] as i32).clamp(0, 128);
+        let ri = (gtk_ext[1] as i32).clamp(0, 128);
+        let t = (gtk_ext[2] as i32).clamp(0, 128);
+        let b = (gtk_ext[3] as i32).clamp(0, 128);
+        let nw = (r.w as i32) - l - ri;
+        let nh = (r.h as i32) - t - b;
+        if nw >= 24 && nh >= 24 {
+            r = Rect::new(r.x + l, r.y + t, nw as u32, nh as u32);
+        }
+    }
+    r
+}
+
 /// Enumerates viewable top-level X11 windows in top-to-bottom Z-order.
+///
+/// Prefers EWMH `_NET_CLIENT_LIST_STACKING` (filtering current workspace, hidden/minimized,
+/// desktop/dock windows, and stripping `_GTK_FRAME_EXTENTS` invisible shadows) with automatic
+/// fallback to `XQueryTree` on minimal non-EWMH window managers.
 pub fn enumerate_windows() -> Vec<Rect> {
     let Ok(x11) = DynLib::open_any(&[b"libX11.so.6\0", b"libX11.so\0"]) else {
         return Vec::new();
     };
-    // SAFETY: Standard libX11 query sequence; frees returned window list and closes display.
+    // SAFETY: Standard libX11 EWMH / XQueryTree sequence; frees returned lists and closes display.
     unsafe {
         let Ok(x_open): Result<XOpenDisplayFn, _> = x11.symbol(b"XOpenDisplay\0") else {
             return Vec::new();
@@ -741,17 +834,132 @@ pub fn enumerate_windows() -> Vec<Rect> {
         let Ok(x_free): Result<XFreeFn, _> = x11.symbol(b"XFree\0") else {
             return Vec::new();
         };
+        let x_intern: Option<XInternAtomFn> = x11.symbol(b"XInternAtom\0").ok();
+        let x_get_prop: Option<XGetWindowPropertyFn> = x11.symbol(b"XGetWindowProperty\0").ok();
 
         let dpy = x_open(ptr::null());
         if dpy.is_null() {
             return Vec::new();
         }
         let root = x_root(dpy);
+        let mut out = Vec::new();
+
+        // 1. Prefer EWMH `_NET_CLIENT_LIST_STACKING` (true top-level app windows in Z-order).
+        if let (Some(intern), Some(get_prop)) = (x_intern, x_get_prop) {
+            let atom_stacking =
+                intern(dpy, b"_NET_CLIENT_LIST_STACKING\0".as_ptr().cast::<c_char>(), 1);
+            let clients =
+                read_x11_ulong_prop(dpy, root, atom_stacking, XA_WINDOW, 512, get_prop, x_free);
+            if !clients.is_empty() {
+                let atom_cur_desk =
+                    intern(dpy, b"_NET_CURRENT_DESKTOP\0".as_ptr().cast::<c_char>(), 1);
+                let atom_wm_desk = intern(dpy, b"_NET_WM_DESKTOP\0".as_ptr().cast::<c_char>(), 1);
+                let atom_wm_state = intern(dpy, b"_NET_WM_STATE\0".as_ptr().cast::<c_char>(), 1);
+                let atom_hidden =
+                    intern(dpy, b"_NET_WM_STATE_HIDDEN\0".as_ptr().cast::<c_char>(), 1);
+                let atom_win_type =
+                    intern(dpy, b"_NET_WM_WINDOW_TYPE\0".as_ptr().cast::<c_char>(), 1);
+                let atom_desktop = intern(
+                    dpy,
+                    b"_NET_WM_WINDOW_TYPE_DESKTOP\0".as_ptr().cast::<c_char>(),
+                    1,
+                );
+                let atom_dock = intern(
+                    dpy,
+                    b"_NET_WM_WINDOW_TYPE_DOCK\0".as_ptr().cast::<c_char>(),
+                    1,
+                );
+                let atom_net_frame =
+                    intern(dpy, b"_NET_FRAME_EXTENTS\0".as_ptr().cast::<c_char>(), 1);
+                let atom_gtk_frame =
+                    intern(dpy, b"_GTK_FRAME_EXTENTS\0".as_ptr().cast::<c_char>(), 1);
+
+                let cur_desk = read_x11_ulong_prop(
+                    dpy,
+                    root,
+                    atom_cur_desk,
+                    XA_CARDINAL,
+                    1,
+                    get_prop,
+                    x_free,
+                )
+                .first()
+                .copied();
+
+                // `_NET_CLIENT_LIST_STACKING` is bottom-to-top; iterate in reverse for top-to-bottom.
+                for &win in clients.iter().rev() {
+                    if let Some(cd) = cur_desk {
+                        let wdesk = read_x11_ulong_prop(
+                            dpy,
+                            win,
+                            atom_wm_desk,
+                            XA_CARDINAL,
+                            1,
+                            get_prop,
+                            x_free,
+                        );
+                        if let Some(&wd) = wdesk.first() {
+                            // `0xFFFF_FFFF` (u32::MAX) means sticky / visible on all workspaces.
+                            if wd != cd && (wd as u32) != u32::MAX {
+                                continue;
+                            }
+                        }
+                    }
+                    if atom_hidden != 0 {
+                        let states = read_x11_ulong_prop(
+                            dpy,
+                            win,
+                            atom_wm_state,
+                            XA_ATOM,
+                            16,
+                            get_prop,
+                            x_free,
+                        );
+                        if states.contains(&atom_hidden) {
+                            continue;
+                        }
+                    }
+                    if atom_desktop != 0 || atom_dock != 0 {
+                        let wtypes = read_x11_ulong_prop(
+                            dpy,
+                            win,
+                            atom_win_type,
+                            XA_ATOM,
+                            8,
+                            get_prop,
+                            x_free,
+                        );
+                        if (atom_desktop != 0 && wtypes.contains(&atom_desktop))
+                            || (atom_dock != 0 && wtypes.contains(&atom_dock))
+                        {
+                            continue;
+                        }
+                    }
+                    if let Some(r) = query_x11_window_rect(dpy, root, win, x_attrs, x_translate) {
+                        let adj = adjust_x11_frame_extents(
+                            dpy,
+                            win,
+                            r,
+                            atom_net_frame,
+                            atom_gtk_frame,
+                            get_prop,
+                            x_free,
+                        );
+                        out.push(adj);
+                    }
+                }
+                if !out.is_empty() {
+                    x_close(dpy);
+                    return out;
+                }
+            }
+        }
+
+        // 2. Fallback to `XQueryTree` on minimal non-EWMH WMs.
         let mut root_ret: c_ulong = 0;
         let mut parent_ret: c_ulong = 0;
         let mut children: *mut c_ulong = ptr::null_mut();
         let mut nchildren: c_uint = 0;
-        let mut out = Vec::new();
 
         if x_tree(
             dpy,
@@ -848,123 +1056,6 @@ pub fn active_window_rect() -> Option<Rect> {
         }
         x_close(dpy);
         rect.or_else(|| enumerate_windows().into_iter().next())
-    }
-}
-
-type XGrabPointerFn = unsafe extern "C" fn(
-    *mut c_void,
-    c_ulong,
-    c_int,
-    c_uint,
-    c_int,
-    c_int,
-    c_ulong,
-    c_ulong,
-    c_ulong,
-) -> c_int;
-type XUngrabPointerFn = unsafe extern "C" fn(*mut c_void, c_ulong) -> c_int;
-type XGrabKeyboardFn =
-    unsafe extern "C" fn(*mut c_void, c_ulong, c_int, c_int, c_int, c_ulong) -> c_int;
-type XUngrabKeyboardFn = unsafe extern "C" fn(*mut c_void, c_ulong) -> c_int;
-type XCreateFontCursorFn = unsafe extern "C" fn(*mut c_void, c_uint) -> c_ulong;
-type XFreeCursorFn = unsafe extern "C" fn(*mut c_void, c_ulong) -> c_int;
-type XNextEventFn = unsafe extern "C" fn(*mut c_void, *mut X11PickEvent) -> c_int;
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct X11PickButtonEvent {
-    ev_type: c_int,
-    serial: c_ulong,
-    send_event: c_int,
-    display: *mut c_void,
-    window: c_ulong,
-    root: c_ulong,
-    subwindow: c_ulong,
-    time: c_ulong,
-    x: c_int,
-    y: c_int,
-    x_root: c_int,
-    y_root: c_int,
-    state: c_uint,
-    button: c_uint,
-    same_screen: c_int,
-}
-
-#[repr(C)]
-union X11PickEvent {
-    ev_type: c_int,
-    button: X11PickButtonEvent,
-    pad: [c_long; 24],
-}
-
-/// Interactive click-to-pick window selector for all X11 DEs/WMs (XFCE, i3, bspwm, MATE, etc.).
-/// Grabs pointer + keyboard with a crosshair cursor; left-click returns the clicked window's rect,
-/// right-click or any key (e.g. Esc) cancels (`ERR_CANCELLED`). Zero OS dialogs.
-pub fn pick_window_rect() -> Result<Rect, i32> {
-    let x11 = DynLib::open_any(&[b"libX11.so.6\0", b"libX11.so\0"])?;
-    // SAFETY: Standard libX11 pointer+keyboard grab + event wait; ungrabs and frees cursor/display.
-    unsafe {
-        let x_open: XOpenDisplayFn = x11.symbol(b"XOpenDisplay\0")?;
-        let x_close: XCloseDisplayFn = x11.symbol(b"XCloseDisplay\0")?;
-        let x_root: XDefaultRootWindowFn = x11.symbol(b"XDefaultRootWindow\0")?;
-        let x_attrs: XGetWindowAttributesFn = x11.symbol(b"XGetWindowAttributes\0")?;
-        let x_translate: XTranslateCoordinatesFn = x11.symbol(b"XTranslateCoordinates\0")?;
-        let x_grab_ptr: XGrabPointerFn = x11.symbol(b"XGrabPointer\0")?;
-        let x_ungrab_ptr: XUngrabPointerFn = x11.symbol(b"XUngrabPointer\0")?;
-        let x_grab_kb: Option<XGrabKeyboardFn> = x11.symbol(b"XGrabKeyboard\0").ok();
-        let x_ungrab_kb: Option<XUngrabKeyboardFn> = x11.symbol(b"XUngrabKeyboard\0").ok();
-        let x_create_cur: XCreateFontCursorFn = x11.symbol(b"XCreateFontCursor\0")?;
-        let x_free_cur: XFreeCursorFn = x11.symbol(b"XFreeCursor\0")?;
-        let x_next_ev: XNextEventFn = x11.symbol(b"XNextEvent\0")?;
-
-        let dpy = x_open(ptr::null());
-        if dpy.is_null() {
-            return Err(err::ERR_NO_DISPLAY);
-        }
-        let root = x_root(dpy);
-        let cur = x_create_cur(dpy, 34); // XC_crosshair
-        // ButtonPressMask = 1 << 2, GrabModeAsync = 1
-        let grabbed = x_grab_ptr(dpy, root, 0, 1 << 2, 1, 1, 0, cur, 0);
-        if grabbed != 0 {
-            if cur != 0 {
-                let _ = x_free_cur(dpy, cur);
-            }
-            x_close(dpy);
-            return Err(err::ERR_CAPTURE_FAILED);
-        }
-        if let Some(grab_kb) = x_grab_kb {
-            let _ = grab_kb(dpy, root, 0, 1, 1, 0);
-        }
-
-        let mut picked: Result<Rect, i32> = Err(err::ERR_CANCELLED);
-        loop {
-            let mut ev: X11PickEvent = core::mem::zeroed();
-            let _ = x_next_ev(dpy, &mut ev);
-            if ev.ev_type == 2 {
-                // KeyPress (Esc or any key cancels)
-                break;
-            }
-            if ev.ev_type == 4 {
-                // ButtonPress
-                let b = ev.button;
-                if b.button == 1 && b.subwindow != 0 {
-                    if let Some(r) = query_x11_window_rect(dpy, root, b.subwindow, x_attrs, x_translate) {
-                        picked = Ok(r);
-                    }
-                }
-                break;
-            }
-        }
-
-        if let Some(ungrab_kb) = x_ungrab_kb {
-            let _ = ungrab_kb(dpy, 0);
-        }
-        let _ = x_ungrab_ptr(dpy, 0);
-        if cur != 0 {
-            let _ = x_free_cur(dpy, cur);
-        }
-        x_close(dpy);
-        picked
     }
 }
 
