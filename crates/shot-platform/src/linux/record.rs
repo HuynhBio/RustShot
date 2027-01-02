@@ -32,8 +32,262 @@ use super::x11::{capture_region, X11RegionCapturer};
 const POLLIN: c_short = 0x0001;
 const ZPIXMAP: c_int = 2;
 const CW_BACK_PIXEL: c_ulong = 1 << 1;
+const CW_BORDER_PIXEL: c_ulong = 1 << 3;
 const CW_OVERRIDE_REDIRECT: c_ulong = 1 << 9;
 const CW_EVENT_MASK: c_ulong = 1 << 11;
+const CW_COLORMAP: c_ulong = 1 << 13;
+
+#[repr(C)]
+struct XVisualInfo {
+    visual: *mut c_void,
+    visualid: c_ulong,
+    screen: c_int,
+    depth: c_int,
+    class: c_int,
+    red_mask: c_ulong,
+    green_mask: c_ulong,
+    blue_mask: c_ulong,
+    colormap_size: c_int,
+    bits_per_rgb: c_int,
+}
+
+#[repr(C)]
+struct XRect16 {
+    x: i16,
+    y: i16,
+    width: u16,
+    height: u16,
+}
+
+type XMatchVisualInfoFn =
+    unsafe extern "C" fn(*mut c_void, c_int, c_int, c_int, *mut XVisualInfo) -> c_int;
+type XCreateColormapFn = unsafe extern "C" fn(*mut c_void, c_ulong, *mut c_void, c_int) -> c_ulong;
+type XFreeColormapFn = unsafe extern "C" fn(*mut c_void, c_ulong) -> c_int;
+type XInternAtomFn = unsafe extern "C" fn(*mut c_void, *const c_char, c_int) -> c_ulong;
+type XGetSelectionOwnerFn = unsafe extern "C" fn(*mut c_void, c_ulong) -> c_ulong;
+type XShapeCombineRectsFn = unsafe extern "C" fn(
+    *mut c_void,
+    c_ulong,
+    c_int,
+    c_int,
+    c_int,
+    *const XRect16,
+    c_int,
+    c_int,
+    c_int,
+);
+
+/// 32-bit ARGB composited live overlay window on X11 for real-time on-screen Drawing & Mouse FX.
+///
+/// Uses `XShapeCombineRectangles(ShapeInput)` to toggle seamlessly between 100% click-through
+/// (normal recording with live Mouse FX / existing annotations visible) and interactive input
+/// capture (while Live Draw mode is active).
+struct X11LiveOverlay {
+    _xext: DynLib,
+    win: c_ulong,
+    cmap: c_ulong,
+    gc: *mut c_void,
+    visual: *mut c_void,
+    w: u32,
+    h: u32,
+    mapped: bool,
+    interactive: bool,
+    buf: alloc::vec::Vec<u32>,
+    shape_combine: XShapeCombineRectsFn,
+    free_cmap: XFreeColormapFn,
+}
+
+impl X11LiveOverlay {
+    unsafe fn try_create(
+        x11: &DynLib,
+        dpy: *mut c_void,
+        screen: c_int,
+        root: c_ulong,
+        ui_region: Rect,
+        x_create_win: XCreateWindowFn,
+        x_create_gc: XCreateGCFn,
+    ) -> Option<Self> {
+        // Only enable 32-bit ARGB overlay when an X11 compositor (`_NET_WM_CM_S0`) is active.
+        let intern: XInternAtomFn = x11.symbol(b"XInternAtom\0").ok()?;
+        let get_owner: XGetSelectionOwnerFn = x11.symbol(b"XGetSelectionOwner\0").ok()?;
+        let cm_atom = intern(dpy, b"_NET_WM_CM_S0\0".as_ptr().cast::<c_char>(), 1);
+        if cm_atom == 0 || get_owner(dpy, cm_atom) == 0 {
+            return None;
+        }
+        let match_vis: XMatchVisualInfoFn = x11.symbol(b"XMatchVisualInfo\0").ok()?;
+        let create_cmap: XCreateColormapFn = x11.symbol(b"XCreateColormap\0").ok()?;
+        let free_cmap: XFreeColormapFn = x11.symbol(b"XFreeColormap\0").ok()?;
+        let xext = DynLib::open_any(&[b"libXext.so.6\0", b"libXext.so\0"]).ok()?;
+        let shape_combine: XShapeCombineRectsFn =
+            xext.symbol(b"XShapeCombineRectangles\0").ok()?;
+
+        let mut vinfo: XVisualInfo = core::mem::zeroed();
+        // TrueColor = 4, depth = 32
+        if match_vis(dpy, screen, 32, 4, &mut vinfo) == 0 || vinfo.visual.is_null() {
+            return None;
+        }
+        let cmap = create_cmap(dpy, root, vinfo.visual, 0);
+        if cmap == 0 {
+            return None;
+        }
+
+        let mut attrs: XSetWindowAttributes = core::mem::zeroed();
+        attrs.background_pixel = 0;
+        attrs.border_pixel = 0;
+        attrs.colormap = cmap;
+        attrs.override_redirect = 1;
+        attrs.event_mask =
+            KEY_PRESS_MASK | BUTTON_PRESS_MASK | BUTTON_RELEASE_MASK | POINTER_MOTION_MASK;
+        let win = x_create_win(
+            dpy,
+            root,
+            ui_region.x,
+            ui_region.y,
+            ui_region.w,
+            ui_region.h,
+            0,
+            32,
+            1, // InputOutput
+            vinfo.visual,
+            CW_BACK_PIXEL | CW_BORDER_PIXEL | CW_OVERRIDE_REDIRECT | CW_EVENT_MASK | CW_COLORMAP,
+            &mut attrs,
+        );
+        if win == 0 {
+            let _ = free_cmap(dpy, cmap);
+            return None;
+        }
+        let gc = x_create_gc(dpy, win, 0, ptr::null_mut());
+        // Start click-through (`ShapeInput = 2`, 0 rectangles, `ShapeSet = 0`).
+        shape_combine(dpy, win, 2, 0, 0, ptr::null(), 0, 0, 0);
+
+        Some(Self {
+            _xext: xext,
+            win,
+            cmap,
+            gc,
+            visual: vinfo.visual,
+            w: ui_region.w,
+            h: ui_region.h,
+            mapped: false,
+            interactive: false,
+            buf: alloc::vec![0u32; (ui_region.w as usize).saturating_mul(ui_region.h as usize)],
+            shape_combine,
+            free_cmap,
+        })
+    }
+
+    unsafe fn set_interactive(&mut self, dpy: *mut c_void, interactive: bool) {
+        if self.interactive == interactive {
+            return;
+        }
+        self.interactive = interactive;
+        if interactive {
+            let r = XRect16 {
+                x: 0,
+                y: 0,
+                width: self.w.min(u16::MAX as u32) as u16,
+                height: self.h.min(u16::MAX as u32) as u16,
+            };
+            (self.shape_combine)(dpy, self.win, 2, 0, 0, &r, 1, 0, 0);
+        } else {
+            (self.shape_combine)(dpy, self.win, 2, 0, 0, ptr::null(), 0, 0, 0);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn present(
+        &mut self,
+        dpy: *mut c_void,
+        x_create_img: XCreateImageFn,
+        x_put_img: XPutImageFn,
+        session: &RecordSessionState,
+        fx_rt: &mut MouseFxRuntime,
+        ui_region: Rect,
+        now_us: u64,
+    ) {
+        let len = (self.w as usize).saturating_mul(self.h as usize);
+        if self.buf.len() < len {
+            self.buf.resize(len, 0);
+        }
+        self.buf[..len].fill(0);
+
+        if !session.live_draw.store.is_empty() || session.live_draw.popup_color_pos.is_some() {
+            session
+                .live_draw
+                .render_preview_on_overlay(&mut self.buf[..len], self.w, self.h);
+        }
+        if session.mouse_fx.any_enabled() {
+            let mut ovl_fx = session.mouse_fx;
+            // Magnifier requires opaque background pixels; render it directly on captured video frames.
+            ovl_fx.magnifier = false;
+            render_mouse_effects_on_frame(
+                &mut self.buf[..len],
+                self.w,
+                self.h,
+                ui_region.x,
+                ui_region.y,
+                &ovl_fx,
+                fx_rt,
+                now_us,
+                true,
+            );
+        }
+
+        // Convert straight ARGB32 to premultiplied ARGB32 required by X11 32-bit compositors.
+        for px in &mut self.buf[..len] {
+            let p = *px;
+            let a = p >> 24;
+            if a == 0 {
+                *px = 0;
+            } else if a < 255 {
+                let r = (((p >> 16) & 0xFF) * a + 127) / 255;
+                let g = (((p >> 8) & 0xFF) * a + 127) / 255;
+                let b = ((p & 0xFF) * a + 127) / 255;
+                *px = (a << 24) | (r << 16) | (g << 8) | b;
+            }
+        }
+
+        let ximg = x_create_img(
+            dpy,
+            self.visual,
+            32,
+            ZPIXMAP,
+            0,
+            self.buf.as_mut_ptr().cast::<c_char>(),
+            self.w,
+            self.h,
+            32,
+            (self.w * 4) as c_int,
+        );
+        if !ximg.is_null() {
+            let _ = x_put_img(dpy, self.win, self.gc, ximg, 0, 0, 0, 0, self.w, self.h);
+            (*ximg).data = ptr::null_mut();
+            if let Some(destroy) = (*ximg).f_destroy_image {
+                let _ = destroy(ximg);
+            }
+        }
+    }
+
+    unsafe fn destroy(
+        &mut self,
+        dpy: *mut c_void,
+        x_free_gc: XFreeGCFn,
+        x_destroy_win: XDestroyWindowFn,
+    ) {
+        if !self.gc.is_null() {
+            let _ = x_free_gc(dpy, self.gc);
+            self.gc = ptr::null_mut();
+        }
+        if self.win != 0 {
+            let _ = x_destroy_win(dpy, self.win);
+            self.win = 0;
+        }
+        if self.cmap != 0 {
+            let _ = (self.free_cmap)(dpy, self.cmap);
+            self.cmap = 0;
+        }
+    }
+}
 
 const KEY_PRESS_MASK: c_long = 1 << 0;
 const BUTTON_PRESS_MASK: c_long = 1 << 2;
@@ -1472,25 +1726,36 @@ pub fn run_recording_session(
         super::x11::apply_x11_rounded_shape(dpy, bar_win, REC_BAR_W, REC_BAR_H, 8);
         let _ = x_map_raised(dpy, bar_win);
 
-        // Transparent InputOnly drawing catcher over `ui_region` (mapped ONLY while Live Draw is ON).
-        let mut draw_attrs: XSetWindowAttributes = core::mem::zeroed();
-        draw_attrs.override_redirect = 1;
-        draw_attrs.event_mask =
-            KEY_PRESS_MASK | BUTTON_PRESS_MASK | BUTTON_RELEASE_MASK | POINTER_MOTION_MASK;
-        let draw_win = x_create_win(
-            dpy,
-            root,
-            ui_region.x,
-            ui_region.y,
-            ui_region.w,
-            ui_region.h,
-            0,
-            0,
-            2, // InputOnly
-            ptr::null_mut(),
-            CW_OVERRIDE_REDIRECT | CW_EVENT_MASK,
-            &mut draw_attrs,
-        );
+        // Live 32-bit ARGB overlay for real-time Drawing & Mouse FX on composited X11 (GNOME/KDE/XFCE).
+        // Falls back to an `InputOnly` catcher on non-composited X11 WMs.
+        let mut live_ovl = if !on_wayland {
+            let scr = x_screen(dpy);
+            X11LiveOverlay::try_create(&x11, dpy, scr, root, ui_region, x_create_win, x_create_gc)
+        } else {
+            None
+        };
+        let draw_win = if let Some(ref ovl) = live_ovl {
+            ovl.win
+        } else {
+            let mut draw_attrs: XSetWindowAttributes = core::mem::zeroed();
+            draw_attrs.override_redirect = 1;
+            draw_attrs.event_mask =
+                KEY_PRESS_MASK | BUTTON_PRESS_MASK | BUTTON_RELEASE_MASK | POINTER_MOTION_MASK;
+            x_create_win(
+                dpy,
+                root,
+                ui_region.x,
+                ui_region.y,
+                ui_region.w,
+                ui_region.h,
+                0,
+                0,
+                2, // InputOnly
+                ptr::null_mut(),
+                CW_OVERRIDE_REDIRECT | CW_EVENT_MASK,
+                &mut draw_attrs,
+            )
+        };
         let mut draw_mapped = false;
 
         let mut bar_buf = vec![0xFF18_1A1Fu32; (REC_BAR_W as usize) * (REC_BAR_MAX_H as usize)];
@@ -1498,11 +1763,34 @@ pub fn run_recording_session(
         let mut fx_rt = MouseFxRuntime::new();
         let click_sound = LinuxClickSound::new();
         let mut needs_redraw = true;
+        let mut ovl_dirty = false;
         let mut dragging: Option<(i32, i32)> = None;
         let fd = x_fd(dpy);
 
         while session.phase != RecordPhase::Finalizing {
-            if session.live_draw.enabled != draw_mapped && draw_win != 0 {
+            if let Some(ref mut ovl) = live_ovl {
+                let want_ovl_map = session.live_draw.enabled
+                    || !session.live_draw.store.is_empty()
+                    || session.live_draw.popup_color_pos.is_some()
+                    || session.mouse_fx.any_enabled();
+                if want_ovl_map != ovl.mapped {
+                    if want_ovl_map {
+                        let _ = x_map_raised(dpy, ovl.win);
+                        let _ = x_map_raised(dpy, bar_win);
+                        ovl_dirty = true;
+                    } else {
+                        let _ = x_unmap_win(dpy, ovl.win);
+                    }
+                    let _ = x_flush(dpy);
+                    ovl.mapped = want_ovl_map;
+                }
+                if ovl.mapped {
+                    ovl.set_interactive(dpy, session.live_draw.enabled);
+                    if session.live_draw.enabled {
+                        let _ = x_map_raised(dpy, bar_win);
+                    }
+                }
+            } else if session.live_draw.enabled != draw_mapped && draw_win != 0 {
                 if session.live_draw.enabled {
                     let _ = x_map_raised(dpy, draw_win);
                     let _ = x_map_raised(dpy, bar_win);
@@ -1569,7 +1857,7 @@ pub fn run_recording_session(
             }
 
             let now = monotonic_micros();
-            if session.phase == RecordPhase::Recording && session.mouse_fx.any_enabled() {
+            if session.mouse_fx.any_enabled() {
                 let mut r_ret: c_ulong = 0;
                 let mut c_ret: c_ulong = 0;
                 let mut rx: c_int = 0;
@@ -1614,6 +1902,14 @@ pub fn run_recording_session(
                     if newly != 0 && session.mouse_fx.click_sound {
                         click_sound.play((newly & MOUSE_BTN_RIGHT) != 0);
                     }
+                    ovl_dirty = true;
+                }
+            }
+            if let Some(ref mut ovl) = live_ovl {
+                if ovl.mapped && (ovl_dirty || needs_redraw) {
+                    ovl.present(dpy, x_create_img, x_put_img, &session, &mut fx_rt, ui_region, now);
+                    let _ = x_flush(dpy);
+                    ovl_dirty = false;
                 }
             }
             if let Some(ref mut pw) = pw_reader {
@@ -1663,19 +1959,46 @@ pub fn run_recording_session(
                                 &pw.latest
                             }
                         } else if x11_cap.is_some() {
+                            let ovl_active = live_ovl.as_ref().is_some_and(|o| o.mapped);
                             if needs_mutate {
-                                session.live_draw.render_on_frame(&mut frame_scratch, region.w, region.h);
-                                render_mouse_effects_on_frame(
-                                    &mut frame_scratch,
-                                    region.w,
-                                    region.h,
-                                    region.x,
-                                    region.y,
-                                    &session.mouse_fx,
-                                    &mut fx_rt,
-                                    now,
-                                    true,
-                                );
+                                if ovl_active {
+                                    // Live ARGB overlay is already captured by XShmGetImage; only apply
+                                    // pixel-dependent filters (Pixelate/Blur) and Ctrl Magnifier here.
+                                    let has_blur = session.live_draw.store.active().iter().any(|a| {
+                                        matches!(a.kind, shot_core::ToolKind::Pixelate | shot_core::ToolKind::Blur)
+                                    });
+                                    if has_blur {
+                                        session.live_draw.render_on_frame(&mut frame_scratch, region.w, region.h);
+                                    }
+                                    if session.mouse_fx.magnifier && fx_rt.ctrl_held {
+                                        let mut mag_only = shot_core::mouse_fx::MouseFxConfig::default();
+                                        mag_only.magnifier = true;
+                                        render_mouse_effects_on_frame(
+                                            &mut frame_scratch,
+                                            region.w,
+                                            region.h,
+                                            region.x,
+                                            region.y,
+                                            &mag_only,
+                                            &mut fx_rt,
+                                            now,
+                                            true,
+                                        );
+                                    }
+                                } else {
+                                    session.live_draw.render_on_frame(&mut frame_scratch, region.w, region.h);
+                                    render_mouse_effects_on_frame(
+                                        &mut frame_scratch,
+                                        region.w,
+                                        region.h,
+                                        region.x,
+                                        region.y,
+                                        &session.mouse_fx,
+                                        &mut fx_rt,
+                                        now,
+                                        true,
+                                    );
+                                }
                             }
                             &frame_scratch
                         } else {
@@ -1744,6 +2067,7 @@ pub fn run_recording_session(
                                 m.y
                             };
                             session.live_draw.update_stroke(sx, sy);
+                            ovl_dirty = true;
                         } else if session.handle_color_picker_drag(m.x, m.y) {
                             needs_redraw = true;
                         } else if let Some((ox, oy)) = dragging {
@@ -1773,6 +2097,7 @@ pub fn run_recording_session(
                                 b.y
                             };
                             session.live_draw.begin_stroke(sx, sy);
+                            ovl_dirty = true;
                         } else if b.button == 1 {
                             if session.handle_color_picker_down(b.x, b.y) {
                                 needs_redraw = true;
@@ -1902,7 +2227,9 @@ pub fn run_recording_session(
         if !gc.is_null() {
             let _ = x_free_gc(dpy, gc);
         }
-        if draw_win != 0 {
+        if let Some(ref mut ovl) = live_ovl {
+            ovl.destroy(dpy, x_free_gc, x_destroy_win);
+        } else if draw_win != 0 {
             let _ = x_destroy_win(dpy, draw_win);
         }
         let _ = x_destroy_win(dpy, bar_win);
