@@ -178,7 +178,10 @@ struct XImage {
     f_destroy_image: Option<unsafe extern "C" fn(*mut XImage) -> c_int>,
 }
 
+const EINTR: c_int = 4;
+
 extern "C" {
+    fn __errno_location() -> *mut c_int;
     fn getenv(name: *const c_char) -> *const c_char;
     fn poll(fds: *mut PollFd, nfds: c_ulong, timeout: c_int) -> c_int;
     fn fork() -> c_int;
@@ -561,12 +564,28 @@ impl LinuxAudioMixer {
     }
 }
 
+unsafe fn write_all_retry(fd: c_int, ptr: *const u8, len: usize) -> bool {
+    let mut written = 0usize;
+    while written < len {
+        let n = write(fd, ptr.add(written).cast::<c_void>(), len - written);
+        if n > 0 {
+            written += n as usize;
+        } else if n < 0 && *__errno_location() == EINTR {
+            continue;
+        } else {
+            return false;
+        }
+    }
+    true
+}
+
 /// RAII child-process pipe streaming raw BGRA frames (`pipe:0`) + live mixed PCM audio (`pipe:3`) to `ffmpeg`.
 pub(super) struct FfmpegPipe {
     pid: c_int,
     stdin_fd: c_int,
     audio_fd: c_int,
     fps: u32,
+    expected_bytes: usize,
     audio: LinuxAudioMixer,
     path: String,
     frames: u64,
@@ -604,13 +623,15 @@ impl FfmpegPipe {
         out_arg.push_str(&path);
         out_arg.push('\0');
 
-        let mut argv: alloc::vec::Vec<*const c_char> = alloc::vec::Vec::with_capacity(44);
+        let mut argv: alloc::vec::Vec<*const c_char> = alloc::vec::Vec::with_capacity(52);
         let mut push = |s: &[u8]| argv.push(s.as_ptr().cast::<c_char>());
         push(b"ffmpeg\0");
         push(b"-y\0");
         push(b"-loglevel\0");
         push(b"error\0");
         // Input 0: raw BGRA video frames
+        push(b"-thread_queue_size\0");
+        push(b"64\0");
         push(b"-f\0");
         push(b"rawvideo\0");
         push(b"-pix_fmt\0");
@@ -622,6 +643,8 @@ impl FfmpegPipe {
         push(b"-i\0");
         push(b"pipe:0\0");
         // Input 1: live-mixed 48 kHz stereo PCM audio (allows mid-recording mute/unmute!)
+        push(b"-thread_queue_size\0");
+        push(b"64\0");
         push(b"-f\0");
         push(b"s16le\0");
         push(b"-ar\0");
@@ -690,6 +713,8 @@ impl FfmpegPipe {
             }
             let _ = close(fds[0]);
             let _ = close(afds[0]);
+            // Enlarge video pipe buffer to 1 MB (best-effort) to reduce blocking during raw BGRA writes.
+            let _ = fcntl(fds[1], F_SETPIPE_SZ, 1 << 20);
             let mut audio = LinuxAudioMixer::new();
             audio.sync(want_sys_audio, want_mic);
             Some(Self {
@@ -697,6 +722,7 @@ impl FfmpegPipe {
                 stdin_fd: fds[1],
                 audio_fd: afds[1],
                 fps: fps.max(1),
+                expected_bytes: (w as usize).saturating_mul(h as usize).saturating_mul(4),
                 audio,
                 path,
                 frames: 0,
@@ -714,39 +740,22 @@ impl FfmpegPipe {
             return false;
         }
         let byte_len = pixels.len() * 4;
-        let base = pixels.as_ptr().cast::<u8>();
-        let mut written = 0usize;
-        // SAFETY: Writes contiguous video pixels (`pipe:0`) and matching 48kHz PCM (`pipe:3`).
+        if byte_len != self.expected_bytes {
+            return false;
+        }
+        // SAFETY: Writes matching 48kHz stereo PCM (`pipe:3`) first (small ~6.4 KB chunk never
+        // blocks and keeps FFmpeg's dual-input probe fed), then full BGRA video frame (`pipe:0`),
+        // retrying `EINTR` so signals never truncate a frame mid-pipe at 65536 bytes.
         unsafe {
-            while written < byte_len {
-                let n = write(
-                    self.stdin_fd,
-                    base.add(written).cast::<c_void>(),
-                    byte_len - written,
-                );
-                if n <= 0 {
-                    self.failed = true;
-                    return false;
-                }
-                written += n as usize;
-            }
             if self.audio_fd >= 0 {
                 let stereo_frames = (48_000 / self.fps.max(1)) as usize;
                 let pcm = self.audio.next_chunk(stereo_frames);
                 let abytes = pcm.len() * 2;
-                let abase = pcm.as_ptr().cast::<u8>();
-                let mut aw = 0usize;
-                while aw < abytes {
-                    let n = write(
-                        self.audio_fd,
-                        abase.add(aw).cast::<c_void>(),
-                        abytes - aw,
-                    );
-                    if n <= 0 {
-                        break;
-                    }
-                    aw += n as usize;
-                }
+                let _ = write_all_retry(self.audio_fd, pcm.as_ptr().cast::<u8>(), abytes);
+            }
+            if !write_all_retry(self.stdin_fd, pixels.as_ptr().cast::<u8>(), byte_len) {
+                self.failed = true;
+                return false;
             }
         }
         self.frames += 1;
