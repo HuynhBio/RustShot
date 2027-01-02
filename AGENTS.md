@@ -72,4 +72,15 @@ Every phase is incomplete until all of the following pass:
 - **Promote instead of cloning platform helpers:** If a platform helper already exists as private inside another file (e.g., `ToolCursorCache` in `win32/record.rs`, `x11_cursor_glyph_for_kind` in `linux/record.rs`, XIM/XIC `Xutf8LookupString` in `linux/overlay_x11.rs`, `decode_png`/`encode_png` in `win32/wic.rs` & `linux/png.rs`, `rasterize_text_entry` in `win32/text.rs` & `linux/freetype.rs`), widen its visibility to `pub(crate)` or move it to a shared internal helper rather than duplicating it.
 - **Parameterize minor differences:** When two modes differ slightly (e.g., opaque background vs. transparent overlay, or full-screen vs. zoomed viewport), add a lightweight parameter or enum mode to the existing function instead of creating a parallel copy.
 
+## 10. Rust Performance & Binary-Size Rules
+
+- **Zero-allocation hot paths:** Never allocate on the heap (`Vec::new`, `vec![]`, `.clone()`, `.collect()`) inside per-pixel loops, 30–60 FPS recording loops, or `DirtyRect` repaint handlers. Always reuse persistent scratch buffers (`clear()` + `resize()`, `BlurScratch`, `frame_scratch`) and pre-size with `Vec::with_capacity` / `String::with_capacity` when length is known.
+- **Borrow-first APIs:** Accept slices (`&[T]`, `&mut [T]`, `&str`) instead of owned `Vec<T>` / `String` whenever ownership is not required. Never `.clone()` large image buffers (`RawImage`) unnecessarily.
+- **Prevent monomorphization bloat & enable LLVM SIMD:**
+  - Avoid generic `<T>` / `impl Fn` wrappers around large pixel-rendering routines (which duplicate machine code per instantiation); prefer a small `enum` mode or a non-generic inner function.
+  - Slice rows once outside inner pixel loops (`let row = &mut buf[off..off + w];`) so LLVM elides per-pixel bounds checks and auto-vectorizes (SIMD). Avoid `.unwrap()` / `.expect("...")` with verbose panic strings in release hot paths; prefer `saturating_*`, `checked_*`, `.clamp()`, or `.get()`.
+- **Loop fusion & algorithmic discipline:** Fuse multi-pass operations over the same pixel buffer into a single cache-friendly pass where practical (e.g. fused 2-row `bgra_to_nv12`), and avoid avoidable $O(n^2)$ nested scans.
+- **Integer, fixed-point & LUT pixel math:** In hot pixel loops, prefer integer / fixed-point arithmetic (`>> 8`, `>> 16`) and precomputed lookup tables (`[u8; 256]`) over repeated per-pixel floating-point `sqrt`, `sin`/`cos`, or divisions.
+
+
 
