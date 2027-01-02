@@ -5,6 +5,7 @@ extern crate alloc;
 
 pub mod ai;
 pub mod annotation;
+pub mod canvas;
 pub mod compositor;
 pub mod dirty;
 pub mod filter;
@@ -77,6 +78,15 @@ impl Rect {
     #[inline]
     pub const fn bottom(&self) -> i64 {
         (self.y as i64) + (self.h as i64)
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn contains(&self, px: i32, py: i32) -> bool {
+        (px as i64) >= (self.x as i64)
+            && (px as i64) < self.right()
+            && (py as i64) >= (self.y as i64)
+            && (py as i64) < self.bottom()
     }
 
     /// Computes the intersection of two rectangles, returning `None` if disjoint or empty.

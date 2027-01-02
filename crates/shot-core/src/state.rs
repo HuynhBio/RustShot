@@ -215,6 +215,17 @@ impl ResizeHandle {
     ];
 
     #[inline]
+    #[must_use]
+    pub const fn cursor_kind(self) -> CursorKind {
+        match self {
+            Self::TopLeft | Self::BottomRight => CursorKind::SizeNwSe,
+            Self::TopRight | Self::BottomLeft => CursorKind::SizeNeSw,
+            Self::Top | Self::Bottom => CursorKind::SizeNs,
+            Self::Left | Self::Right => CursorKind::SizeEw,
+        }
+    }
+
+    #[inline]
     pub const fn anchor_point(self, r: Rect) -> (i32, i32) {
         let x1 = r.x;
         let y1 = r.y;

@@ -782,162 +782,21 @@ pub const fn text_color_btn_rect(pill: Rect) -> Rect {
     Rect::new(pill.x + pill.w as i32 - 20, pill.y + 2, 16, 16)
 }
 
-/// Draws a clear high-contrast text-editing frame, I-beam caret, and clickable Font/Size/B/I pill.
+/// Draws a clear high-contrast text-editing frame, I-beam caret, and clickable Font/Size/B/I pill
+/// via the shared `canvas::render_text_edit_ui` renderer (1:1 identical with Record mode).
 fn draw_text_edit_caret(scratch: &mut [u32], band: Rect, state: &AppState, tid: u16) {
-    let Some(ann) = state
-        .store
-        .active()
-        .iter()
-        .rev()
-        .find(|a| a.kind == crate::ToolKind::Text && a.extra_id == tid)
-    else {
-        return;
-    };
-    let (tw, th, font_size, font_family, bold, italic, centered, angle_mdeg) = state
-        .store
-        .text_entry(tid)
-        .map(|e| {
-            (
-                e.width,
-                e.height.max(e.font_size as u32 + 4),
-                e.font_size,
-                e.font_family,
-                e.bold,
-                e.italic,
-                e.centered,
-                e.angle_mdeg,
-            )
-        })
-        .unwrap_or((
-            0,
-            22,
-            state.text_font_size,
-            state.text_font_family,
-            state.text_bold,
-            state.text_italic,
-            false,
-            0,
-        ));
-
-    let x0 = if centered {
-        ann.p1.0 as i32 - (tw.max(24) as i32) / 2
-    } else {
-        ann.p1.0 as i32
-    };
-    let y0 = if centered {
-        ann.p1.1 as i32 - (th as i32) / 2
-    } else {
-        ann.p1.1 as i32
-    };
-    let box_w = tw.max(24) + 12;
-    let box_h = th + 8;
-    let edit_box = Rect::new(x0 - 4, y0 - 4, box_w, box_h);
-
-    if angle_mdeg == 0 && edit_box.intersect(band).is_some() {
-        fill_rounded_rect_clipped(scratch, band, edit_box, 4, 0x8818_1A1F);
-        stroke_rounded_rect_clipped(scratch, band, edit_box, 4, 0xCCEA_580C);
-    }
-
-    // Live clickable Font/Size/B/I pill above the edit box: "SANS 24PX | B | I"
-    if let Some(pill) = text_font_pill_rect(state, tid) {
-        if pill.intersect(band).is_some() {
-            fill_rounded_rect_clipped(scratch, band, pill, 5, theme::SURFACE_BG);
-            stroke_rounded_rect_clipped(scratch, band, pill, 5, theme::SURFACE_BORDER);
-            let mut label = [b' '; 20];
-            let fam = font_family.as_ascii();
-            let mut n = 0usize;
-            for &b in fam {
-                label[n] = b;
-                n += 1;
-            }
-            label[n] = b' ';
-            n += 1;
-            let mut sb = [0u8; 20];
-            for &b in format_u64(font_size as u64, &mut sb) {
-                label[n] = b;
-                n += 1;
-            }
-            label[n] = b'P';
-            label[n + 1] = b'X';
-            n += 2;
-            toolbar::draw_ascii_5x7(
-                scratch,
-                band,
-                pill.x + 7,
-                pill.y + 6,
-                &label[..n],
-                theme::WHITE,
-            );
-
-            if let Some(src_ann) = state.caption_source_ann {
-                let p_rect = text_pos_btn_rect(pill);
-                let pos = state.tool_styles.get(src_ann.kind).text_pos;
-                let lbl = pos.short_label(src_ann.kind.is_linear_caption());
-                fill_rounded_rect_clipped(scratch, band, p_rect, 4, theme::ACTIVE_TINT);
-                toolbar::draw_ascii_5x7(
-                    scratch,
-                    band,
-                    p_rect.x + 5,
-                    p_rect.y + 4,
-                    lbl,
-                    theme::ACCENT_ORANGE,
-                );
-            }
-
-            let b_rect = text_bold_btn_rect(pill);
-            if bold {
-                fill_rounded_rect_clipped(scratch, band, b_rect, 4, theme::ACTIVE_TINT);
-            }
-            toolbar::draw_ascii_5x7(
-                scratch,
-                band,
-                b_rect.x + 6,
-                b_rect.y + 4,
-                b"B",
-                if bold { theme::ACCENT_ORANGE } else { theme::ICON_DEFAULT },
-            );
-
-            let i_rect = text_italic_btn_rect(pill);
-            if italic {
-                fill_rounded_rect_clipped(scratch, band, i_rect, 4, theme::ACTIVE_TINT);
-            }
-            toolbar::draw_ascii_5x7(
-                scratch,
-                band,
-                i_rect.x + 6,
-                i_rect.y + 4,
-                b"I",
-                if italic { theme::ACCENT_ORANGE } else { theme::ICON_DEFAULT },
-            );
-
-            let c_rect = text_color_btn_rect(pill);
-            let cx = c_rect.x as f32 + (c_rect.w as f32) * 0.5;
-            let cy = c_rect.y as f32 + (c_rect.h as f32) * 0.5;
-            crate::raster::draw_circle_fill_aa(
-                scratch,
-                band,
-                cx,
-                cy,
-                5.0,
-                ann.color | 0xFF00_0000,
-            );
-            crate::raster::draw_circle_ring_aa(scratch, band, cx, cy, 5.8, 0.7, theme::WHITE);
-        }
-    }
-
-    // High-contrast 2px vertical I-beam caret with 6px top/bottom serifs.
-    let caret_x = x0 + (tw as i32) + if tw > 0 { 2 } else { 1 };
-    let caret_y0 = y0;
-    let caret_y1 = y0 + (th as i32) - 1;
-
-    for y in caret_y0..=caret_y1 {
-        put_blend(scratch, band, caret_x, y, theme::ACCENT_ORANGE);
-        put_blend(scratch, band, caret_x + 1, y, theme::WHITE);
-    }
-    for dx in -2..=3 {
-        put_blend(scratch, band, caret_x + dx, caret_y0, theme::ACCENT_ORANGE);
-        put_blend(scratch, band, caret_x + dx, caret_y1, theme::ACCENT_ORANGE);
-    }
+    crate::canvas::render_text_edit_ui(
+        scratch,
+        band,
+        &state.store,
+        tid,
+        state.caption_source_ann,
+        &state.tool_styles,
+        state.text_font_size,
+        state.text_font_family,
+        state.text_bold,
+        state.text_italic,
+    );
 }
 
 /// Draws the real-time Dimension Pill Badge (`w × h`) at top-left of `selection`.

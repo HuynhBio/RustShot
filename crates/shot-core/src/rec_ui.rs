@@ -2,25 +2,18 @@
 //!
 //! Pure `#![no_std]` + `alloc`, zero OS dependencies.
 
-use alloc::vec::Vec;
+use core::ops::{Deref, DerefMut};
 
-use crate::annotation::{
-    apply_obb_resize as live_apply_resize, atan2_deg, caption_anchor_for_shape_at,
-    hit_test_obb_handle as live_hit_obb_handle, hit_test_rotate_handle as live_hit_rotate_handle,
-    is_box_resizable as live_is_box_shape, Annotation, AnnotationStore, FontFamily, OrientedBox,
-    RotateOrigin as LiveRotateOrigin, StrokeStyle, TextPosition, ToolKind, ToolStyleMap,
-};
-use crate::math::round_i32 as live_round_deg;
+use crate::annotation::{StrokeStyle, TextPosition, ToolKind};
+use crate::canvas::{CanvasPointerOutcome, DrawCanvas};
 use crate::mouse_fx::{CursorShape, MouseFxConfig, LARGE_CURSOR_COLORS};
 use crate::raster::{
-    draw_capsule_aa, draw_circle_fill_aa, draw_circle_ring_aa, draw_oriented_selection_box,
-    draw_rounded_rect_fill_aa, draw_rounded_rect_stroke_aa, render_annotations_band,
-    render_annotations_band_if, render_filters_onto_transparent_overlay,
+    draw_capsule_aa, draw_circle_fill_aa, draw_circle_ring_aa, draw_rounded_rect_fill_aa,
+    draw_rounded_rect_stroke_aa, render_annotations_band, render_annotations_band_if,
+    render_filters_onto_transparent_overlay,
 };
-use crate::state::ResizeHandle;
-use crate::toolbar::{
-    self, draw_ascii_5x7, ColorPickerHit, COLOR_POPUP_W, WHEEL_COLORS,
-};
+use crate::state::Modifiers;
+use crate::toolbar::{self, draw_ascii_5x7, ColorPickerHit, COLOR_POPUP_W};
 use crate::{theme, Rect};
 
 /// Mini control bar logical dimensions at `dpi_scale = 1.0`.
@@ -61,18 +54,6 @@ pub const LIVE_DRAW_TOOLS: [ToolKind; 15] = [
     ToolKind::Eraser,
 ];
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum LiveDragMode {
-    None,
-    Drawing,
-    Erasing { last_x: i32, last_y: i32 },
-    Moving { idx: usize, last_x: i32, last_y: i32 },
-    EditingPoint { idx: usize, is_p2: bool },
-    Rotating { idx: usize, start_angle_deg: f32 },
-    ResizingPencil { idx: usize, handle: ResizeHandle, origin_obb: OrientedBox },
-    ResizingBox { idx: usize, handle: ResizeHandle, origin_obb: OrientedBox },
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LiveColorDrag {
     None,
@@ -81,52 +62,41 @@ pub enum LiveColorDrag {
     Size,
 }
 
-/// Live on-screen annotation state active during screen recording (zero external crates).
+/// Live on-screen annotation state active during screen recording.
+///
+/// Embeds [`DrawCanvas`] (shared 1:1 with Screenshot mode) via `Deref`/`DerefMut` and only adds
+/// recording-specific toggle & color-picker popup state.
 #[derive(Clone, Debug)]
 pub struct LiveDrawState {
     pub enabled: bool,
-    pub tool: ToolKind,
-    pub tool_styles: ToolStyleMap,
     pub color_idx: u8,
-    pub active_color: u32,
-    pub stroke_style: StrokeStyle,
-    pub color_hue: u16,
-    pub color_sat: u8,
-    pub color_val: u8,
     pub color_picker_open: bool,
     pub popup_color_pos: Option<(i32, i32)>,
     pub popup_tool: ToolKind,
     pub color_drag: LiveColorDrag,
-    pub thickness: u8,
-    pub eraser_radius: u8,
-    pub counter_next: u16,
-    pub drawing: bool,
-    pub selected_ann: Option<usize>,
-    drag: LiveDragMode,
-    active_pencil_id: Option<u16>,
-    pencil_resize_origin: Vec<(i16, i16)>,
-    rotate_origin: Option<LiveRotateOrigin>,
-    pub editing_text_id: Option<u16>,
-    pub pending_caption_anchor: Option<(i32, i32, i32, bool)>,
-    pub caption_source_ann: Option<Annotation>,
-    pub caption_source_idx: Option<usize>,
-    pub text_needs_raster: Option<u16>,
-    pub text_font_size: u16,
-    pub text_font_family: FontFamily,
-    pub text_bold: bool,
-    pub text_italic: bool,
-    pub store: AnnotationStore,
+    pub canvas: DrawCanvas,
+}
+
+impl Deref for LiveDrawState {
+    type Target = DrawCanvas;
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.canvas
+    }
+}
+
+impl DerefMut for LiveDrawState {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.canvas
+    }
 }
 
 impl PartialEq for LiveDrawState {
     fn eq(&self, other: &Self) -> bool {
         self.enabled == other.enabled
-            && self.tool == other.tool
             && self.color_idx == other.color_idx
-            && self.thickness == other.thickness
-            && self.drawing == other.drawing
-            && self.selected_ann == other.selected_ann
-            && self.store == other.store
+            && self.canvas == other.canvas
     }
 }
 
@@ -143,63 +113,13 @@ impl LiveDrawState {
     pub const fn new() -> Self {
         Self {
             enabled: false,
-            tool: ToolKind::Pencil,
-            tool_styles: ToolStyleMap::new(FontFamily::Sans),
             color_idx: 0,
-            active_color: WHEEL_COLORS[0],
-            stroke_style: StrokeStyle::Solid,
-            color_hue: 21,
-            color_sat: 242,
-            color_val: 234,
             color_picker_open: false,
             popup_color_pos: None,
             popup_tool: ToolKind::Pencil,
             color_drag: LiveColorDrag::None,
-            thickness: 3,
-            eraser_radius: 14,
-            counter_next: 1,
-            drawing: false,
-            selected_ann: None,
-            drag: LiveDragMode::None,
-            active_pencil_id: None,
-            pencil_resize_origin: Vec::new(),
-            rotate_origin: None,
-            editing_text_id: None,
-            pending_caption_anchor: None,
-            caption_source_ann: None,
-            caption_source_idx: None,
-            text_needs_raster: None,
-            text_font_size: 24,
-            text_font_family: FontFamily::Sans,
-            text_bold: false,
-            text_italic: false,
-            store: AnnotationStore::new(),
+            canvas: DrawCanvas::new(),
         }
-    }
-
-    #[inline]
-    #[must_use]
-    pub const fn color(&self) -> u32 {
-        self.active_color
-    }
-
-    /// Returns the tool whose style can currently be edited, or `None` when in plain `Select`
-    /// mode with no annotation selected and no text being edited.
-    #[inline]
-    #[must_use]
-    pub fn active_style_tool(&self) -> Option<ToolKind> {
-        if self.editing_text_id.is_some() {
-            return Some(ToolKind::Text);
-        }
-        if self.tool == ToolKind::Select {
-            if let Some(sel_idx) = self.selected_ann {
-                if let Some(ann) = self.store.get(sel_idx) {
-                    return Some(ann.kind);
-                }
-            }
-            return None;
-        }
-        Some(self.tool)
     }
 
     #[inline]
@@ -207,258 +127,65 @@ impl LiveDrawState {
         if self.popup_color_pos.is_some() {
             return self.popup_tool;
         }
-        self.active_style_tool().unwrap_or(self.tool)
-    }
-
-    pub fn sync_from_tool_style(&mut self, tool: ToolKind) {
-        let st = self.tool_styles.get(tool);
-        if tool.has_color() {
-            self.active_color = st.color | 0xFF00_0000;
-            let (h, s, v) = toolbar::rgb_to_hsv(self.active_color);
-            if s > 0 {
-                self.color_hue = h;
-            }
-            self.color_sat = s;
-            self.color_val = v;
-        }
-        match tool {
-            ToolKind::Text => {
-                self.text_font_size = st.size as u16;
-                self.text_font_family = st.font_family;
-                self.text_bold = st.bold;
-                self.text_italic = st.italic;
-            }
-            ToolKind::Eraser => {
-                self.eraser_radius = st.size;
-            }
-            t if t.has_size() => {
-                self.thickness = st.size;
-            }
-            _ => {}
-        }
-        if tool.supports_stroke_style() {
-            self.stroke_style = st.stroke_style;
-        }
+        self.canvas.active_style_tool().unwrap_or(self.canvas.tool)
     }
 
     /// Sets any arbitrary ARGB8888 color (syncing HSV sliders, per-tool style, and selected shape/text).
     pub fn set_active_color(&mut self, color: u32) {
-        let col = color | 0xFF00_0000;
-        let (h, s, v) = toolbar::rgb_to_hsv(col);
         let target = self.style_target_tool();
-        self.tool_styles.get_mut(target).color = col;
-        self.active_color = col;
-        if s > 0 {
-            self.color_hue = h;
-        }
-        self.color_sat = s;
-        self.color_val = v;
-        if let Some(tid) = self.editing_text_id {
-            let _ = self.store.set_text_color(tid, col);
-        } else if let Some(sel_idx) = self.selected_ann {
-            if let Some(ann) = self.store.get_mut(sel_idx) {
-                ann.color = col;
-            }
-        }
+        self.canvas.set_active_color_for(target, color);
     }
 
     /// Updates active color directly from HSV `(h, s, v)` while dragging the picker.
     pub fn set_active_hsv(&mut self, h: u16, s: u8, v: u8) {
-        self.color_hue = h % 360;
-        self.color_sat = s;
-        self.color_val = v;
-        let col = toolbar::hsv_to_rgb(self.color_hue, s, v);
         let target = self.style_target_tool();
-        self.tool_styles.get_mut(target).color = col;
-        self.active_color = col;
-        if let Some(tid) = self.editing_text_id {
-            let _ = self.store.set_text_color(tid, col);
-        } else if let Some(sel_idx) = self.selected_ann {
-            if let Some(ann) = self.store.get_mut(sel_idx) {
-                ann.color = col;
-            }
-        }
-    }
-
-    pub fn set_tool_size(&mut self, tool: ToolKind, size: u8) {
-        let (min_s, max_s) = tool.size_range();
-        let clamped = size.clamp(min_s, max_s);
-        self.tool_styles.get_mut(tool).size = clamped;
-        match tool {
-            ToolKind::Text => {
-                self.text_font_size = clamped as u16;
-                if let Some(tid) = self.editing_text_id {
-                    if let Some(entry) = self.store.text_entry_mut(tid) {
-                        entry.font_size = clamped as u16;
-                    }
-                    self.text_needs_raster = Some(tid);
-                } else if let Some(sel_idx) = self.selected_ann {
-                    if let Some(ann) = self.store.get(sel_idx).copied() {
-                        if ann.kind == ToolKind::Text {
-                            if let Some(entry) = self.store.text_entry_mut(ann.extra_id) {
-                                entry.font_size = clamped as u16;
-                            }
-                            self.text_needs_raster = Some(ann.extra_id);
-                        }
-                    }
-                }
-            }
-            ToolKind::Eraser => self.eraser_radius = clamped,
-            _ => {
-                self.thickness = clamped;
-                if let Some(sel_idx) = self.selected_ann {
-                    if let Some(ann) = self.store.get_mut(sel_idx) {
-                        if ann.kind != ToolKind::Text {
-                            ann.thickness = clamped;
-                        }
-                    }
-                }
-            }
-        }
+        self.canvas.set_active_hsv_for(target, h, s, v);
     }
 
     pub fn set_tool_stroke_style(&mut self, tool: ToolKind, style: StrokeStyle) {
-        self.tool_styles.get_mut(tool).stroke_style = style;
-        self.stroke_style = style;
-        if let Some(sel_idx) = self.selected_ann {
-            if let Some(ann) = self.store.get_mut(sel_idx) {
-                if ann.kind.supports_stroke_style() {
-                    ann.stroke_style = style;
-                }
-            }
-        }
+        self.canvas.set_stroke_style_for(tool, style);
     }
 
     pub fn set_tool_text_pos(&mut self, tool: ToolKind, pos: TextPosition) {
-        self.tool_styles.get_mut(tool).text_pos = pos;
-        if let Some(src_ann) = self.caption_source_ann {
-            if src_ann.kind == tool {
-                if let Some((ax, ay, angle_mdeg, centered)) =
-                    caption_anchor_for_shape_at(&src_ann, self.text_font_size, pos)
-                {
-                    if self.pending_caption_anchor.is_some() {
-                        self.pending_caption_anchor = Some((ax, ay, angle_mdeg, centered));
-                    }
-                    if let Some(tid) = self.editing_text_id {
-                        if let Some(idx) = self
-                            .store
-                            .active()
-                            .iter()
-                            .rposition(|a| a.kind == ToolKind::Text && a.extra_id == tid)
-                        {
-                            if let Some(ann) = self.store.get_mut(idx) {
-                                let pt = (
-                                    ax.clamp(i16::MIN as i32, i16::MAX as i32) as i16,
-                                    ay.clamp(i16::MIN as i32, i16::MAX as i32) as i16,
-                                );
-                                ann.p1 = pt;
-                                ann.p2 = pt;
-                            }
-                        }
-                        if let Some(entry) = self.store.text_entry_mut(tid) {
-                            entry.angle_mdeg = angle_mdeg;
-                            entry.centered = centered;
-                            entry.caption_pos = pos;
-                            entry.caption_offset = (0, 0);
-                        }
-                    }
-                }
-            }
-        } else if let Some(sel_idx) = self.selected_ann {
-            if self.store.get(sel_idx).is_some_and(|a| a.kind == tool) {
-                for i in 0..self.store.len() {
-                    if let Some(ann) = self.store.get(i).copied() {
-                        if ann.kind == ToolKind::Text {
-                            if let Some(entry) = self.store.text_entry_mut(ann.extra_id) {
-                                if entry.parent_idx == Some(sel_idx) {
-                                    entry.caption_pos = pos;
-                                    entry.caption_offset = (0, 0);
-                                }
-                            }
-                        }
-                    }
-                }
-                self.store.sync_captions_for_parent(sel_idx);
-            }
-        }
+        self.canvas
+            .set_tool_text_pos(tool, pos, u16::MAX as u32, u16::MAX as u32);
     }
 
     pub fn nudge_editing_text(&mut self, dx: i32, dy: i32) {
-        if dx == 0 && dy == 0 {
-            return;
-        }
-        let Some(tid) = self.editing_text_id else {
-            return;
-        };
-        if let Some(idx) = self
-            .store
-            .active()
-            .iter()
-            .rposition(|a| a.kind == ToolKind::Text && a.extra_id == tid)
-        {
-            if let Some(ann) = self.store.get_mut(idx) {
-                let nx = (ann.p1.0 as i32 + dx).clamp(i16::MIN as i32, i16::MAX as i32) as i16;
-                let ny = (ann.p1.1 as i32 + dy).clamp(i16::MIN as i32, i16::MAX as i32) as i16;
-                ann.p1 = (nx, ny);
-                ann.p2 = (nx, ny);
-            }
-            self.store.add_caption_screen_offset(tid, dx, dy);
-        }
-    }
-
-    pub fn set_text_font_family(&mut self, family: FontFamily) {
-        self.text_font_family = family;
-        self.tool_styles.get_mut(ToolKind::Text).font_family = family;
-        let tid_opt = self.editing_text_id.or_else(|| {
-            self.selected_ann
-                .and_then(|i| self.store.get(i))
-                .filter(|a| a.kind == ToolKind::Text)
-                .map(|a| a.extra_id)
-        });
-        if let Some(tid) = tid_opt {
-            if let Some(entry) = self.store.text_entry_mut(tid) {
-                entry.font_family = family;
-            }
-            self.text_needs_raster = Some(tid);
-        }
+        self.canvas
+            .nudge_editing_text(dx, dy, u16::MAX as u32, u16::MAX as u32);
     }
 
     pub fn set_tool(&mut self, tool: ToolKind) {
         if tool != ToolKind::Text {
-            self.finish_text_edit();
+            self.canvas.finish_text_edit();
         }
-        if tool != ToolKind::Select {
-            self.selected_ann = None;
-            self.rotate_origin = None;
-        }
-        let next = if self.tool == tool && tool != ToolKind::Select {
+        let next = if self.canvas.tool == tool && tool != ToolKind::Select {
             ToolKind::Select
         } else {
             tool
         };
-        self.tool = next;
+        self.canvas.set_tool(next);
         if next == ToolKind::Select {
             self.color_picker_open = false;
             self.popup_color_pos = None;
             self.color_drag = LiveColorDrag::None;
         }
-        self.sync_from_tool_style(next);
     }
 
     pub fn cycle_tool(&mut self) {
         let pos = LIVE_DRAW_TOOLS
             .iter()
-            .position(|&t| t == self.tool)
+            .position(|&t| t == self.canvas.tool)
             .unwrap_or(0);
         let next = LIVE_DRAW_TOOLS[(pos + 1) % LIVE_DRAW_TOOLS.len()];
-        self.finish_text_edit();
-        self.tool = next;
+        self.canvas.finish_text_edit();
+        self.canvas.set_tool(next);
         if next == ToolKind::Select {
             self.color_picker_open = false;
             self.popup_color_pos = None;
             self.color_drag = LiveColorDrag::None;
         }
-        self.sync_from_tool_style(next);
     }
 
     pub fn set_color_idx(&mut self, idx: u8) {
@@ -467,22 +194,16 @@ impl LiveDrawState {
         self.set_active_color(col);
     }
 
-    /// Handles right-click on the live-draw canvas: toggles the floating per-tool Color & Style
-    /// Picker right at `(lx, ly)` (matching screenshot mode), or falls back to the Mini Control
-    /// Bar's embedded picker if the recording region is smaller than the popup.
-    pub fn handle_right_click(&mut self, lx: i32, ly: i32, region_w: u32, region_h: u32) -> bool {
-        if !self.enabled {
-            return false;
-        }
-        if self.popup_color_pos.take().is_some() {
-            self.color_drag = LiveColorDrag::None;
-            return true;
-        }
-        let Some(target) = self.active_style_tool() else {
-            return false;
-        };
+    fn open_popup_color_for(
+        &mut self,
+        target: ToolKind,
+        lx: i32,
+        ly: i32,
+        region_w: u32,
+        region_h: u32,
+    ) {
         self.popup_tool = target;
-        self.sync_from_tool_style(target);
+        self.canvas.sync_from_tool_style(target);
         let ph = toolbar::color_popup_height(target);
         let min_w = (COLOR_POPUP_W + 12) as u32;
         let min_h = (ph + 12) as u32;
@@ -498,18 +219,40 @@ impl LiveDrawState {
             self.color_picker_open = !self.color_picker_open;
             self.color_drag = LiveColorDrag::None;
         }
+    }
+
+    /// Handles right-click on the live-draw canvas: toggles the floating per-tool Color & Style
+    /// Picker right at `(lx, ly)` (matching screenshot mode), or falls back to the Mini Control
+    /// Bar's embedded picker if the recording region is smaller than the popup.
+    pub fn handle_right_click(&mut self, lx: i32, ly: i32, region_w: u32, region_h: u32) -> bool {
+        if !self.enabled {
+            return false;
+        }
+        if self.popup_color_pos.take().is_some() {
+            self.color_drag = LiveColorDrag::None;
+            return true;
+        }
+        let Some(target) = self.canvas.active_style_tool() else {
+            return false;
+        };
+        self.open_popup_color_for(target, lx, ly, region_w, region_h);
         true
     }
 
-    fn apply_picker_hit(&mut self, tool: ToolKind, hit: Option<ColorPickerHit>, close_embedded: bool) -> bool {
+    fn apply_picker_hit(
+        &mut self,
+        tool: ToolKind,
+        hit: Option<ColorPickerHit>,
+        close_embedded: bool,
+    ) -> bool {
         match hit {
             Some(ColorPickerHit::SvSquare { s, v }) => {
-                self.set_active_hsv(self.color_hue, s, v);
+                self.set_active_hsv(self.canvas.color_hue, s, v);
                 self.color_drag = LiveColorDrag::Sv;
                 true
             }
             Some(ColorPickerHit::HueSlider { h }) => {
-                self.set_active_hsv(h, self.color_sat, self.color_val);
+                self.set_active_hsv(h, self.canvas.color_sat, self.canvas.color_val);
                 self.color_drag = LiveColorDrag::Hue;
                 true
             }
@@ -518,15 +261,15 @@ impl LiveDrawState {
                 true
             }
             Some(ColorPickerHit::SizeSlider { size }) => {
-                self.set_tool_size(tool, size);
+                self.canvas.set_tool_size(tool, size);
                 self.color_drag = LiveColorDrag::Size;
                 true
             }
             Some(ColorPickerHit::SizeStep(dir)) => {
-                let cur = self.tool_styles.get(tool).size as i32;
+                let cur = self.canvas.tool_styles.get(tool).size as i32;
                 let step = tool.size_step() as i32 * (dir as i32);
                 let next = (cur + step).clamp(1, 255) as u8;
-                self.set_tool_size(tool, next);
+                self.canvas.set_tool_size(tool, next);
                 true
             }
             Some(ColorPickerHit::StrokeStyle(st)) => {
@@ -538,15 +281,15 @@ impl LiveDrawState {
                 true
             }
             Some(ColorPickerHit::FontFamily(fam)) => {
-                self.set_text_font_family(fam);
+                self.canvas.set_text_font_family(fam);
                 true
             }
             Some(ColorPickerHit::ToggleBold) => {
-                self.toggle_text_bold();
+                self.canvas.toggle_text_bold();
                 true
             }
             Some(ColorPickerHit::ToggleItalic) => {
-                self.toggle_text_italic();
+                self.canvas.toggle_text_italic();
                 true
             }
             Some(ColorPickerHit::Close | ColorPickerHit::Eyedropper) => {
@@ -570,7 +313,6 @@ impl LiveDrawState {
     }
 
     /// Handles left-button press when the right-click floating Color & Style Picker is open.
-    /// Returns `true` if the popup consumed the click.
     pub fn handle_popup_color_down(&mut self, lx: i32, ly: i32) -> bool {
         let Some((cx, cy)) = self.popup_color_pos else {
             return false;
@@ -589,17 +331,17 @@ impl LiveDrawState {
         match self.color_drag {
             LiveColorDrag::Sv => {
                 let (s, v) = toolbar::color_picker_sv_from_pos_for_tool(cx, cy, lx, ly, ptool);
-                self.set_active_hsv(self.color_hue, s, v);
+                self.set_active_hsv(self.canvas.color_hue, s, v);
                 true
             }
             LiveColorDrag::Hue => {
                 let h = toolbar::color_picker_hue_from_pos_for_tool(cy, ly, ptool);
-                self.set_active_hsv(h, self.color_sat, self.color_val);
+                self.set_active_hsv(h, self.canvas.color_sat, self.canvas.color_val);
                 true
             }
             LiveColorDrag::Size => {
                 let sz = toolbar::color_picker_size_from_pos(cx, lx, ptool);
-                self.set_tool_size(ptool, sz);
+                self.canvas.set_tool_size(ptool, sz);
                 true
             }
             LiveColorDrag::None => false,
@@ -616,583 +358,40 @@ impl LiveDrawState {
         }
     }
 
-    /// Starts a live stroke, Text entry, or Select/Move/Resize drag at `(lx, ly)` (region-local).
-    pub fn begin_stroke(&mut self, lx: i32, ly: i32) {
-        let p = (
-            lx.clamp(i16::MIN as i32, i16::MAX as i32) as i16,
-            ly.clamp(i16::MIN as i32, i16::MAX as i32) as i16,
-        );
-        self.finish_text_edit();
-
-        if self.tool == ToolKind::Select {
-            // 1. Check rotation knob & resize handles on currently selected annotation.
-            if let Some(sel_idx) = self.selected_ann {
-                if let Some(ann) = self.store.get(sel_idx).copied() {
-                    let obb = self.store.oriented_box(&ann);
-                    if ann.kind.is_rotatable() && live_hit_rotate_handle(&obb, lx, ly) {
-                        let pencil_pts = if ann.kind.is_freehand() {
-                            self.store.pencil_points(ann.extra_id).to_vec()
-                        } else {
-                            Vec::new()
-                        };
-                        self.rotate_origin = Some(LiveRotateOrigin {
-                            idx: sel_idx,
-                            deg: 0,
-                            base_rot_deg: ann.rot_deg,
-                            cx: obb.cx,
-                            cy: obb.cy,
-                            p1: ann.p1,
-                            p2: ann.p2,
-                            pencil_pts,
-                        });
-                        let start_angle_deg = atan2_deg(lx as f32 - obb.cx, ly as f32 - obb.cy);
-                        self.drag = LiveDragMode::Rotating {
-                            idx: sel_idx,
-                            start_angle_deg,
-                        };
-                        self.drawing = true;
-                        return;
-                    }
-                    if ann.kind.is_freehand() {
-                        if let Some(handle) = live_hit_obb_handle(&obb, lx, ly) {
-                            self.rotate_origin = None;
-                            self.pencil_resize_origin =
-                                self.store.pencil_points(ann.extra_id).to_vec();
-                            self.drag = LiveDragMode::ResizingPencil {
-                                idx: sel_idx,
-                                handle,
-                                origin_obb: obb,
-                            };
-                            self.drawing = true;
-                            return;
-                        }
-                    } else if live_is_box_shape(ann.kind) {
-                        if let Some(handle) = live_hit_obb_handle(&obb, lx, ly) {
-                            self.rotate_origin = None;
-                            self.drag = LiveDragMode::ResizingBox {
-                                idx: sel_idx,
-                                handle,
-                                origin_obb: obb,
-                            };
-                            self.drawing = true;
-                            return;
-                        }
-                    } else if ann.kind != ToolKind::Text && ann.kind != ToolKind::Counter {
-                        let d1 = (lx - ann.p1.0 as i32).abs().max((ly - ann.p1.1 as i32).abs());
-                        let d2 = (lx - ann.p2.0 as i32).abs().max((ly - ann.p2.1 as i32).abs());
-                        if d2 <= 10 {
-                            self.rotate_origin = None;
-                            self.drag = LiveDragMode::EditingPoint { idx: sel_idx, is_p2: true };
-                            self.drawing = true;
-                            return;
-                        }
-                        if d1 <= 10 {
-                            self.rotate_origin = None;
-                            self.drag = LiveDragMode::EditingPoint { idx: sel_idx, is_p2: false };
-                            self.drawing = true;
-                            return;
-                        }
-                    }
-                }
-            }
-            // 2. Hit-test existing drawn annotations (topmost first).
-            if let Some(hit_idx) = self.store.hit_test(lx, ly) {
-                let was_same = self.selected_ann == Some(hit_idx);
-                if !was_same {
-                    self.rotate_origin = None;
-                }
-                self.selected_ann = Some(hit_idx);
-                if let Some(ann) = self.store.get(hit_idx).copied() {
-                    if was_same && ann.kind == ToolKind::Text {
-                        self.editing_text_id = Some(ann.extra_id);
-                        self.drawing = false;
-                        self.drag = LiveDragMode::None;
-                        return;
-                    }
-                }
-                self.drag = LiveDragMode::Moving {
-                    idx: hit_idx,
-                    last_x: lx,
-                    last_y: ly,
-                };
-                self.drawing = true;
-                return;
-            }
-            self.selected_ann = None;
-            self.rotate_origin = None;
-            self.drag = LiveDragMode::None;
-            self.drawing = false;
-            return;
-        }
-
-        if self.tool == ToolKind::Eraser {
-            self.selected_ann = None;
-            self.rotate_origin = None;
-            self.erase_sweep(lx, ly, lx, ly);
-            self.drag = LiveDragMode::Erasing { last_x: lx, last_y: ly };
-            self.drawing = true;
-            return;
-        }
-
-        self.selected_ann = None;
-        self.rotate_origin = None;
-        match self.tool {
-            ToolKind::Pencil | ToolKind::Marker | ToolKind::Blur => {
-                let tool = self.tool;
-                self.drawing = true;
-                self.drag = LiveDragMode::Drawing;
-                let pid = self.store.begin_pencil_stroke(p);
-                self.active_pencil_id = Some(pid);
-                self.store.push(Annotation {
-                    kind: tool,
-                    color: self.color(),
-                    thickness: self.thickness.max(2),
-                    stroke_style: if tool.supports_stroke_style() {
-                        self.stroke_style
-                    } else {
-                        StrokeStyle::Solid
-                    },
-                    p1: p,
-                    p2: p,
-                    extra_id: pid,
-                    rot_deg: 0,
-                });
-            }
-            ToolKind::Counter => {
-                self.drawing = false;
-                self.drag = LiveDragMode::None;
-                self.active_pencil_id = None;
-                let val = self.counter_next;
-                self.counter_next = (val + 1).min(99);
-                self.store.push(Annotation {
-                    kind: ToolKind::Counter,
-                    color: self.color(),
-                    thickness: self.thickness,
-                    stroke_style: StrokeStyle::Solid,
-                    p1: p,
-                    p2: p,
-                    extra_id: val,
-                    rot_deg: 0,
-                });
-            }
-            ToolKind::Text => {
-                self.drawing = false;
-                self.drag = LiveDragMode::None;
-                self.active_pencil_id = None;
-                let tid = self.store.alloc_text(
-                    self.text_font_size,
-                    self.text_font_family,
-                    self.text_bold,
-                    self.text_italic,
-                );
-                self.store.push(Annotation {
-                    kind: ToolKind::Text,
-                    color: self.color(),
-                    thickness: self.thickness,
-                    stroke_style: StrokeStyle::Solid,
-                    p1: p,
-                    p2: p,
-                    extra_id: tid,
-                    rot_deg: 0,
-                });
-                self.editing_text_id = Some(tid);
-                self.text_needs_raster = Some(tid);
-            }
-            tool => {
-                self.drawing = true;
-                self.drag = LiveDragMode::Drawing;
-                self.active_pencil_id = None;
-                self.store.push(Annotation {
-                    kind: tool,
-                    color: self.color(),
-                    thickness: self.thickness,
-                    stroke_style: if tool.supports_stroke_style() {
-                        self.stroke_style
-                    } else {
-                        StrokeStyle::Solid
-                    },
-                    p1: p,
-                    p2: p,
-                    extra_id: 0,
-                    rot_deg: 0,
-                });
-            }
-        }
-    }
-
-    /// Adjusts stroke thickness (`1–24 px`) or Text font size (`12–96 px`) via mouse wheel.
-    pub fn handle_mouse_wheel(&mut self, delta: i32) {
-        if delta == 0 {
-            return;
-        }
-        let step: i32 = if delta > 0 { 1 } else { -1 };
-        if self.editing_text_id.is_some() || self.tool == ToolKind::Text {
-            self.adjust_text_size(delta);
-        } else if self.tool == ToolKind::Eraser {
-            self.eraser_radius = (self.eraser_radius as i32 + step * 3).clamp(6, 48) as u8;
-        } else if let Some(sel_idx) = self.selected_ann {
-            if let Some(ann) = self.store.get(sel_idx).copied() {
-                if ann.kind == ToolKind::Text {
-                    let tid = ann.extra_id;
-                    if let Some(entry) = self.store.text_entry_mut(tid) {
-                        let next = (entry.font_size as i32 + step * 2).clamp(12, 96) as u16;
-                        entry.font_size = next;
-                        self.text_font_size = next;
-                    }
-                    self.text_needs_raster = Some(tid);
-                } else if let Some(m) = self.store.get_mut(sel_idx) {
-                    let next = (m.thickness as i32 + step).clamp(1, 24) as u8;
-                    m.thickness = next;
-                    self.thickness = next;
-                }
-            }
-        } else {
-            self.thickness = (self.thickness as i32 + step).clamp(1, 24) as u8;
-        }
-    }
-
-    /// Losslessly rotates the currently selected annotation by `±15°` (zero cumulative drift).
-    pub fn rotate_selected(&mut self, ccw: bool) -> bool {
-        let Some(sel_idx) = self.selected_ann else {
-            return false;
-        };
-        let Some(old_ann) = self.store.get(sel_idx).copied() else {
-            return false;
-        };
-        let need_new = self
-            .rotate_origin
-            .as_ref()
-            .is_none_or(|o| o.idx != sel_idx);
-        if need_new {
-            let obb = self.store.oriented_box(&old_ann);
-            let pencil_pts = if old_ann.kind.is_freehand() {
-                self.store.pencil_points(old_ann.extra_id).to_vec()
-            } else {
-                Vec::new()
-            };
-            self.rotate_origin = Some(LiveRotateOrigin {
-                idx: sel_idx,
-                deg: 0,
-                base_rot_deg: old_ann.rot_deg,
-                cx: obb.cx,
-                cy: obb.cy,
-                p1: old_ann.p1,
-                p2: old_ann.p2,
-                pencil_pts,
-            });
-        }
-        if let Some(ref mut orig) = self.rotate_origin {
-            let delta = if ccw { -15 } else { 15 };
-            orig.deg = (orig.deg + delta).rem_euclid(360);
-            self.store.apply_rotation_from_snapshot(
-                sel_idx,
-                orig.p1,
-                orig.p2,
-                &orig.pencil_pts,
-                orig.base_rot_deg,
-                orig.cx,
-                orig.cy,
-                orig.deg,
-            );
-            return true;
-        }
-        false
-    }
-
-    /// Sweeps the vector partial eraser along `(x0, y0) -> (x1, y1)` in Live Record Draw.
-    fn erase_sweep(&mut self, x0: i32, y0: i32, x1: i32, y1: i32) {
-        if self
-            .store
-            .erase_sweep_line(x0, y0, x1, y1, self.eraser_radius as f32)
-            .is_some()
+    /// Starts a live stroke, text mini-toolbar click, or Select/Move/Rotate/Resize drag.
+    pub fn begin_stroke_in(&mut self, lx: i32, ly: i32, region_w: u32, region_h: u32) {
+        if let CanvasPointerOutcome::OpenTextColorPicker(px, py) =
+            self.canvas.begin_pointer(lx, ly, region_w, region_h)
         {
-            self.selected_ann = None;
-            self.rotate_origin = None;
+            self.open_popup_color_for(ToolKind::Text, px, py, region_w, region_h);
         }
     }
 
-    /// Deletes the currently selected annotation (`Delete` / `Backspace`).
-    pub fn delete_selected(&mut self) -> bool {
-        let Some(sel_idx) = self.selected_ann.take() else {
-            return false;
-        };
-        self.rotate_origin = None;
-        self.store.remove_at(sel_idx).is_some()
+    /// Starts a live stroke with unbounded region clamp (convenience wrapper).
+    pub fn begin_stroke(&mut self, lx: i32, ly: i32) {
+        self.begin_stroke_in(lx, ly, u16::MAX as u32, u16::MAX as u32);
     }
 
-    /// Re-opens Text editing when pressing `Enter` on a selected Text annotation.
-    pub fn edit_selected_text(&mut self) -> bool {
-        let Some(sel_idx) = self.selected_ann else {
-            return false;
-        };
-        if let Some(ann) = self.store.get(sel_idx).copied() {
-            if ann.kind == ToolKind::Text {
-                self.editing_text_id = Some(ann.extra_id);
-                return true;
-            }
-        }
-        false
+    /// Updates the in-progress live stroke/drag with Screenshot-identical `Shift` snapping.
+    pub fn update_stroke_with_mods(
+        &mut self,
+        lx: i32,
+        ly: i32,
+        mods: Modifiers,
+        region_w: u32,
+        region_h: u32,
+    ) {
+        let _ = self.canvas.move_pointer(lx, ly, mods, region_w, region_h);
     }
 
-    /// Returns `true` when actively typing Text OR right after drawing an Arrow/Dimension/Shape
-    /// so the user can immediately type a note without switching to the Text tool.
-    #[inline]
-    #[must_use]
-    pub const fn can_accept_text_input(&self) -> bool {
-        self.editing_text_id.is_some() || self.pending_caption_anchor.is_some()
-    }
-
-    /// Appends UTF-8 text (including Vietnamese) to the active live Text annotation, or spawns
-    /// a new live caption at `pending_caption_anchor` immediately after drawing an Arrow/Shape.
-    pub fn handle_text_input(&mut self, text: &str) {
-        if text.is_empty() {
-            return;
-        }
-        let tid = if let Some(existing) = self.editing_text_id {
-            existing
-        } else if let Some((ax, ay, angle_mdeg, centered)) = self.pending_caption_anchor.take() {
-            let new_id = self.store.alloc_text(
-                self.text_font_size,
-                self.text_font_family,
-                self.text_bold,
-                self.text_italic,
-            );
-            let cap_pos = self
-                .caption_source_ann
-                .map_or(TextPosition::Top, |a| self.tool_styles.get(a.kind).text_pos);
-            if let Some(entry) = self.store.text_entry_mut(new_id) {
-                entry.angle_mdeg = angle_mdeg;
-                entry.centered = centered;
-                entry.parent_idx = self.caption_source_idx;
-                entry.caption_pos = cap_pos;
-                entry.caption_offset = (0, 0);
-            }
-            let pt = (
-                ax.clamp(i16::MIN as i32, i16::MAX as i32) as i16,
-                ay.clamp(i16::MIN as i32, i16::MAX as i32) as i16,
-            );
-            self.store.push(Annotation {
-                kind: ToolKind::Text,
-                color: self.color(),
-                thickness: 3,
-                stroke_style: StrokeStyle::Solid,
-                p1: pt,
-                p2: pt,
-                extra_id: new_id,
-                rot_deg: 0,
-            });
-            self.editing_text_id = Some(new_id);
-            new_id
-        } else {
-            return;
-        };
-        if let Some(entry) = self.store.text_entry_mut(tid) {
-            entry.text.push_str(text);
-            self.text_needs_raster = Some(tid);
-        }
-    }
-
-    /// Deletes the last UTF-8 character from the active live Text annotation.
-    pub fn handle_backspace(&mut self) {
-        let Some(tid) = self.editing_text_id else {
-            return;
-        };
-        if let Some(entry) = self.store.text_entry_mut(tid) {
-            entry.text.pop();
-            self.text_needs_raster = Some(tid);
-        }
-    }
-
-    /// Cycles font family (`Sans` -> `Serif` -> `Mono`) on the active live Text annotation.
-    pub fn cycle_text_font(&mut self) {
-        self.set_text_font_family(self.text_font_family.next());
-    }
-
-    /// Adjusts live text font size via mouse wheel (`10..=96`).
-    pub fn adjust_text_size(&mut self, delta: i32) {
-        let step = if delta > 0 { 2i32 } else { -2i32 };
-        let next = ((self.text_font_size as i32) + step).clamp(10, 96) as u8;
-        self.set_tool_size(ToolKind::Text, next);
-    }
-
-    pub fn toggle_text_bold(&mut self) {
-        self.text_bold = !self.text_bold;
-        self.tool_styles.get_mut(ToolKind::Text).bold = self.text_bold;
-        let tid_opt = self.editing_text_id.or_else(|| {
-            self.selected_ann
-                .and_then(|i| self.store.get(i))
-                .filter(|a| a.kind == ToolKind::Text)
-                .map(|a| a.extra_id)
-        });
-        if let Some(tid) = tid_opt {
-            if let Some(entry) = self.store.text_entry_mut(tid) {
-                entry.bold = self.text_bold;
-                self.text_needs_raster = Some(tid);
-            }
-        }
-    }
-
-    pub fn toggle_text_italic(&mut self) {
-        self.text_italic = !self.text_italic;
-        self.tool_styles.get_mut(ToolKind::Text).italic = self.text_italic;
-        let tid_opt = self.editing_text_id.or_else(|| {
-            self.selected_ann
-                .and_then(|i| self.store.get(i))
-                .filter(|a| a.kind == ToolKind::Text)
-                .map(|a| a.extra_id)
-        });
-        if let Some(tid) = tid_opt {
-            if let Some(entry) = self.store.text_entry_mut(tid) {
-                entry.italic = self.text_italic;
-                self.text_needs_raster = Some(tid);
-            }
-        }
-    }
-
-    pub fn finish_text_edit(&mut self) {
-        self.editing_text_id = None;
-        self.pending_caption_anchor = None;
-        self.caption_source_ann = None;
-        self.caption_source_idx = None;
-    }
-
-    /// Updates the in-progress live stroke or Select move/resize drag to `(lx, ly)`.
+    /// Updates the in-progress live stroke without modifier keys.
     pub fn update_stroke(&mut self, lx: i32, ly: i32) {
-        if !self.drawing {
-            return;
-        }
-        let p = (
-            lx.clamp(i16::MIN as i32, i16::MAX as i32) as i16,
-            ly.clamp(i16::MIN as i32, i16::MAX as i32) as i16,
-        );
-        match self.drag {
-            LiveDragMode::Drawing => {
-                if let Some(pid) = self.active_pencil_id {
-                    self.store.append_pencil_point(pid, p);
-                    if let Some(last) = self.store.last_active_mut() {
-                        last.p2 = p;
-                    }
-                } else if let Some(last) = self.store.last_active_mut() {
-                    last.p2 = p;
-                }
-            }
-            LiveDragMode::Erasing { last_x, last_y } => {
-                self.erase_sweep(last_x, last_y, lx, ly);
-                self.drag = LiveDragMode::Erasing { last_x: lx, last_y: ly };
-            }
-            LiveDragMode::Moving { idx, last_x, last_y } => {
-                let dx = lx - last_x;
-                let dy = ly - last_y;
-                if dx != 0 || dy != 0 {
-                    self.rotate_origin = None;
-                    self.store.translate(idx, dx, dy);
-                    self.drag = LiveDragMode::Moving { idx, last_x: lx, last_y: ly };
-                }
-            }
-            LiveDragMode::EditingPoint { idx, is_p2 } => {
-                if let Some(ann) = self.store.get_mut(idx) {
-                    if is_p2 {
-                        ann.p2 = p;
-                    } else {
-                        ann.p1 = p;
-                    }
-                }
-                self.store.sync_captions_for_parent(idx);
-            }
-            LiveDragMode::Rotating {
-                idx,
-                start_angle_deg,
-            } => {
-                if let Some(ref mut orig) = self.rotate_origin {
-                    let cur_angle = atan2_deg(lx as f32 - orig.cx, ly as f32 - orig.cy);
-                    orig.deg = live_round_deg(cur_angle - start_angle_deg).rem_euclid(360);
-                    self.store.apply_rotation_from_snapshot(
-                        idx,
-                        orig.p1,
-                        orig.p2,
-                        &orig.pencil_pts,
-                        orig.base_rot_deg,
-                        orig.cx,
-                        orig.cy,
-                        orig.deg,
-                    );
-                }
-            }
-            LiveDragMode::ResizingPencil {
-                idx,
-                handle,
-                origin_obb,
-            } => {
-                let (local_x, local_y) = origin_obb.screen_to_local(lx, ly);
-                let next_local = live_apply_resize(origin_obb.local_rect, handle, local_x, local_y);
-                self.store.scale_pencil_oriented(
-                    idx,
-                    &self.pencil_resize_origin,
-                    origin_obb,
-                    next_local,
-                );
-            }
-            LiveDragMode::ResizingBox {
-                idx,
-                handle,
-                origin_obb,
-            } => {
-                let (local_x, local_y) = origin_obb.screen_to_local(lx, ly);
-                let next_local = live_apply_resize(origin_obb.local_rect, handle, local_x, local_y);
-                self.store.resize_box_oriented(idx, origin_obb, next_local);
-            }
-            LiveDragMode::None => {}
-        }
+        self.update_stroke_with_mods(lx, ly, Modifiers::default(), u16::MAX as u32, u16::MAX as u32);
     }
 
-    /// Finishes the active stroke and arms `pending_caption_anchor` (centered & aligned along
-    /// the shaft for Arrow/Dimension/Line, centered for Box/Circle) for immediate caption typing.
+    /// Finishes the active stroke and arms `pending_caption_anchor`.
     pub fn end_stroke(&mut self) {
-        let was_drawing = self.drag == LiveDragMode::Drawing;
-        self.drawing = false;
-        self.drag = LiveDragMode::None;
-        self.active_pencil_id = None;
-        if !was_drawing {
-            return;
-        }
-        if let Some(ann) = self.store.active().last().copied() {
-            if ann.kind.supports_caption() {
-                let parent_idx = self.store.len().saturating_sub(1);
-                let pos = self.tool_styles.get(ann.kind).text_pos;
-                self.pending_caption_anchor =
-                    caption_anchor_for_shape_at(&ann, self.text_font_size, pos);
-                self.caption_source_ann = Some(ann);
-                self.caption_source_idx = Some(parent_idx);
-            }
-        }
-    }
-
-    /// Undoes the most recent live stroke.
-    pub fn undo(&mut self) {
-        self.end_stroke();
-        self.finish_text_edit();
-        self.selected_ann = None;
-        self.rotate_origin = None;
-        let _ = self.store.undo();
-    }
-
-    /// Redoes the most recently undone live stroke.
-    pub fn redo(&mut self) {
-        self.end_stroke();
-        self.finish_text_edit();
-        self.selected_ann = None;
-        self.rotate_origin = None;
-        let _ = self.store.redo();
-    }
-
-    /// Clears all live strokes from the screen and video.
-    pub fn clear(&mut self) {
-        self.end_stroke();
-        self.finish_text_edit();
-        self.selected_ann = None;
-        self.rotate_origin = None;
-        self.counter_next = 1;
-        self.store = AnnotationStore::new();
+        self.canvas.end_pointer();
     }
 
     /// Composites all active live strokes & blur/pixelate redaction regions onto a `(w × h)`
@@ -1215,11 +414,30 @@ impl LiveDrawState {
         });
     }
 
-    /// Renders live preview onto a true 32-bit ARGB composited overlay (Linux X11 `X11LiveOverlay`).
-    ///
-    /// Skips running `Pixelate`/`Blur` on the transparent `0x0000_0000` buffer (which would turn
-    /// transparent pixels into solid black `0xFF00_0000`!) and instead draws non-intrusive
-    /// translucent indicators so `XShmGetImage` captures the real underlying pixels for real blurring.
+    /// Shared screen-only chrome (floating Text Edit mini-toolbar + OBB selection handles +
+    /// right-click floating HSV Color Picker) rendered on top of live overlays.
+    fn render_overlay_chrome(&self, pixels: &mut [u32], band: Rect) {
+        self.canvas.render_editing_text_ui(pixels, band);
+        self.canvas.render_selection_chrome(pixels, band);
+        if let Some((cx, cy)) = self.popup_color_pos {
+            let tool = self.popup_tool;
+            let style = self.tool_styles.get(tool);
+            toolbar::render_color_popup_band(
+                pixels,
+                band,
+                cx,
+                cy,
+                tool,
+                style,
+                self.color_hue,
+                self.color_sat,
+                self.color_val,
+            );
+        }
+    }
+
+    /// Renders live preview onto a true 32-bit ARGB composited overlay when no desktop background
+    /// snapshot is available.
     pub fn render_preview_on_argb_overlay(&self, pixels: &mut [u32], w: u32, h: u32) {
         if (self.store.is_empty() && self.popup_color_pos.is_none())
             || w == 0
@@ -1255,8 +473,6 @@ impl LiveDrawState {
                         0x99EA_580C,
                     );
                 } else if ann.kind == ToolKind::Blur {
-                    // Subtle translucent frost trail while Live Draw is open; leaves real pixels
-                    // visible underneath so the video frame receives true smooth blur.
                     let half_w = ((ann.thickness.saturating_mul(3)).max(12) as f32) * 0.5;
                     let pts = self.store.pencil_points(ann.extra_id);
                     if pts.len() >= 2 {
@@ -1287,74 +503,12 @@ impl LiveDrawState {
                 }
             }
         }
-        if let Some(tid) = self.editing_text_id {
-            if let Some(ann) = self
-                .store
-                .active()
-                .iter()
-                .rev()
-                .find(|a| a.kind == ToolKind::Text && a.extra_id == tid)
-            {
-                let (gw, gh) = self
-                    .store
-                    .text_entry(tid)
-                    .map_or((0, self.text_font_size as i32), |e| {
-                        (e.width as i32, (e.height as i32).max(e.font_size as i32))
-                    });
-                let cx = (ann.p1.0 as i32 + gw + 2) as f32;
-                let cy0 = ann.p1.1 as f32;
-                let cy1 = cy0 + (gh.max(16) as f32);
-                draw_capsule_aa(pixels, band, cx, cy0, cx, cy1, 1.0, theme::ACCENT_ORANGE);
-            }
-        }
-        if let Some(sel_idx) = self.selected_ann {
-            if let Some(ann) = self.store.get(sel_idx) {
-                let obb = self.store.oriented_box(ann);
-                let is_box = matches!(
-                    ann.kind,
-                    ToolKind::Pencil
-                        | ToolKind::Marker
-                        | ToolKind::Blur
-                        | ToolKind::RectOutline
-                        | ToolKind::RectFilled
-                        | ToolKind::Circle
-                        | ToolKind::CircleFilled
-                        | ToolKind::Pixelate
-                );
-                draw_oriented_selection_box(pixels, band, &obb, is_box, ann.kind.is_rotatable());
-            }
-        }
-        if let Some((cx, cy)) = self.popup_color_pos {
-            let tool = self.popup_tool;
-            let style = self.tool_styles.get(tool);
-            toolbar::render_color_popup_band(
-                pixels,
-                band,
-                cx,
-                cy,
-                tool,
-                style,
-                self.color_hue,
-                self.color_sat,
-                self.color_val,
-            );
-        }
+        self.render_overlay_chrome(pixels, band);
     }
 
-    /// Returns `true` if any active live annotation is a `Pixelate` or `Blur` filter.
-    #[inline]
-    #[must_use]
-    pub fn has_privacy_filters(&self) -> bool {
-        self.store
-            .active()
-            .iter()
-            .any(|a| matches!(a.kind, ToolKind::Pixelate | ToolKind::Blur))
-    }
-
-    /// Renders live preview onto a per-pixel alpha transparent overlay (`hwnd_draw` on Windows).
-    ///
-    /// When `bg_pixels` (`w × h` real desktop pixels) is provided, `Pixelate` and `Blur` render
-    /// **real live mosaic & smooth blur** directly on screen instead of dark placeholder shapes.
+    /// Renders live preview onto a per-pixel alpha transparent overlay (`hwnd_draw` on Windows,
+    /// `X11LiveOverlay` on Linux X11). When `bg_pixels` (`w × h` real desktop pixels) is provided,
+    /// `Pixelate` and `Blur` execute the exact Screenshot algorithms directly on screen.
     pub fn render_preview_on_overlay_with_bg(
         &self,
         pixels: &mut [u32],
@@ -1401,66 +555,10 @@ impl LiveDrawState {
                 }
             }
         }
-        // Draw live orange caret when actively typing a Text annotation (never baked into video).
-        if let Some(tid) = self.editing_text_id {
-            if let Some(ann) = self
-                .store
-                .active()
-                .iter()
-                .rev()
-                .find(|a| a.kind == ToolKind::Text && a.extra_id == tid)
-            {
-                let (gw, gh) = self
-                    .store
-                    .text_entry(tid)
-                    .map_or((0, self.text_font_size as i32), |e| {
-                        (e.width as i32, (e.height as i32).max(e.font_size as i32))
-                    });
-                let cx = (ann.p1.0 as i32 + gw + 2) as f32;
-                let cy0 = ann.p1.1 as f32;
-                let cy1 = cy0 + (gh.max(16) as f32);
-                draw_capsule_aa(pixels, band, cx, cy0, cx, cy1, 1.0, theme::ACCENT_ORANGE);
-            }
-        }
-        // Draw oriented selection outline + grab handles + rotation knob (screen-only).
-        if let Some(sel_idx) = self.selected_ann {
-            if let Some(ann) = self.store.get(sel_idx) {
-                let obb = self.store.oriented_box(ann);
-                let is_box = matches!(
-                    ann.kind,
-                    ToolKind::Pencil
-                        | ToolKind::Marker
-                        | ToolKind::Blur
-                        | ToolKind::RectOutline
-                        | ToolKind::RectFilled
-                        | ToolKind::Circle
-                        | ToolKind::CircleFilled
-                        | ToolKind::Pixelate
-                );
-                draw_oriented_selection_box(pixels, band, &obb, is_box, ann.kind.is_rotatable());
-            }
-        }
-        // Draw floating right-click HSV Color Picker directly on the overlay when open.
-        if let Some((cx, cy)) = self.popup_color_pos {
-            let tool = self.popup_tool;
-            let style = self.tool_styles.get(tool);
-            toolbar::render_color_popup_band(
-                pixels,
-                band,
-                cx,
-                cy,
-                tool,
-                style,
-                self.color_hue,
-                self.color_sat,
-                self.color_val,
-            );
-        }
+        self.render_overlay_chrome(pixels, band);
     }
 
-    /// Renders live preview onto a color-keyed transparent overlay (`hwnd_draw` on Windows):
-    /// normal strokes render directly, while `ToolKind::Pixelate` redaction zones draw a crisp
-    /// dark mosaic indicator frame so the user sees which areas are censored on screen.
+    /// Renders live preview onto a color-keyed transparent overlay (legacy fallback).
     pub fn render_preview_on_overlay(&self, pixels: &mut [u32], w: u32, h: u32) {
         if (self.store.is_empty() && self.popup_color_pos.is_none())
             || w == 0
@@ -1494,8 +592,6 @@ impl LiveDrawState {
                     theme::ACCENT_ORANGE,
                 );
             } else if ann.kind == ToolKind::Blur {
-                // On transparent overlay, draw a frosted dark stroke indicator so the user sees
-                // the live blur brush trail (the actual video frame receives the smooth 2-pass blur).
                 let half_w = ((ann.thickness.saturating_mul(3)).max(12) as f32) * 0.5;
                 let pts = self.store.pencil_points(ann.extra_id);
                 if pts.len() >= 2 {
@@ -1525,65 +621,7 @@ impl LiveDrawState {
                 }
             }
         }
-        // Draw live orange caret when actively typing a Text annotation (never baked into video).
-        if let Some(tid) = self.editing_text_id {
-            if let Some(ann) = self
-                .store
-                .active()
-                .iter()
-                .rev()
-                .find(|a| a.kind == ToolKind::Text && a.extra_id == tid)
-            {
-                let (gw, gh) = self
-                    .store
-                    .text_entry(tid)
-                    .map_or((0, self.text_font_size as i32), |e| {
-                        (e.width as i32, (e.height as i32).max(e.font_size as i32))
-                    });
-                let cx = (ann.p1.0 as i32 + gw + 2) as f32;
-                let cy0 = ann.p1.1 as f32;
-                let cy1 = cy0 + (gh.max(16) as f32);
-                draw_capsule_aa(pixels, band, cx, cy0, cx, cy1, 1.0, theme::ACCENT_ORANGE);
-            }
-        }
-        // Draw oriented selection outline + grab handles + rotation knob (screen-only).
-        if let Some(sel_idx) = self.selected_ann {
-            if let Some(ann) = self.store.get(sel_idx) {
-                let obb = self.store.oriented_box(ann);
-                let is_box = ann.kind.is_freehand() || live_is_box_shape(ann.kind);
-                draw_oriented_selection_box(pixels, band, &obb, is_box, ann.kind.is_rotatable());
-                if !is_box && ann.kind != ToolKind::Text && ann.kind != ToolKind::Counter {
-                    for pt in [ann.p1, ann.p2] {
-                        draw_circle_fill_aa(pixels, band, pt.0 as f32, pt.1 as f32, 5.0, theme::WHITE);
-                        draw_circle_ring_aa(
-                            pixels,
-                            band,
-                            pt.0 as f32,
-                            pt.1 as f32,
-                            5.0,
-                            1.1,
-                            theme::ACCENT_ORANGE,
-                        );
-                    }
-                }
-            }
-        }
-        // Right-click floating per-tool Color & Style Picker (screen-only, never baked into video).
-        if let Some((cx, cy)) = self.popup_color_pos {
-            let ptool = self.popup_tool;
-            let style = self.tool_styles.get(ptool);
-            toolbar::render_color_popup_band(
-                pixels,
-                band,
-                cx,
-                cy,
-                ptool,
-                style,
-                self.color_hue,
-                self.color_sat,
-                self.color_val,
-            );
-        }
+        self.render_overlay_chrome(pixels, band);
     }
 }
 
@@ -1928,7 +966,7 @@ impl RecordSessionState {
     #[must_use]
     pub const fn color_picker_center(&self) -> (i32, i32) {
         let top = (self.draw_row_y() + REC_BAR_DRAW_H) as i32;
-        let ph = toolbar::color_popup_height(self.live_draw.tool);
+        let ph = toolbar::color_popup_height(self.live_draw.canvas.tool);
         ((REC_BAR_W / 2) as i32, top + ph / 2 + 4)
     }
 
@@ -1940,7 +978,7 @@ impl RecordSessionState {
         if self.live_draw.enabled {
             let h = base + REC_BAR_DRAW_H;
             if self.live_draw.color_picker_open {
-                let ph = toolbar::color_popup_height(self.live_draw.tool) as u32;
+                let ph = toolbar::color_popup_height(self.live_draw.canvas.tool) as u32;
                 h + ph + 10
             } else {
                 h

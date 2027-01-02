@@ -21,7 +21,7 @@ use shot_core::rec_ui::{
     RecordFormat, RecordInitOptions, RecordPhase, RecordSessionState, REC_BAR_H, REC_BAR_MAX_H,
     REC_BAR_W,
 };
-use shot_core::{err, RawImage, Rect};
+use shot_core::{err, CursorKind, KeyCode, Modifiers, RawImage, Rect};
 
 use super::dl::DynLib;
 use super::io::{monotonic_micros, write_file_bytes};
@@ -70,14 +70,20 @@ type XFreeCursorFn = unsafe extern "C" fn(*mut c_void, c_ulong) -> c_int;
 type XDefineCursorFn = unsafe extern "C" fn(*mut c_void, c_ulong, c_ulong) -> c_int;
 
 #[inline]
-fn x11_cursor_glyph_for_tool(tool: shot_core::ToolKind) -> c_uint {
-    match tool {
-        shot_core::ToolKind::Select => 68,                           // XC_left_ptr
-        shot_core::ToolKind::Text => 152,                            // XC_xterm
-        shot_core::ToolKind::Pencil => 86,                           // XC_pencil
-        shot_core::ToolKind::Marker | shot_core::ToolKind::Blur => 124, // XC_spraycan
-        shot_core::ToolKind::Eraser => 24,                           // XC_circle
-        _ => 34,                                                     // XC_crosshair
+fn x11_cursor_glyph_for_kind(kind: CursorKind) -> c_uint {
+    match kind {
+        CursorKind::Arrow => 68,       // XC_left_ptr
+        CursorKind::Crosshair => 34,   // XC_crosshair
+        CursorKind::IBeam => 152,      // XC_xterm
+        CursorKind::Hand => 60,        // XC_hand2
+        CursorKind::Move => 52,        // XC_fleur
+        CursorKind::SizeNwSe => 134,   // XC_top_left_corner
+        CursorKind::SizeNeSw => 136,   // XC_top_right_corner
+        CursorKind::SizeNs => 116,     // XC_sb_v_double_arrow
+        CursorKind::SizeEw => 108,     // XC_sb_h_double_arrow
+        CursorKind::Pencil => 86,      // XC_pencil
+        CursorKind::Highlighter => 124, // XC_spraycan
+        CursorKind::Eraser => 24,      // XC_circle
     }
 }
 
@@ -1791,6 +1797,7 @@ pub fn run_recording_session(
         let mut draw_mapped = false;
         let mut active_xcur: c_ulong = 0;
         let mut active_xcur_glyph: c_uint = 0;
+        let mut hover_draw_pos: (i32, i32) = (-1, -1);
 
         let mut bar_buf = vec![0xFF18_1A1Fu32; (REC_BAR_W as usize) * (REC_BAR_MAX_H as usize)];
         let mut bar_h = REC_BAR_H;
@@ -1897,7 +1904,11 @@ pub fn run_recording_session(
                 let want_glyph = if session.live_draw.popup_color_pos.is_some() {
                     68 // XC_left_ptr
                 } else {
-                    x11_cursor_glyph_for_tool(session.live_draw.tool)
+                    x11_cursor_glyph_for_kind(
+                        session
+                            .live_draw
+                            .cursor_kind_at(hover_draw_pos.0, hover_draw_pos.1),
+                    )
                 };
                 if want_glyph != active_xcur_glyph {
                     if let (Some(mk), Some(def)) = (x_create_cur, x_define_cur) {
@@ -2190,7 +2201,7 @@ pub fn run_recording_session(
                     EV_EXPOSE => needs_redraw = true,
                     EV_MOTION_NOTIFY => {
                         let m = ev.motion;
-                        if m.window == draw_win && session.live_draw.drawing {
+                        if m.window == draw_win {
                             let sx = if ui_region.w > 0 {
                                 ((m.x as i64) * (region.w as i64) / (ui_region.w as i64)) as i32
                             } else {
@@ -2201,8 +2212,24 @@ pub fn run_recording_session(
                             } else {
                                 m.y
                             };
-                            session.live_draw.update_stroke(sx, sy);
-                            ovl_dirty = true;
+                            hover_draw_pos = (sx, sy);
+                            if session.live_draw.handle_popup_color_drag(sx, sy) {
+                                needs_redraw = true;
+                                ovl_dirty = true;
+                            } else if session.live_draw.drawing {
+                                let mods = Modifiers {
+                                    shift: (m.state & 1) != 0,
+                                    ctrl: (m.state & 4) != 0,
+                                };
+                                session.live_draw.update_stroke_with_mods(
+                                    sx,
+                                    sy,
+                                    mods,
+                                    region.w,
+                                    region.h,
+                                );
+                                ovl_dirty = true;
+                            }
                         } else if session.handle_color_picker_drag(m.x, m.y) {
                             needs_redraw = true;
                         } else if let Some((ox, oy)) = dragging {
@@ -2215,11 +2242,32 @@ pub fn run_recording_session(
                     EV_BUTTON_PRESS => {
                         let b = ev.button;
                         if b.button == 3 && session.live_draw.enabled {
-                            session.live_draw.color_picker_open =
-                                !session.live_draw.color_picker_open;
-                            session.live_draw.popup_color_pos = None;
-                            session.live_draw.color_drag = shot_core::rec_ui::LiveColorDrag::None;
-                            needs_redraw = true;
+                            if b.window == draw_win {
+                                let sx = if ui_region.w > 0 {
+                                    ((b.x as i64) * (region.w as i64) / (ui_region.w as i64)) as i32
+                                } else {
+                                    b.x
+                                };
+                                let sy = if ui_region.h > 0 {
+                                    ((b.y as i64) * (region.h as i64) / (ui_region.h as i64)) as i32
+                                } else {
+                                    b.y
+                                };
+                                if session
+                                    .live_draw
+                                    .handle_right_click(sx, sy, region.w, region.h)
+                                {
+                                    needs_redraw = true;
+                                    ovl_dirty = true;
+                                }
+                            } else {
+                                session.live_draw.color_picker_open =
+                                    !session.live_draw.color_picker_open;
+                                session.live_draw.popup_color_pos = None;
+                                session.live_draw.color_drag =
+                                    shot_core::rec_ui::LiveColorDrag::None;
+                                needs_redraw = true;
+                            }
                         } else if b.window == draw_win && b.button == 1 && session.live_draw.enabled {
                             let sx = if ui_region.w > 0 {
                                 ((b.x as i64) * (region.w as i64) / (ui_region.w as i64)) as i32
@@ -2231,8 +2279,16 @@ pub fn run_recording_session(
                             } else {
                                 b.y
                             };
-                            session.live_draw.begin_stroke(sx, sy);
-                            ovl_dirty = true;
+                            if session.live_draw.handle_popup_color_down(sx, sy) {
+                                needs_redraw = true;
+                                ovl_dirty = true;
+                            } else {
+                                session
+                                    .live_draw
+                                    .begin_stroke_in(sx, sy, region.w, region.h);
+                                needs_redraw = true;
+                                ovl_dirty = true;
+                            }
                         } else if b.button == 1 {
                             if session.handle_color_picker_down(b.x, b.y) {
                                 needs_redraw = true;
@@ -2310,6 +2366,8 @@ pub fn run_recording_session(
                     EV_KEY_PRESS => {
                         let mut k = ev.key;
                         let sym = x_lookup_ks(&mut k, 0);
+                        let shift = (k.state & 1) != 0;
+                        let ctrl = (k.state & 4) != 0;
                         if session.live_draw.can_accept_text_input() {
                             if sym == XK_ESCAPE || sym == XK_RETURN {
                                 session.live_draw.finish_text_edit();
@@ -2317,7 +2375,23 @@ pub fn run_recording_session(
                                 session.live_draw.handle_backspace();
                             } else if sym == 0xff09 {
                                 session.live_draw.cycle_text_font();
-                            } else if (0x20..=0x7e).contains(&sym) {
+                            } else if ctrl && (sym == 0x62 || sym == 0x42) {
+                                session.live_draw.toggle_text_bold();
+                            } else if ctrl && (sym == 0x69 || sym == 0x49) {
+                                session.live_draw.toggle_text_italic();
+                            } else if matches!(sym, 0xff51..=0xff54) {
+                                let step = if shift { 10 } else { 2 };
+                                let (dx, dy) = match sym {
+                                    0xff51 => (-step, 0),
+                                    0xff53 => (step, 0),
+                                    0xff52 => (0, -step),
+                                    _ => (0, step),
+                                };
+                                session
+                                    .live_draw
+                                    .canvas
+                                    .nudge_editing_text(dx, dy, region.w, region.h);
+                            } else if !ctrl && (0x20..=0x7e).contains(&sym) {
                                 let ch = [sym as u8];
                                 if let Ok(s) = core::str::from_utf8(&ch) {
                                     session.live_draw.handle_text_input(s);
@@ -2328,16 +2402,41 @@ pub fn run_recording_session(
                                     super::freetype::rasterize_text_entry(entry);
                                 }
                             }
-                        } else if session.live_draw.enabled && (sym == 0xffff || sym == 0xff08) && session.live_draw.selected_ann.is_some() {
+                            ovl_dirty = true;
+                        } else if session.live_draw.enabled
+                            && (sym == 0xffff || sym == 0xff08)
+                            && session.live_draw.selected_ann.is_some()
+                        {
                             session.live_draw.delete_selected();
-                        } else if session.live_draw.enabled && (sym == 0x72 || sym == 0x52) && session.live_draw.selected_ann.is_some() {
-                            session.live_draw.rotate_selected((k.state & 1) != 0);
-                        } else if session.live_draw.enabled && (sym == 0x7a || sym == 0x5a) && (k.state & 4) != 0 {
-                            if (k.state & 1) != 0 {
+                            ovl_dirty = true;
+                        } else if session.live_draw.enabled
+                            && (sym == 0x72 || sym == 0x52)
+                            && !ctrl
+                            && session.live_draw.selected_ann.is_some()
+                        {
+                            session.live_draw.rotate_selected(shift);
+                            ovl_dirty = true;
+                        } else if session.live_draw.enabled
+                            && (sym == 0x7a || sym == 0x5a)
+                            && ctrl
+                        {
+                            if shift {
                                 session.live_draw.redo();
                             } else {
                                 session.live_draw.undo();
                             }
+                            ovl_dirty = true;
+                        } else if session.live_draw.enabled
+                            && !ctrl
+                            && (0x20..=0x7e).contains(&sym)
+                            && KeyCode::from_ascii(sym as u8).is_some_and(|kc| {
+                                session
+                                    .live_draw
+                                    .apply_tool_shortcut(kc, Modifiers { shift, ctrl })
+                            })
+                        {
+                            needs_redraw = true;
+                            ovl_dirty = true;
                         } else if sym == XK_ESCAPE {
                             session.request_stop();
                             break;

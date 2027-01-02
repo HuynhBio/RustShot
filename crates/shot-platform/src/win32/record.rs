@@ -22,7 +22,7 @@ use shot_core::rec_ui::{
     align_even_rect, rec_bar_position, render_rec_bar, RecBarHit, RecordFormat, RecordInitOptions,
     RecordPhase, RecordSessionState, REC_BAR_H, REC_BAR_MAX_H, REC_BAR_W,
 };
-use shot_core::{err, Rect, ToolKind};
+use shot_core::{err, CursorKind, KeyCode, Modifiers, Rect, ToolKind};
 use windows_sys::Win32::Foundation::{
     FreeLibrary, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM,
 };
@@ -36,7 +36,8 @@ use windows_sys::Win32::Graphics::Gdi::{
 use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryA};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, ReleaseCapture, SetCapture, SetFocus, VK_BACK, VK_CONTROL, VK_DELETE,
-    VK_ESCAPE, VK_LBUTTON, VK_MBUTTON, VK_RBUTTON, VK_RETURN, VK_SHIFT, VK_SPACE, VK_TAB,
+    VK_DOWN, VK_ESCAPE, VK_LBUTTON, VK_LEFT, VK_MBUTTON, VK_RBUTTON, VK_RETURN, VK_RIGHT,
+    VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CopyIcon, CreateIconIndirect, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyWindow,
@@ -45,7 +46,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     SetLayeredWindowAttributes, SetSystemCursor, SetTimer, SetWindowDisplayAffinity,
     SetWindowLongPtrW, SetWindowPos, ShowWindow, SystemParametersInfoW, TranslateMessage,
     UnregisterClassW, UpdateLayeredWindow, CREATESTRUCTW, GWLP_USERDATA, HWND_TOPMOST, ICONINFO,
-    IDC_ARROW, IDC_CROSS, IDC_HAND, IDC_IBEAM, LWA_ALPHA, LWA_COLORKEY, MSG, OCR_HAND, OCR_NORMAL,
+    IDC_ARROW, IDC_CROSS, IDC_HAND, IDC_IBEAM, IDC_SIZEALL, IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE,
+    IDC_SIZEWE, LWA_ALPHA, LWA_COLORKEY, MSG, OCR_HAND, OCR_NORMAL,
     SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SPI_SETCURSORS,
     SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE,
     SW_SHOWNOACTIVATE, ULW_ALPHA, WDA_EXCLUDEFROMCAPTURE, WM_CHAR, WM_CLOSE, WM_ERASEBKGND,
@@ -551,6 +553,7 @@ struct RecCtx {
     draw_bits: *mut u32,
     overlay_has_content: bool,
     pending_high_surrogate: Option<u16>,
+    last_hover_pos: (i32, i32),
 }
 
 /// Rasterizes any pending live-draw Text annotation via Windows GDI (`Segoe UI` / Vietnamese).
@@ -905,20 +908,38 @@ unsafe extern "system" fn catcher_wnd_proc(
                     SetCursor(hcur);
                 }
             } else {
-                let tool = ctx.session.live_draw.tool;
-                let col = ctx.session.live_draw.tool_styles.color(tool);
-                let custom = ctx.tool_cursor.get_or_build(tool, col);
-                if !custom.is_null() {
-                    SetCursor(custom);
-                } else {
-                    let idc = match tool {
-                        ToolKind::Select => IDC_ARROW,
-                        ToolKind::Text => IDC_IBEAM,
-                        _ => IDC_CROSS,
-                    };
-                    let hcur = LoadCursorW(ptr::null_mut(), idc);
-                    if !hcur.is_null() {
-                        SetCursor(hcur);
+                let (hx, hy) = ctx.last_hover_pos;
+                let kind = ctx.session.live_draw.cursor_kind_at(hx, hy);
+                match kind {
+                    CursorKind::Pencil | CursorKind::Highlighter | CursorKind::Eraser => {
+                        let tool = ctx.session.live_draw.tool;
+                        let col = ctx.session.live_draw.tool_styles.color(tool);
+                        let custom = ctx.tool_cursor.get_or_build(tool, col);
+                        if !custom.is_null() {
+                            SetCursor(custom);
+                        } else {
+                            let hcur = LoadCursorW(ptr::null_mut(), IDC_CROSS);
+                            if !hcur.is_null() {
+                                SetCursor(hcur);
+                            }
+                        }
+                    }
+                    _ => {
+                        let idc = match kind {
+                            CursorKind::Hand => IDC_HAND,
+                            CursorKind::Move => IDC_SIZEALL,
+                            CursorKind::SizeNwSe => IDC_SIZENWSE,
+                            CursorKind::SizeNeSw => IDC_SIZENESW,
+                            CursorKind::SizeNs => IDC_SIZENS,
+                            CursorKind::SizeEw => IDC_SIZEWE,
+                            CursorKind::IBeam => IDC_IBEAM,
+                            CursorKind::Crosshair => IDC_CROSS,
+                            _ => IDC_ARROW,
+                        };
+                        let hcur = LoadCursorW(ptr::null_mut(), idc);
+                        if !hcur.is_null() {
+                            SetCursor(hcur);
+                        }
                     }
                 }
             }
@@ -960,9 +981,15 @@ unsafe extern "system" fn catcher_wnd_proc(
                     present_draw_overlay(ctx, monotonic_micros());
                     return 0;
                 }
-                ctx.session.live_draw.begin_stroke(x, y);
+                ctx.session
+                    .live_draw
+                    .begin_stroke_in(x, y, ctx.region.w, ctx.region.h);
                 if ctx.session.live_draw.drawing {
                     SetCapture(hwnd);
+                }
+                if !ctx.hwnd_bar.is_null() {
+                    sync_bar_window_height(ctx.hwnd_bar, ctx);
+                    InvalidateRect(ctx.hwnd_bar, ptr::null(), 0);
                 }
                 present_draw_overlay(ctx, monotonic_micros());
             }
@@ -991,13 +1018,22 @@ unsafe extern "system" fn catcher_wnd_proc(
         WM_MOUSEMOVE => {
             let x = (lparam & 0xFFFF) as i16 as i32;
             let y = ((lparam >> 16) & 0xFFFF) as i16 as i32;
+            ctx.last_hover_pos = (x, y);
             if ctx.session.live_draw.handle_popup_color_drag(x, y) {
                 if !ctx.hwnd_bar.is_null() {
                     InvalidateRect(ctx.hwnd_bar, ptr::null(), 0);
                 }
                 present_draw_overlay(ctx, monotonic_micros());
             } else if ctx.session.live_draw.drawing {
-                ctx.session.live_draw.update_stroke(x, y);
+                let shift = (GetAsyncKeyState(VK_SHIFT as i32) as u16 & 0x8000) != 0;
+                let ctrl = (GetAsyncKeyState(VK_CONTROL as i32) as u16 & 0x8000) != 0;
+                ctx.session.live_draw.update_stroke_with_mods(
+                    x,
+                    y,
+                    Modifiers { shift, ctrl },
+                    ctx.region.w,
+                    ctx.region.h,
+                );
                 present_draw_overlay(ctx, monotonic_micros());
             }
             0
@@ -1033,6 +1069,19 @@ unsafe extern "system" fn catcher_wnd_proc(
                 } else if ctrl && vk == b'I' as u16 {
                     ctx.session.live_draw.toggle_text_italic();
                     present_draw_overlay(ctx, monotonic_micros());
+                } else if vk == VK_LEFT || vk == VK_RIGHT || vk == VK_UP || vk == VK_DOWN {
+                    let step = if shift { 10 } else { 2 };
+                    let (dx, dy) = match vk {
+                        VK_LEFT => (-step, 0),
+                        VK_RIGHT => (step, 0),
+                        VK_UP => (0, -step),
+                        _ => (0, step),
+                    };
+                    ctx.session
+                        .live_draw
+                        .canvas
+                        .nudge_editing_text(dx, dy, ctx.region.w, ctx.region.h);
+                    present_draw_overlay(ctx, monotonic_micros());
                 }
                 return 0;
             }
@@ -1051,8 +1100,17 @@ unsafe extern "system" fn catcher_wnd_proc(
             } else if vk == VK_RETURN && ctx.session.live_draw.selected_ann.is_some() {
                 ctx.session.live_draw.edit_selected_text();
                 present_draw_overlay(ctx, monotonic_micros());
-            } else if vk == b'C' as u16 && !ctx.session.live_draw.can_accept_text_input() {
-                ctx.session.live_draw.clear();
+            } else if !ctrl
+                && vk <= 0x7F
+                && KeyCode::from_ascii(vk as u8).is_some_and(|kc| {
+                    ctx.session
+                        .live_draw
+                        .apply_tool_shortcut(kc, Modifiers { shift, ctrl })
+                })
+            {
+                if !ctx.hwnd_bar.is_null() {
+                    InvalidateRect(ctx.hwnd_bar, ptr::null(), 0);
+                }
                 present_draw_overlay(ctx, monotonic_micros());
             } else if vk == VK_ESCAPE {
                 if ctx.session.live_draw.close_popup_color()
@@ -1479,6 +1537,7 @@ pub fn run_recording_session(
         draw_bits: ptr::null_mut(),
         overlay_has_content: false,
         pending_high_surrogate: None,
+        last_hover_pos: (-1, -1),
     };
 
     // SAFETY: Standard Win32 window + timer lifecycle with guaranteed RAII `RecWindowGuard`.
