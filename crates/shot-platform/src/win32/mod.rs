@@ -20,7 +20,7 @@ pub(crate) mod window;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::ptr;
-use shot_core::rec_ui::RecordFormat;
+use shot_core::rec_ui::RecordInitOptions;
 use shot_core::{
     err, AiConfig, AppConfig, AppState, DefaultCaptureMode, Language, OcrEnginePref, OverlayAction,
     RawImage, Rect,
@@ -183,6 +183,10 @@ impl PlatformBackend for Win32Backend {
         wic::encode_png(img, crop)
     }
 
+    fn decode_png(&self, png_bytes: &[u8]) -> Result<RawImage, i32> {
+        wic::decode_png(png_bytes)
+    }
+
     fn copy_to_clipboard(&self, img: &RawImage, crop: Rect, png_bytes: &[u8]) -> Result<(), i32> {
         clipboard::copy_image(Some((img, crop)), png_bytes)
     }
@@ -299,10 +303,9 @@ impl PlatformBackend for Win32Backend {
         region_virtual: Rect,
         _canvas_size: (u32, u32),
         output_base_no_ext: &str,
-        initial_format: RecordFormat,
-        fps: u32,
+        init: &RecordInitOptions,
     ) -> Result<Option<String>, i32> {
-        record::run_recording_session(region_virtual, output_base_no_ext, initial_format, fps)
+        record::run_recording_session(region_virtual, output_base_no_ext, init)
     }
 
     fn run_scroll_capture(

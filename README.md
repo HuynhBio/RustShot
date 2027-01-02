@@ -56,7 +56,7 @@ RustShot/
 
 ### Chụp màn hình đa chế độ
 - **Chọn vùng (Region):** Kéo thả vùng tùy ý, hỗ trợ tinh chỉnh chính xác từng pixel bằng phím mũi tên.
-- **Chụp 1 cửa sổ (Window):** Tự động nhận diện và bám khung cửa sổ khi rê chuột trong giao diện chụp, hoặc chụp tức thì cửa sổ đang focus bằng lệnh `RustShot window`.
+- **Chụp 1 cửa sổ (Window):** Tự động nhận diện và bám khung cửa sổ khi rê chuột trong giao diện chụp, hoặc chụp tức thì cửa sổ đang focus bằng lệnh `RustShot --screenshot window`.
 - **Toàn màn hình & Đa màn hình:** Hỗ trợ chụp toàn bộ màn hình ảo (`full` hoặc `Ctrl+A`), chụp riêng từng màn hình (`screen [số]`), xử lý chuẩn tọa độ âm (màn hình đặt bên trái/trên màn hình chính) và tỷ lệ **HiDPI**.
 - **Chụp cuộn trang dài (Scrolling Capture — Thủ công & Tự động):** Nút **Chụp cuộn** ngay trên thanh công cụ với 2 chế độ tách biệt **`MANUAL`** (mặc định: bạn tự cuộn tay bằng chuột/phím, tự bỏ qua nếu lỡ cuộn ngược lên) và **`AUTO`** (tự cuộn và tự dừng khi chạm đáy trang); tự động loại trùng thanh Header/Footer cố định.
 - **Tách nền thông minh (AI CPU + Thuật toán Multi-Cue V3 — Nền trong suốt & Nền trắng):**
@@ -103,13 +103,13 @@ RustShot/
   - **Clipboard thuần Wayland:** Hỗ trợ `ext_data_control_manager_v1` và `zwlr_data_control_manager_v1` (kèm tự động dự phòng XWayland/X11).
   - **Chụp đa màn hình Wayland:** Tự động ghép tọa độ nhiều màn hình qua `zwlr_screencopy_manager_v1` + `zxdg_output_manager_v1`.
   - **Giao diện nổi & Quay màn hình thuần Wayland:** Cửa sổ **Settings Bar**, **Mode Picker Bar**, **Pin Window** (hỗ trợ kéo thả + cuộn chuột phóng to/thu nhỏ qua `wp_viewporter`) và **Khung quay Click-Through** (`zwlr_layer_shell_v1` + `wl_surface::set_input_region` rỗng) đều chạy thuần Wayland với góc bo tròn trong suốt SDF premultiplied alpha (`WL_SHM_FORMAT_ARGB8888`), và tự động cắt góc bo tròn bằng X11 SHAPE (`XShapeCombineRectangles`) khi chạy trên X11/XWayland.
-- **Chụp cửa sổ bấm 1 chạm (`RustShot window`):** Hỗ trợ đầy đủ không bật hộp thoại chụp ảnh hệ điều hành trên **Cinnamon** (`SelectWindow`), **KDE Plasma Wayland** (`spectacle -u -w -b -n`), **Hyprland / Sway** (`hyprctl` / `swaymsg`), **mọi DE/WM X11** (`XGrabPointer`), và thuật toán nhận diện cửa sổ thuần `#![no_std]` (`detect_window_rects`) loại bỏ bóng đổ mềm & bám khít góc bo tròn trên **GNOME Wayland**.
+- **Chụp cửa sổ bấm 1 chạm (`RustShot --screenshot window`):** Hỗ trợ đầy đủ không bật hộp thoại chụp ảnh hệ điều hành trên **Cinnamon** (`SelectWindow`), **KDE Plasma Wayland** (`spectacle -u -w -b -n`), **Hyprland / Sway** (`hyprctl` / `swaymsg`), **mọi DE/WM X11** (`XGrabPointer`), và thuật toán nhận diện cửa sổ thuần `#![no_std]` (`detect_window_rects`) loại bỏ bóng đổ mềm & bám khít góc bo tròn trên **GNOME Wayland**.
 - **Thư mục lưu mặc định:** Khi `save_dir` trong `rustshot.ini` để trống, ảnh/video mặc định lưu vào **`~/Pictures`** (Linux) hoặc **`%USERPROFILE%\Pictures`** (Windows) và in rõ đường dẫn file ra `stdout`.
 
 ### Cài đặt gọn nhẹ, Tùy chỉnh 36 phím tắt & Đa ngôn ngữ
-- **Cửa sổ Cài đặt phím tắt (`RustShot shortcut`):** Mở giao diện riêng cho phép gán phím tắt tùy ý cho **toàn bộ 36 chức năng** của ứng dụng (chụp màn hình, lưu/copy/ghim/tải lên, tách nền, quét OCR, quay video, chụp cuộn, toàn bộ 13 công cụ vẽ + Cục tẩy + Con trỏ chọn, đổi kiểu nét vẽ, đổi vị trí chữ chú thích, xoay/xóa hình, bảng màu, hút màu...), hỗ trợ **Khôi phục mặc định (Reset)** và tự đồng bộ vào `rustshot.ini`.
-- Cửa sổ cài đặt nổi (`RustShot --setting`) gồm 2 hàng gọn nhẹ: **Chế độ chụp mặc định**, **Ngôn ngữ (`EN`/`VI`)**, **Phím tắt**, **Thư mục lưu mặc định**, và hàng cấu hình **AI CPU** (**`AI: BẬT/TẮT`** — tự động tải `onnxruntime` + bộ model vào thư mục `models/` cạnh file thực thi khi bật & lưu, Gói `Lite / Standard / Multilingual`, `BG Engine`, `OCR Engine`).
-- Thanh chọn chế độ nhanh (`RustShot gui` / `RustShot --gui`).
+- **Cửa sổ Cài đặt phím tắt (`RustShot --settings shortcut`):** Mở giao diện riêng cho phép gán phím tắt tùy ý cho **toàn bộ 36 chức năng** của ứng dụng (chụp màn hình, lưu/copy/ghim/tải lên, tách nền, quét OCR, quay video, chụp cuộn, toàn bộ 13 công cụ vẽ + Cục tẩy + Con trỏ chọn, đổi kiểu nét vẽ, đổi vị trí chữ chú thích, xoay/xóa hình, bảng màu, hút màu...), hỗ trợ **Khôi phục mặc định (Reset)** và tự đồng bộ vào `rustshot.ini`.
+- Cửa sổ cài đặt nổi (`RustShot --settings`) gồm 2 hàng gọn nhẹ: **Chế độ chụp mặc định**, **Ngôn ngữ (`EN`/`VI`)**, **Phím tắt**, **Thư mục lưu mặc định**, và hàng cấu hình **AI CPU** (**`AI: BẬT/TẮT`** — tự động tải `onnxruntime` + bộ model vào thư mục `models/` cạnh file thực thi khi bật & lưu, `BG Engine`, `OCR Engine`).
+- Thanh chọn chế độ nhanh (`RustShot -g` / `RustShot --gui`).
 
 ---
 
@@ -118,58 +118,68 @@ RustShot/
 ### 3.1. Sử dụng qua dòng lệnh (CLI)
 
 ```text
-RustShot [gui | full | screen [số] | window | setting | shortcut | ai] [TÙY CHỌN]
+RustShot [HÀNH_ĐỘNG] [TÙY_CHỌN]
 ```
 
 | Lệnh / Cờ | Ý nghĩa |
 | :--- | :--- |
-| *(không tham số)* | Chạy theo chế độ mặc định cấu hình trong `rustshot.ini` (mặc định là chụp vùng tương tác) |
-| `gui` hoặc `--gui` | Mở thanh chọn chế độ chụp nhanh (Chọn vùng / Cửa sổ / Toàn màn hình) |
-| `full` | Chụp toàn bộ màn hình ảo (tất cả các màn hình) |
-| `screen [số]` | Chụp riêng 1 màn hình theo chỉ số bắt đầu từ `0` (mặc định `0`) |
-| `window` | Chụp ngay cửa sổ đang hoạt động (active window) |
-| `setting` / `--setting` | Mở cửa sổ Cài đặt gọn nhẹ (gồm cấu hình AI CPU) |
-| `shortcut` / `--shortcut` | Mở cửa sổ Cài đặt phím tắt cho toàn bộ 36 chức năng của ứng dụng |
-| `ai status \| install [gói] \| remove` | Kiểm tra, tải gói model AI CPU (`lite`, `standard`, `multilingual`) hoặc gỡ bỏ thư mục `models/` |
-| `-p, --path <file>` | Lưu file ảnh PNG vào đường dẫn chỉ định |
+| *(không tham số)* | Chạy theo chế độ mặc định cấu hình trong `rustshot.ini` (mặc định là `-s region`) |
+| `-s, --screenshot <region\|full\|window\|screen>` | Chụp vùng chọn (`region`), toàn màn hình (`full`), cửa sổ đang mở (`window`), hoặc 1 màn hình (`screen`) |
+| `-g, --gui` | Mở thanh chọn chế độ chụp nhanh (Chọn vùng / Cửa sổ / Toàn màn hình) |
+| `--record [mp4\|gif]` | Chọn vùng và vào thẳng chế độ **Quay màn hình** (`--fps`, `--audio`/`--no-audio`, `--mic`/`--no-mic`, `--fx`, `--cursor-shape`, `--cursor-color`, `--draw`) |
+| `--scroll` | Chọn vùng và vào thẳng chế độ **Chụp cuộn trang dài** |
+| `--ocr [copy\|preview\|stdout]` | Chọn vùng và chạy ngay **Quét chữ OCR** (`copy`, cửa sổ `preview`, hoặc xuất `stdout` / `-o`) |
+| `--pin [file.png]` | Ghim 1 ảnh PNG có sẵn lên màn hình, hoặc ghim ngay ảnh vừa chụp khi đi kèm `-s` / `--scroll` |
+| `--settings [general\|shortcut]` | Mở cửa sổ Cài đặt chung (`--settings`) hoặc Cài đặt 36 phím tắt (`--settings shortcut`) |
+| `--config <list\|get <k>\|set <k=v>\|reset>` | Đọc/ghi trực tiếp mọi cấu hình & 36 phím tắt trong `rustshot.ini` qua CLI |
+| `--ai <status\|install\|remove>` | Quản lý mô hình AI OCR (dùng kèm `--profile <lite\|standard\|multilingual>` khi cài) |
+| `-o, --output <file>` | Lưu tệp đầu ra vào đường dẫn chỉ định |
+| `-m, --monitor <số>` | Chọn chỉ số màn hình từ `0` cho `-s screen` |
 | `-d, --delay <ms>` | Trễ trước khi chụp tính bằng mili-giây (vd: `-d 2000` là chờ 2 giây) |
-| `-c, --clipboard` | Sao chép ảnh PNG thẳng vào Clipboard |
-| `-r, --raw` | Xuất dữ liệu nhị phân PNG ra `stdout` |
-| `--accept-on-select` | Tự động chấp nhận (lưu/copy) ngay khi thả chuột chọn vùng |
-| `--last-region` | Tự động khôi phục khung vùng chọn của lần chụp trước |
-| `--lang <en\|vi>` | Đặt ngôn ngữ giao diện (`en`: Tiếng Anh, `vi`: Tiếng Việt) |
-| `-v, --version` | Hiển thị phiên bản ứng dụng |
-| `-h, --help` | Hiển thị hướng dẫn sử dụng |
+| `-c, --clipboard` / `-r, --raw` | Sao chép ảnh PNG thẳng vào Clipboard (`-c`) hoặc xuất PNG thô ra `stdout` (`-r`) |
+| `--upload` / `--open` | Tải ảnh chụp lên Imgur (`--upload`) hoặc mở ngay bằng ứng dụng mặc định (`--open`) |
+| `--auto` / `--last` | Tự chấp nhận ngay khi thả chuột (`--auto`) / Khôi phục vùng chọn gần nhất (`--last`) |
+| `--bg-remove` / `--bg-algo` / `--bg-tol` | Tách nền (`off\|transparent\|white`), thuật toán (`rgb\|cbcr\|v3`), độ nhạy (`8..120`) |
+| `--tool` / `--color` / `--size` / `--stroke` / `--caption-pos` | Chọn sẵn công cụ vẽ, màu `#RRGGBB`, cỡ nét/chữ, kiểu nét và vị trí chú thích |
+| `-l, --lang <en\|vi>` | Đặt ngôn ngữ giao diện (`en`: Tiếng Anh, `vi`: Tiếng Việt) |
+| `-v, --version` / `-h, --help` | Hiển thị phiên bản / hướng dẫn sử dụng (xem chi tiết đầy đủ tại [command.md](command.md)) |
 
 #### Một số ví dụ thực tế
 
 ```powershell
 # Mở cửa sổ cài đặt với giao diện tiếng Việt
-RustShot --setting --lang vi
+RustShot --settings -l vi
 
 # Mở cửa sổ tùy chỉnh 36 phím tắt
-RustShot shortcut
+RustShot --settings shortcut
 
-# Kiểm tra & tải gói mô hình AI CPU (lite / standard / multilingual)
-RustShot ai status
-RustShot ai install standard
+# Kiểm tra & tải gói mô hình AI OCR (lite / standard / multilingual)
+RustShot --ai status
+RustShot --ai install --profile standard
 
-# Mở thanh chọn chế độ chụp nhanh
-RustShot gui
+# Chụp vùng chọn tương tác / Mở thanh chọn chế độ nhanh
+RustShot -s region
+RustShot -g
 
 # Chụp toàn màn hình sau 3 giây và lưu vào Desktop
-RustShot full -d 3000 -p C:\Users\Public\screenshot.png
+RustShot -s full -d 3000 -o C:\Users\Public\screenshot.png
 
 # Chụp cửa sổ đang mở và copy thẳng vào Clipboard
-RustShot window -c
+RustShot -s window -c
 
 # Chụp màn hình thứ 2 (chỉ số 1) và đẩy dữ liệu PNG ra stdout
-RustShot screen 1 -r > monitor2.png
+RustShot -s screen -m 1 -r > monitor2.png
+
+# Vào thẳng Quay màn hình (MP4/GIF + âm thanh/mic) / Chụp cuộn / Quét OCR
+RustShot --record mp4 --audio --mic -o demo.mp4
+RustShot --record gif -o clip.gif
+RustShot --scroll -o page.png
+RustShot --ocr
 ```
 
 ### 3.2. Phím tắt & Thao tác trong giao diện chụp
 
-> Tất cả **36 phím tắt** bên dưới đều có thể đổi theo ý muốn bằng lệnh **`RustShot shortcut`** (lưu trong mục `[Shortcuts]` của `rustshot.ini`).
+> Tất cả **36 phím tắt** bên dưới đều có thể đổi theo ý muốn bằng lệnh **`RustShot --settings shortcut`** (lưu trong mục `[Shortcuts]` của `rustshot.ini`).
 
 | Thao tác / Phím tắt mặc định | Chức năng |
 | :--- | :--- |

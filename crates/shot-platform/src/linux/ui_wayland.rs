@@ -15,8 +15,8 @@ use core::ptr;
 use shot_core::mouse_fx::{render_mouse_effects_on_frame, MouseFxRuntime, MOUSE_BTN_RIGHT};
 use shot_core::raster::apply_rounded_window_mask_premul;
 use shot_core::rec_ui::{
-    align_even_rect, render_rec_bar, RecBarHit, RecordFormat, RecordPhase, RecordSessionState,
-    REC_BAR_H, REC_BAR_W,
+    align_even_rect, render_rec_bar, RecBarHit, RecordFormat, RecordInitOptions, RecordPhase,
+    RecordSessionState, REC_BAR_H, REC_BAR_W,
 };
 use shot_core::settings_bar::{
     render_settings_bar, BarVariant, SettingsBarState, SettingsHit, SettingsOutcome,
@@ -1156,8 +1156,7 @@ pub fn run_recording_session_wayland(
     region: Rect,
     canvas_size: (u32, u32),
     output_base_no_ext: &str,
-    initial_format: RecordFormat,
-    fps: u32,
+    init: &RecordInitOptions,
 ) -> Result<Option<String>, i32> {
     let region = align_even_rect(region).ok_or(err::ERR_INVALID_ARG)?;
     if region.w > u16::MAX as u32 || region.h > u16::MAX as u32 {
@@ -1225,8 +1224,10 @@ pub fn run_recording_session_wayland(
             return Err(err::ERR_UNSUPPORTED);
         }
 
+        let fps = init.fps.clamp(5, 60);
+        let session = RecordSessionState::from_init(init);
         let mut ctx = WlRecCtx {
-            session: RecordSessionState::idle(initial_format),
+            session,
             marshal,
             seat,
             bar_xdg_tl: ptr::null_mut(),

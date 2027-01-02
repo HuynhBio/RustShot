@@ -7,7 +7,7 @@ extern crate alloc;
 
 use alloc::string::String;
 use alloc::vec::Vec;
-use shot_core::rec_ui::RecordFormat;
+use shot_core::rec_ui::RecordInitOptions;
 use shot_core::{AiConfig, AppConfig, AppState, DefaultCaptureMode, Language, OverlayAction, RawImage, Rect};
 
 pub mod ai_exec;
@@ -26,6 +26,11 @@ pub trait PlatformBackend {
 
     /// Encodes the cropped region of `img` to PNG bytes using the OS-native codec.
     fn encode_png(&self, img: &RawImage, crop: Rect) -> Result<Vec<u8>, i32>;
+
+    /// Decodes PNG bytes into a BGRA8888 `RawImage` using the OS-native codec.
+    fn decode_png(&self, _png_bytes: &[u8]) -> Result<RawImage, i32> {
+        Err(shot_core::err::ERR_UNSUPPORTED)
+    }
 
     /// Copies the image (`CF_DIB` + `PNG` on Win32 / forked `image/png` holder on Linux).
     fn copy_to_clipboard(&self, img: &RawImage, crop: Rect, png_bytes: &[u8]) -> Result<(), i32>;
@@ -93,8 +98,7 @@ pub trait PlatformBackend {
         _region_virtual: Rect,
         _canvas_size: (u32, u32),
         _output_base_no_ext: &str,
-        _initial_format: RecordFormat,
-        _fps: u32,
+        _init: &RecordInitOptions,
     ) -> Result<Option<String>, i32> {
         Err(shot_core::err::ERR_UNSUPPORTED)
     }

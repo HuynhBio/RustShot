@@ -18,7 +18,8 @@ use shot_core::mouse_fx::{
 };
 use shot_core::rec_ui::{
     align_even_rect, mix_pcm_i16_stereo, rec_bar_position, render_rec_bar, RecBarHit,
-    RecordFormat, RecordPhase, RecordSessionState, REC_BAR_H, REC_BAR_MAX_H, REC_BAR_W,
+    RecordFormat, RecordInitOptions, RecordPhase, RecordSessionState, REC_BAR_H, REC_BAR_MAX_H,
+    REC_BAR_W,
 };
 use shot_core::{err, RawImage, Rect};
 
@@ -1172,8 +1173,7 @@ pub fn run_recording_session(
     region: Rect,
     canvas_size: (u32, u32),
     output_base_no_ext: &str,
-    initial_format: RecordFormat,
-    fps: u32,
+    init: &RecordInitOptions,
 ) -> Result<Option<String>, i32> {
     let region = align_even_rect(region).ok_or(err::ERR_INVALID_ARG)?;
     if region.w > u16::MAX as u32 || region.h > u16::MAX as u32 {
@@ -1184,7 +1184,8 @@ pub fn run_recording_session(
     let on_wayland = is_wayland_session();
 
     // Start in `Idle` (Ready) so the user can choose `MP4` or `GIF` before starting capture.
-    let mut session = RecordSessionState::idle(initial_format);
+    let fps = init.fps.clamp(5, 60);
+    let mut session = RecordSessionState::from_init(init);
     let mut enc: Option<LinuxEncoder> = None;
     let mut pw_reader: Option<PipeWireFrameReader> = None;
     let mut x11_cap: Option<X11RegionCapturer> = if !on_wayland {

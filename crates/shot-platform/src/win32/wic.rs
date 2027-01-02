@@ -13,7 +13,10 @@ use windows_sys::Win32::System::Com::StructuredStorage::{
     CreateStreamOnHGlobal, GetHGlobalFromStream,
 };
 use windows_sys::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
-use windows_sys::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
+use windows_sys::Win32::Foundation::GlobalFree;
+use windows_sys::Win32::System::Memory::{
+    GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE,
+};
 
 use super::com::{ComGuard, ComPtr, IUnknownVtbl};
 
@@ -83,12 +86,55 @@ struct IPropertyBag2Vtbl {
 #[repr(C)]
 struct IWICImagingFactoryVtbl {
     unknown: IUnknownVtbl,
-    _slots_3_to_7: [usize; 5],
+    _create_decoder_from_filename: usize,
+    create_decoder_from_stream: unsafe extern "system" fn(
+        *mut c_void,
+        *mut c_void,
+        *const GUID,
+        u32,
+        *mut *mut c_void,
+    ) -> i32,
+    _slots_5_to_7: [usize; 3],
     create_encoder: unsafe extern "system" fn(
         *mut c_void,
         *const GUID,
         *const GUID,
         *mut *mut c_void,
+    ) -> i32,
+    _create_palette: usize,
+    create_format_converter:
+        unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> i32,
+}
+
+#[repr(C)]
+struct IWICBitmapDecoderVtbl {
+    unknown: IUnknownVtbl,
+    _slots_3_to_12: [usize; 10],
+    get_frame: unsafe extern "system" fn(*mut c_void, u32, *mut *mut c_void) -> i32,
+}
+
+#[repr(C)]
+struct IWICBitmapSourceVtbl {
+    unknown: IUnknownVtbl,
+    get_size: unsafe extern "system" fn(*mut c_void, *mut u32, *mut u32) -> i32,
+    _get_pixel_format: usize,
+    _get_resolution: usize,
+    _copy_palette: usize,
+    copy_pixels:
+        unsafe extern "system" fn(*mut c_void, *const c_void, u32, u32, *mut u8) -> i32,
+}
+
+#[repr(C)]
+struct IWICFormatConverterVtbl {
+    source: IWICBitmapSourceVtbl,
+    initialize: unsafe extern "system" fn(
+        *mut c_void,
+        *mut c_void,
+        *const GUID,
+        u32,
+        *mut c_void,
+        f64,
+        u32,
     ) -> i32,
 }
 
@@ -317,6 +363,122 @@ pub fn encode_png(img: &RawImage, crop: Rect) -> Result<Vec<u8>, i32> {
     }
 }
 
+/// Decodes PNG (or WIC-supported image) bytes into a BGRA8888 `RawImage`.
+pub fn decode_png(bytes: &[u8]) -> Result<RawImage, i32> {
+    if bytes.len() < 8 {
+        return Err(err::ERR_INVALID_ARG);
+    }
+    let _com = ComGuard::init_sta()?;
+
+    // SAFETY: Standard WIC COM decode + 32bpp BGRA format converter pipeline; RAII `ComPtr`.
+    unsafe {
+        let mut factory_raw: *mut c_void = ptr::null_mut();
+        let hr = CoCreateInstance(
+            &CLSID_WIC_IMAGING_FACTORY,
+            ptr::null_mut(),
+            CLSCTX_INPROC_SERVER,
+            &IID_IWIC_IMAGING_FACTORY,
+            &mut factory_raw,
+        );
+        if hr < 0 {
+            return Err(hr);
+        }
+        let factory = ComPtr::<IWICImagingFactoryVtbl>::from_raw(factory_raw)
+            .ok_or(err::ERR_CAPTURE_FAILED)?;
+
+        let hglobal = GlobalAlloc(GMEM_MOVEABLE, bytes.len());
+        if hglobal.is_null() {
+            return Err(err::ERR_CAPTURE_FAILED);
+        }
+        let locked = GlobalLock(hglobal);
+        if locked.is_null() {
+            GlobalFree(hglobal);
+            return Err(err::ERR_CAPTURE_FAILED);
+        }
+        ptr::copy_nonoverlapping(bytes.as_ptr(), locked.cast::<u8>(), bytes.len());
+        GlobalUnlock(hglobal);
+
+        let mut stream_raw: *mut c_void = ptr::null_mut();
+        let hr = CreateStreamOnHGlobal(hglobal, 1, &mut stream_raw);
+        if hr < 0 {
+            GlobalFree(hglobal);
+            return Err(hr);
+        }
+        let stream =
+            ComPtr::<IUnknownVtbl>::from_raw(stream_raw).ok_or(err::ERR_CAPTURE_FAILED)?;
+
+        let mut decoder_raw: *mut c_void = ptr::null_mut();
+        // WICDecodeMetadataCacheOnDemand = 0
+        let hr = (factory.vtbl().create_decoder_from_stream)(
+            factory.as_raw(),
+            stream.as_raw(),
+            ptr::null(),
+            0,
+            &mut decoder_raw,
+        );
+        if hr < 0 {
+            return Err(hr);
+        }
+        let decoder = ComPtr::<IWICBitmapDecoderVtbl>::from_raw(decoder_raw)
+            .ok_or(err::ERR_CAPTURE_FAILED)?;
+
+        let mut frame_raw: *mut c_void = ptr::null_mut();
+        let hr = (decoder.vtbl().get_frame)(decoder.as_raw(), 0, &mut frame_raw);
+        if hr < 0 {
+            return Err(hr);
+        }
+        let frame = ComPtr::<IWICBitmapSourceVtbl>::from_raw(frame_raw)
+            .ok_or(err::ERR_CAPTURE_FAILED)?;
+
+        let mut w = 0u32;
+        let mut h = 0u32;
+        let hr = (frame.vtbl().get_size)(frame.as_raw(), &mut w, &mut h);
+        if hr < 0 || w == 0 || h == 0 || w > 16384 || h > 16384 {
+            return Err(err::ERR_CAPTURE_FAILED);
+        }
+
+        let mut conv_raw: *mut c_void = ptr::null_mut();
+        let hr = (factory.vtbl().create_format_converter)(factory.as_raw(), &mut conv_raw);
+        if hr < 0 {
+            return Err(hr);
+        }
+        let conv = ComPtr::<IWICFormatConverterVtbl>::from_raw(conv_raw)
+            .ok_or(err::ERR_CAPTURE_FAILED)?;
+
+        // WICBitmapDitherTypeNone = 0, WICBitmapPaletteTypeCustom = 0
+        let hr = (conv.vtbl().initialize)(
+            conv.as_raw(),
+            frame.as_raw(),
+            &GUID_WIC_PIXEL_FORMAT_32BPP_BGRA,
+            0,
+            ptr::null_mut(),
+            0.0,
+            0,
+        );
+        if hr < 0 {
+            return Err(hr);
+        }
+
+        let total = (w as usize)
+            .checked_mul(h as usize)
+            .ok_or(err::ERR_CAPTURE_FAILED)?;
+        let stride = w.checked_mul(4).ok_or(err::ERR_CAPTURE_FAILED)?;
+        let buf_bytes = stride.checked_mul(h).ok_or(err::ERR_CAPTURE_FAILED)?;
+        let mut pixels = vec![0u32; total];
+        let hr = (conv.vtbl().source.copy_pixels)(
+            conv.as_raw(),
+            ptr::null(),
+            stride,
+            buf_bytes,
+            pixels.as_mut_ptr().cast::<u8>(),
+        );
+        if hr < 0 {
+            return Err(hr);
+        }
+        Ok(RawImage::new(w, h, pixels.into_boxed_slice()))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -332,5 +494,9 @@ mod tests {
         let h = u32::from_be_bytes([png[20], png[21], png[22], png[23]]);
         assert_eq!((w, h), (8, 6));
         assert!(png[25] == 6 || png[25] == 2);
+
+        let decoded = decode_png(&png).expect("WIC PNG decode failed");
+        assert_eq!((decoded.width, decoded.height), (8, 6));
+        assert_eq!(decoded.pixels[0], 0xFFEA_580C);
     }
 }

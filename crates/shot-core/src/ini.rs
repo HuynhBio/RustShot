@@ -169,116 +169,181 @@ impl AppConfig {
             };
             let key = trim_ascii(&line[..eq_idx]);
             let val = trim_ascii(&line[eq_idx + 1..]);
-            if key.is_empty() {
-                continue;
-            }
-            match key {
-                "portable" => {
-                    if let Some(b) = parse_bool(val) {
-                        cfg.portable = b;
-                    }
-                }
-                "language" | "lang" => {
-                    if let Some(lang) = Language::parse(val) {
-                        cfg.language = lang;
-                    }
-                }
-                "default_mode" | "capture_mode" => {
-                    if let Some(m) = DefaultCaptureMode::parse(val) {
-                        cfg.default_mode = m;
-                    }
-                }
-                "hotkey_region" => {
-                    cfg.hotkey_region.clear();
-                    cfg.hotkey_region.push_str(val);
-                    cfg.shortcuts.set(ShortcutAction::CaptureRegion, val);
-                }
-                "hotkey_full" | "hotkey_fullscreen" => {
-                    cfg.hotkey_full.clear();
-                    cfg.hotkey_full.push_str(val);
-                    cfg.shortcuts.set(ShortcutAction::CaptureFullscreen, val);
-                }
-                "hotkey_window" => {
-                    cfg.hotkey_window.clear();
-                    cfg.hotkey_window.push_str(val);
-                    cfg.shortcuts.set(ShortcutAction::CaptureWindow, val);
-                }
-                "default_color" | "color" => {
-                    if let Some(c) = parse_hex_color(val) {
-                        cfg.default_color = c;
-                    }
-                }
-                "default_thickness" | "thickness" => {
-                    if let Some(n) = parse_u32_ascii(val.as_bytes()) {
-                        cfg.default_thickness = n.clamp(1, 24) as u8;
-                    }
-                }
-                "default_font_size" | "font_size" => {
-                    if let Some(n) = parse_u32_ascii(val.as_bytes()) {
-                        cfg.default_font_size = n.clamp(12, 96) as u16;
-                    }
-                }
-                "default_font" | "font" => {
-                    if let Some(f) = FontFamily::parse(val) {
-                        cfg.default_font = f;
-                    }
-                }
-                "dim_alpha" | "opacity" => {
-                    if let Some(n) = parse_u32_ascii(val.as_bytes()) {
-                        cfg.dim_alpha = n.min(255) as u8;
-                    }
-                }
-                "accept_on_select" => {
-                    if let Some(b) = parse_bool(val) {
-                        cfg.accept_on_select = b;
-                    }
-                }
-                "save_dir" => {
-                    cfg.save_dir.clear();
-                    cfg.save_dir.push_str(val);
-                }
-                "imgur_client_id" => {
-                    cfg.imgur_client_id.clear();
-                    cfg.imgur_client_id.push_str(val);
-                }
-                "hide_buttons" => {
-                    cfg.hidden_buttons_mask = parse_hidden_buttons(val);
-                }
-                "enter_uploads" => {
-                    if let Some(b) = parse_bool(val) {
-                        cfg.enter_uploads = b;
-                    }
-                }
-                "ai_enabled" => {
-                    if let Some(b) = parse_bool(val) {
-                        cfg.ai.enabled = b;
-                    }
-                }
-                "ai_profile" => {
-                    if let Some(p) = AiProfile::parse(val) {
-                        cfg.ai.profile = p;
-                    }
-                }
-                "bg_engine" => {
-                    if let Some(b) = BgEnginePref::parse(val) {
-                        cfg.ai.bg_engine = b;
-                    }
-                }
-                "ocr_engine" => {
-                    if let Some(o) = OcrEnginePref::parse(val) {
-                        cfg.ai.ocr_engine = o;
-                    }
-                }
-                "models_dir" => {
-                    cfg.ai.models_dir.clear();
-                    cfg.ai.models_dir.push_str(val);
-                }
-                _ => {
-                    let _ = cfg.shortcuts.apply_ini_kv(key, val);
-                }
+            if !key.is_empty() {
+                let _ = cfg.apply_kv(key, val);
             }
         }
         cfg
+    }
+
+    /// Applies a single `key = val` setting (including all 36 shortcut keys).
+    /// Returns `true` if `key` is recognized and `val` parsed cleanly.
+    pub fn apply_kv(&mut self, key: &str, val: &str) -> bool {
+        match key {
+            "portable" => match parse_bool(val) {
+                Some(b) => {
+                    self.portable = b;
+                    true
+                }
+                None => false,
+            },
+            "language" | "lang" => match Language::parse(val) {
+                Some(lang) => {
+                    self.language = lang;
+                    true
+                }
+                None => false,
+            },
+            "default_mode" | "capture_mode" => match DefaultCaptureMode::parse(val) {
+                Some(m) => {
+                    self.default_mode = m;
+                    true
+                }
+                None => false,
+            },
+            "hotkey_region" => {
+                self.hotkey_region.clear();
+                self.hotkey_region.push_str(val);
+                self.shortcuts.set(ShortcutAction::CaptureRegion, val);
+                true
+            }
+            "hotkey_full" | "hotkey_fullscreen" => {
+                self.hotkey_full.clear();
+                self.hotkey_full.push_str(val);
+                self.shortcuts.set(ShortcutAction::CaptureFullscreen, val);
+                true
+            }
+            "hotkey_window" => {
+                self.hotkey_window.clear();
+                self.hotkey_window.push_str(val);
+                self.shortcuts.set(ShortcutAction::CaptureWindow, val);
+                true
+            }
+            "default_color" | "color" => match parse_hex_color(val) {
+                Some(c) => {
+                    self.default_color = c;
+                    true
+                }
+                None => false,
+            },
+            "default_thickness" | "thickness" => match parse_u32_ascii(val.as_bytes()) {
+                Some(n) => {
+                    self.default_thickness = n.clamp(1, 24) as u8;
+                    true
+                }
+                None => false,
+            },
+            "default_font_size" | "font_size" => match parse_u32_ascii(val.as_bytes()) {
+                Some(n) => {
+                    self.default_font_size = n.clamp(12, 96) as u16;
+                    true
+                }
+                None => false,
+            },
+            "default_font" | "font" => match FontFamily::parse(val) {
+                Some(f) => {
+                    self.default_font = f;
+                    true
+                }
+                None => false,
+            },
+            "dim_alpha" | "opacity" => match parse_u32_ascii(val.as_bytes()) {
+                Some(n) => {
+                    self.dim_alpha = n.min(255) as u8;
+                    true
+                }
+                None => false,
+            },
+            "accept_on_select" => match parse_bool(val) {
+                Some(b) => {
+                    self.accept_on_select = b;
+                    true
+                }
+                None => false,
+            },
+            "save_dir" => {
+                self.save_dir.clear();
+                self.save_dir.push_str(val);
+                true
+            }
+            "imgur_client_id" => {
+                self.imgur_client_id.clear();
+                self.imgur_client_id.push_str(val);
+                true
+            }
+            "hide_buttons" => {
+                self.hidden_buttons_mask = parse_hidden_buttons(val);
+                true
+            }
+            "enter_uploads" => match parse_bool(val) {
+                Some(b) => {
+                    self.enter_uploads = b;
+                    true
+                }
+                None => false,
+            },
+            "ai_enabled" => match parse_bool(val) {
+                Some(b) => {
+                    self.ai.enabled = b;
+                    true
+                }
+                None => false,
+            },
+            "ai_profile" => match AiProfile::parse(val) {
+                Some(p) => {
+                    self.ai.profile = p;
+                    true
+                }
+                None => false,
+            },
+            "bg_engine" => match BgEnginePref::parse(val) {
+                Some(b) => {
+                    self.ai.bg_engine = b;
+                    true
+                }
+                None => false,
+            },
+            "ocr_engine" => match OcrEnginePref::parse(val) {
+                Some(o) => {
+                    self.ai.ocr_engine = o;
+                    true
+                }
+                None => false,
+            },
+            "models_dir" => {
+                self.ai.models_dir.clear();
+                self.ai.models_dir.push_str(val);
+                true
+            }
+            _ => self.shortcuts.apply_ini_kv(key, val),
+        }
+    }
+
+    /// Reads the current serialized value for any INI key (including shortcuts).
+    #[must_use]
+    pub fn get_kv(&self, key: &str) -> Option<String> {
+        let canonical = match key {
+            "lang" => "language",
+            "capture_mode" => "default_mode",
+            "hotkey_full" => "hotkey_fullscreen",
+            "color" => "default_color",
+            "thickness" => "default_thickness",
+            "font_size" => "default_font_size",
+            "font" => "default_font",
+            "opacity" => "dim_alpha",
+            other => other,
+        };
+        let ini = self.to_ini_string();
+        for raw_line in ini.lines() {
+            let line = trim_ascii(raw_line);
+            if let Some(eq_idx) = line.find('=') {
+                let k = trim_ascii(&line[..eq_idx]);
+                if k == canonical {
+                    return Some(String::from(trim_ascii(&line[eq_idx + 1..])));
+                }
+            }
+        }
+        None
     }
 
     /// Serializes `AppConfig` back to `rustshot.ini` text without `core::fmt`.
@@ -407,7 +472,7 @@ fn parse_bool(s: &str) -> Option<bool> {
     }
 }
 
-fn parse_hex_color(s: &str) -> Option<u32> {
+pub fn parse_hex_color(s: &str) -> Option<u32> {
     let hex = s.strip_prefix('#').unwrap_or(s);
     if hex.len() != 6 && hex.len() != 8 {
         return None;

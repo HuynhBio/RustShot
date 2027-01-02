@@ -19,8 +19,8 @@ use shot_core::mouse_fx::{
     CursorShape, MouseFxRuntime, MOUSE_BTN_LEFT, MOUSE_BTN_MIDDLE, MOUSE_BTN_RIGHT,
 };
 use shot_core::rec_ui::{
-    align_even_rect, rec_bar_position, render_rec_bar, RecBarHit, RecordFormat, RecordPhase,
-    RecordSessionState, REC_BAR_H, REC_BAR_MAX_H, REC_BAR_W,
+    align_even_rect, rec_bar_position, render_rec_bar, RecBarHit, RecordFormat, RecordInitOptions,
+    RecordPhase, RecordSessionState, REC_BAR_H, REC_BAR_MAX_H, REC_BAR_W,
 };
 use shot_core::{err, Rect, ToolKind};
 use windows_sys::Win32::Foundation::{
@@ -1218,8 +1218,7 @@ unsafe extern "system" fn bar_wnd_proc(
 pub fn run_recording_session(
     region: Rect,
     output_base_no_ext: &str,
-    initial_format: RecordFormat,
-    fps: u32,
+    init: &RecordInitOptions,
 ) -> Result<Option<String>, i32> {
     // Enforce even width & height (`w & !1`, `h & !1`) for H.264 / NV12 compatibility.
     let region = align_even_rect(region).ok_or(err::ERR_INVALID_ARG)?;
@@ -1230,11 +1229,12 @@ pub fn run_recording_session(
     // Start in `Idle` (Ready) so the user can choose `MP4`/`GIF` and audio before starting capture.
     // SAFETY: `ClickSoundPlayer::new` dynamically loads optional `winmm.dll`.
     let click_sound = unsafe { ClickSoundPlayer::new() };
+    let session = RecordSessionState::from_init(init);
     let mut ctx = RecCtx {
         region,
         base_no_ext: String::from(output_base_no_ext),
-        req_fps: fps,
-        session: RecordSessionState::idle(initial_format),
+        req_fps: init.fps.clamp(5, 60),
+        session,
         fx_rt: MouseFxRuntime::new(),
         cursor_guard: SystemCursorGuard::new(),
         click_sound,

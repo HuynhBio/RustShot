@@ -22,7 +22,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::ffi::{c_char, c_int, c_long};
 use core::ptr;
-use shot_core::rec_ui::RecordFormat;
+use shot_core::rec_ui::RecordInitOptions;
 use shot_core::settings_bar::BarVariant;
 use shot_core::{err, AppConfig, AppState, DefaultCaptureMode, Language, OverlayAction, RawImage, Rect};
 
@@ -86,6 +86,10 @@ impl PlatformBackend for LinuxBackend {
 
     fn encode_png(&self, img: &RawImage, crop: Rect) -> Result<Vec<u8>, i32> {
         png::encode_png(img, crop)
+    }
+
+    fn decode_png(&self, png_bytes: &[u8]) -> Result<RawImage, i32> {
+        png::decode_png(png_bytes)
     }
 
     fn copy_to_clipboard(
@@ -349,16 +353,14 @@ impl PlatformBackend for LinuxBackend {
         region_virtual: Rect,
         canvas_size: (u32, u32),
         output_base_no_ext: &str,
-        initial_format: RecordFormat,
-        fps: u32,
+        init: &RecordInitOptions,
     ) -> Result<Option<String>, i32> {
         if has_env(b"WAYLAND_DISPLAY\0") {
             if let Ok(res) = ui_wayland::run_recording_session_wayland(
                 region_virtual,
                 canvas_size,
                 output_base_no_ext,
-                initial_format,
-                fps,
+                init,
             ) {
                 return Ok(res);
             }
@@ -368,8 +370,7 @@ impl PlatformBackend for LinuxBackend {
                 region_virtual,
                 canvas_size,
                 output_base_no_ext,
-                initial_format,
-                fps,
+                init,
             );
         }
         Err(err::ERR_NO_DISPLAY)

@@ -8,13 +8,19 @@ mod ai_cmd;
 mod cli;
 mod pin;
 
-use cli::{parse_args, usage_bytes, CliOptions, Command, VERSION_BYTES};
-use shot_core::filter::detect_window_rects;
+use cli::{
+    parse_args, usage_bytes, CliOptions, Command, ConfigCliAction, OcrCliMode, VERSION_BYTES,
+};
+use shot_core::annotation::AnnotationStore;
+use shot_core::filter::{detect_window_rects, BgRemoveMode, NonAiBgAlgo, BG_REMOVE_DEFAULT_TOLERANCE};
 use shot_core::fmt_ascii::format_i32;
 use shot_core::ini::{format_timestamp_filename, AppConfig};
 use shot_core::raster::bake_export_with_mask_algo;
-use shot_core::rec_ui::RecordFormat;
-use shot_core::{AppState, DefaultCaptureMode, OverlayAction, OverlayConfig, RawImage, Rect};
+use shot_core::rec_ui::{RecordFormat, RecordInitOptions};
+use shot_core::{
+    AppState, BgEnginePref, DefaultCaptureMode, OverlayAction, OverlayConfig, RawImage, Rect,
+    ToolKind,
+};
 use shot_platform::io::{sleep_ms, write_file_bytes, write_stderr, write_stdout};
 use shot_platform::ort::join_native_path as join_path;
 use shot_platform::{create_backend, init_dpi_awareness, PlatformBackend};
@@ -153,63 +159,187 @@ fn auto_save_path(backend: &impl PlatformBackend, cfg: &AppConfig) -> String {
 
 fn export_capture(
     backend: &impl PlatformBackend,
-    img: RawImage,
-    crop: Rect,
+    mut img: RawImage,
+    mut crop: Rect,
     opts: &CliOptions,
     cfg: &AppConfig,
     force_clipboard: bool,
+    already_baked: bool,
 ) -> i32 {
-    let png = match backend.encode_png(&img, crop) {
-        Ok(p) => p,
-        Err(code) => {
-            write_err_code(b"error: png encode failed: ", code);
-            return 1;
+    if !already_baked && opts.bg_remove.is_active() {
+        let empty = AnnotationStore::new();
+        let tol = opts.bg_tol.unwrap_or(BG_REMOVE_DEFAULT_TOLERANCE);
+        let algo = opts
+            .bg_algo
+            .unwrap_or_else(|| cfg.ai.bg_engine.non_ai_algo());
+        let baked = bake_export_with_mask_algo(
+            &img,
+            crop,
+            &empty,
+            opts.bg_remove,
+            tol,
+            algo,
+            None,
+        );
+        drop(img);
+        crop = baked.full_rect();
+        img = baked;
+    }
+
+    let need_png = opts.raw_stdout
+        || opts.path.is_some()
+        || opts.clipboard
+        || force_clipboard
+        || opts.upload
+        || opts.open_external
+        || !opts.pin;
+
+    let png = if need_png {
+        match backend.encode_png(&img, crop) {
+            Ok(p) => Some(p),
+            Err(code) => {
+                write_err_code(b"error: png encode failed: ", code);
+                return 1;
+            }
         }
+    } else {
+        None
     };
 
     if opts.raw_stdout {
-        if let Err(code) = write_stdout(&png) {
-            write_err_code(b"error: stdout write failed: ", code);
-            return 1;
+        if let Some(ref p) = png {
+            if let Err(code) = write_stdout(p) {
+                write_err_code(b"error: stdout write failed: ", code);
+                return 1;
+            }
         }
     }
 
+    let mut saved_path: Option<String> = None;
     if let Some(ref path) = opts.path {
-        if let Err(code) = write_file_bytes(path, &png) {
-            write_err_code(b"error: file write failed: ", code);
+        if let Some(ref p) = png {
+            if let Err(code) = write_file_bytes(path, p) {
+                write_err_code(b"error: file write failed: ", code);
+                return 1;
+            }
+            saved_path = Some(path.clone());
+        }
+    }
+
+    if opts.upload {
+        if let Some(ref p) = png {
+            let client_id = if cfg.imgur_client_id.is_empty() {
+                "546c25a59c58ad7"
+            } else {
+                &cfg.imgur_client_id
+            };
+            match backend.upload_imgur(p, client_id) {
+                Ok(url) => {
+                    let _ = backend.copy_text_to_clipboard(&url);
+                    append_history_line(cfg, &url);
+                    let _ = write_stdout(url.as_bytes());
+                    let _ = write_stdout(b"\n");
+                }
+                Err(code) => {
+                    write_err_code(b"error: imgur upload failed: ", code);
+                    return 1;
+                }
+            }
+        }
+    }
+
+    if opts.open_external {
+        let target = if let Some(ref p) = saved_path {
+            p.clone()
+        } else {
+            let out_path = auto_save_path(backend, cfg);
+            if let Some(ref p) = png {
+                if let Err(code) = write_file_bytes(&out_path, p) {
+                    write_err_code(b"error: file write failed: ", code);
+                    return 1;
+                }
+            }
+            saved_path = Some(out_path.clone());
+            out_path
+        };
+        if let Err(code) = backend.open_external(&target) {
+            write_err_code(b"error: open external failed: ", code);
             return 1;
         }
     }
 
-    if opts.clipboard || force_clipboard {
-        #[cfg(target_os = "linux")]
-        {
-            // Release full-screen `RawImage` BEFORE `fork()` so clipboard holder stays < 1 MB RAM.
+    let do_clip = opts.clipboard || force_clipboard;
+    if do_clip {
+        if let Some(ref p) = png {
+            #[cfg(target_os = "linux")]
+            {
+                if !opts.pin {
+                    // Release full-screen `RawImage` BEFORE `fork()` so clipboard holder stays < 1 MB RAM.
+                    drop(img);
+                    if let Err(code) = backend.copy_png_bytes_to_clipboard(p) {
+                        write_err_code(b"error: clipboard failed: ", code);
+                        return 1;
+                    }
+                    return 0;
+                }
+                if let Err(code) = backend.copy_png_bytes_to_clipboard(p) {
+                    write_err_code(b"error: clipboard failed: ", code);
+                    return 1;
+                }
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                if let Err(code) = backend.copy_to_clipboard(&img, crop, p) {
+                    write_err_code(b"error: clipboard failed: ", code);
+                    return 1;
+                }
+                if !opts.pin {
+                    return 0;
+                }
+            }
+        }
+    }
+
+    if opts.pin {
+        let pin_img = if crop == img.full_rect() {
+            img
+        } else {
+            let empty = AnnotationStore::new();
+            let algo = cfg.ai.bg_engine.non_ai_algo();
+            let cropped = bake_export_with_mask_algo(
+                &img,
+                crop,
+                &empty,
+                BgRemoveMode::Off,
+                BG_REMOVE_DEFAULT_TOLERANCE,
+                algo,
+                None,
+            );
             drop(img);
-            if let Err(code) = backend.copy_png_bytes_to_clipboard(&png) {
-                write_err_code(b"error: clipboard failed: ", code);
-                return 1;
-            }
-            return 0;
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            if let Err(code) = backend.copy_to_clipboard(&img, crop, &png) {
-                write_err_code(b"error: clipboard failed: ", code);
-                return 1;
-            }
-            return 0;
-        }
-    }
-
-    if !opts.raw_stdout && opts.path.is_none() {
-        let out_path = auto_save_path(backend, cfg);
-        if let Err(code) = write_file_bytes(&out_path, &png) {
-            write_err_code(b"error: file write failed: ", code);
+            cropped
+        };
+        if let Err(code) = backend.open_pin_window(pin_img, (120, 120)) {
+            write_err_code(b"error: pin window failed: ", code);
             return 1;
         }
-        let _ = write_stdout(out_path.as_bytes());
-        let _ = write_stdout(b"\n");
+        return 0;
+    }
+
+    if !opts.raw_stdout
+        && saved_path.is_none()
+        && !do_clip
+        && !opts.upload
+        && !opts.open_external
+    {
+        if let Some(ref p) = png {
+            let out_path = auto_save_path(backend, cfg);
+            if let Err(code) = write_file_bytes(&out_path, p) {
+                write_err_code(b"error: file write failed: ", code);
+                return 1;
+            }
+            let _ = write_stdout(out_path.as_bytes());
+            let _ = write_stdout(b"\n");
+        }
     }
 
     0
@@ -241,6 +371,47 @@ fn run() -> i32 {
         return 0;
     }
 
+    if let Command::Config(ref act) = opts.command {
+        return match act {
+            ConfigCliAction::List => {
+                let text = cfg.to_ini_string();
+                let _ = write_stdout(text.as_bytes());
+                0
+            }
+            ConfigCliAction::Get(key) => {
+                if let Some(val) = cfg.get_kv(key) {
+                    let _ = write_stdout(val.as_bytes());
+                    let _ = write_stdout(b"\n");
+                    0
+                } else {
+                    let _ = write_stderr(b"error: unknown config key\n");
+                    1
+                }
+            }
+            ConfigCliAction::Set { key, val } => {
+                if !cfg.apply_kv(key, val) {
+                    let _ = write_stderr(b"error: invalid config key or value\n");
+                    return 1;
+                }
+                if let Err(code) = save_app_config(&cfg) {
+                    write_err_code(b"error: save config failed: ", code);
+                    return 1;
+                }
+                let _ = write_stdout(b"ok\n");
+                0
+            }
+            ConfigCliAction::Reset => {
+                let fresh = AppConfig::default();
+                if let Err(code) = save_app_config(&fresh) {
+                    write_err_code(b"error: save config failed: ", code);
+                    return 1;
+                }
+                let _ = write_stdout(b"ok\n");
+                0
+            }
+        };
+    }
+
     if opts.delay_ms > 0 {
         sleep_ms(opts.delay_ms);
     }
@@ -253,14 +424,14 @@ fn run() -> i32 {
         }
     };
 
-    let effective_cmd = match opts.command {
+    let effective_cmd = match opts.command.clone() {
         Command::Default => match cfg.default_mode {
-            DefaultCaptureMode::Region => Command::Gui,
+            DefaultCaptureMode::Region => Command::Region,
             DefaultCaptureMode::Fullscreen => Command::Full,
             DefaultCaptureMode::Window => Command::Window,
         },
         Command::Gui => {
-            // Explicit `gui` / `--gui`: open the ultra-compact Mode Picker Bar (`theme-gui.md`).
+            // Explicit `gui` / `--gui`: open the ultra-compact Mode Picker Bar.
             let mut mode_cfg = cfg.clone();
             mode_cfg.language = active_lang;
             match backend.run_mode_picker(&mut mode_cfg) {
@@ -268,7 +439,7 @@ fn run() -> i32 {
                     // Let compositor finish unmapping Mode Picker & restoring window focus.
                     sleep_ms(180);
                     match mode {
-                        DefaultCaptureMode::Region => Command::Gui,
+                        DefaultCaptureMode::Region => Command::Region,
                         DefaultCaptureMode::Fullscreen => Command::Full,
                         DefaultCaptureMode::Window => Command::Window,
                     }
@@ -284,7 +455,28 @@ fn run() -> i32 {
     };
 
     match effective_cmd {
-        Command::Help | Command::Version | Command::Default => 0,
+        Command::Help | Command::Version | Command::Default | Command::Config(_) => 0,
+        Command::PinFile(ref file_path) => {
+            let bytes = match std::fs::read(file_path) {
+                Ok(b) => b,
+                Err(_) => {
+                    let _ = write_stderr(b"error: failed to read PNG file\n");
+                    return 1;
+                }
+            };
+            let img = match backend.decode_png(&bytes) {
+                Ok(i) => i,
+                Err(code) => {
+                    write_err_code(b"error: png decode failed: ", code);
+                    return 1;
+                }
+            };
+            if let Err(code) = backend.open_pin_window(img, (120, 120)) {
+                write_err_code(b"error: pin window failed: ", code);
+                return 1;
+            }
+            0
+        }
         Command::Settings => {
             cfg.language = active_lang;
             match backend.run_settings_dialog(&mut cfg) {
@@ -325,7 +517,19 @@ fn run() -> i32 {
             }
         }
         Command::Ai(action) => ai_cmd::run_ai_command(&backend, action, &cfg),
-        Command::Gui => {
+        Command::Region
+        | Command::Gui
+        | Command::Record
+        | Command::Scroll
+        | Command::Ocr(_) => {
+            let ocr_mode = match effective_cmd {
+                Command::Ocr(m) => Some(m),
+                _ => None,
+            };
+            let direct_mode = matches!(
+                effective_cmd,
+                Command::Record | Command::Scroll | Command::Ocr(_)
+            );
             let bg = match backend.capture_screen(None) {
                 Ok(i) => i,
                 Err(code) => {
@@ -334,14 +538,16 @@ fn run() -> i32 {
                 }
             };
 
+            let saved_last = if opts.last_region {
+                load_last_region(&cfg).and_then(|r| r.intersect(bg.full_rect()))
+            } else {
+                None
+            };
+
             let ovl_cfg = OverlayConfig {
-                accept_on_select: opts.accept_on_select || cfg.accept_on_select,
+                accept_on_select: direct_mode || opts.accept_on_select || cfg.accept_on_select,
                 accept_as_copy: opts.clipboard,
-                last_region: if opts.last_region {
-                    load_last_region(&cfg)
-                } else {
-                    None
-                },
+                last_region: saved_last,
                 dim_alpha: cfg.dim_alpha,
                 hidden_buttons_mask: cfg.hidden_buttons_mask,
                 enter_uploads: cfg.enter_uploads,
@@ -355,12 +561,96 @@ fn run() -> i32 {
             state.text_font_size = cfg.default_font_size;
             state.text_font_family = cfg.default_font;
 
-            let action = match backend.run_overlay(&bg, &mut state) {
-                Ok(a) => a,
-                Err(code) => {
-                    write_err_code(b"error: overlay failed: ", code);
-                    return 1;
+            // Apply CLI background removal overrides.
+            if opts.bg_remove.is_active() {
+                state.bg_remove_mode = opts.bg_remove;
+            }
+            if let Some(tol) = opts.bg_tol {
+                state.bg_remove_tolerance = tol;
+            }
+            if let Some(algo) = opts.bg_algo {
+                state.ai_config.bg_engine = match algo {
+                    NonAiBgAlgo::RgbSoftThreshold => BgEnginePref::RgbSoftThreshold,
+                    NonAiBgAlgo::CbCrChromaKey => BgEnginePref::CbCrChromaKey,
+                    NonAiBgAlgo::MultiCueV3 => BgEnginePref::MultiCueV3,
+                };
+            }
+
+            // Apply CLI initial drawing tool & style overrides (Package 3).
+            if let Some(tool) = opts.initial_tool {
+                state.active_tool = tool;
+                let st = state.tool_styles.get(tool);
+                state.active_color = st.color;
+                state.active_stroke_style = st.stroke_style;
+                match tool {
+                    ToolKind::Text => state.text_font_size = u16::from(st.size),
+                    ToolKind::Eraser => state.eraser_radius = st.size,
+                    _ => state.thickness = st.size,
                 }
+            }
+            let target_tool = opts.initial_tool.unwrap_or(state.active_tool);
+            {
+                let st = state.tool_styles.get_mut(target_tool);
+                if let Some(c) = opts.initial_color {
+                    st.color = c;
+                    state.active_color = c;
+                }
+                if let Some(sz) = opts.initial_size {
+                    let (lo, hi) = target_tool.size_range();
+                    let clamped = sz.clamp(lo, hi);
+                    st.size = clamped;
+                    match target_tool {
+                        ToolKind::Text => state.text_font_size = u16::from(clamped),
+                        ToolKind::Eraser => state.eraser_radius = clamped,
+                        _ => state.thickness = clamped,
+                    }
+                }
+                if let Some(ss) = opts.initial_stroke {
+                    st.stroke_style = ss;
+                    state.active_stroke_style = ss;
+                }
+                if let Some(tp) = opts.initial_caption_pos {
+                    st.text_pos = tp;
+                }
+            }
+
+            let raw_action = if direct_mode {
+                if let Some(rect) = saved_last {
+                    // `--record/--scroll/--ocr --last`: jump straight into action on previous rect.
+                    OverlayAction::Save(rect)
+                } else {
+                    match backend.run_overlay(&bg, &mut state) {
+                        Ok(a) => a,
+                        Err(code) => {
+                            write_err_code(b"error: overlay failed: ", code);
+                            return 1;
+                        }
+                    }
+                }
+            } else {
+                match backend.run_overlay(&bg, &mut state) {
+                    Ok(a) => a,
+                    Err(code) => {
+                        write_err_code(b"error: overlay failed: ", code);
+                        return 1;
+                    }
+                }
+            };
+
+            let action = match (&effective_cmd, raw_action) {
+                (Command::Record, OverlayAction::Save(r) | OverlayAction::Copy(r)) => {
+                    OverlayAction::Record(r)
+                }
+                (Command::Scroll, OverlayAction::Save(r) | OverlayAction::Copy(r)) => {
+                    OverlayAction::Scroll(r)
+                }
+                (Command::Ocr(mode), OverlayAction::Save(r) | OverlayAction::Copy(r)) => {
+                    OverlayAction::Ocr {
+                        rect: r,
+                        preview: *mode == OcrCliMode::Preview,
+                    }
+                }
+                (_, other) => other,
             };
 
             if let Some(last) = state.config.last_region {
@@ -399,7 +689,7 @@ fn run() -> i32 {
                 OverlayAction::Cancel => 0,
                 OverlayAction::Save(rect) => {
                     let (img, crop) = bake_or_keep(bg, rect);
-                    export_capture(&backend, img, crop, &opts, &cfg, false)
+                    export_capture(&backend, img, crop, &opts, &cfg, false, true)
                 }
                 OverlayAction::SaveAs(rect) => {
                     let (y, mo, d, h, mi, s) = backend.local_timestamp();
@@ -414,11 +704,11 @@ fn run() -> i32 {
                     opts.clipboard = false;
                     opts.raw_stdout = false;
                     let (img, crop) = bake_or_keep(bg, rect);
-                    export_capture(&backend, img, crop, &opts, &cfg, false)
+                    export_capture(&backend, img, crop, &opts, &cfg, false, true)
                 }
                 OverlayAction::Copy(rect) => {
                     let (img, crop) = bake_or_keep(bg, rect);
-                    export_capture(&backend, img, crop, &opts, &cfg, true)
+                    export_capture(&backend, img, crop, &opts, &cfg, true, true)
                 }
                 OverlayAction::Pin(rect) => {
                     if let Err(code) = pin::open_pinned_region(
@@ -446,7 +736,7 @@ fn run() -> i32 {
                     let canvas_size = (bg.width, bg.height);
                     // Free frozen full-screen screenshot BEFORE recording starts.
                     drop(bg);
-                    let (base_no_ext, init_fmt) = if let Some(ref p) = opts.path {
+                    let (base_no_ext, inferred_fmt) = if let Some(ref p) = opts.path {
                         if let Some(stem) = p.strip_suffix(".gif").or_else(|| p.strip_suffix(".GIF")) {
                             (String::from(stem), RecordFormat::Gif)
                         } else if let Some(stem) = p.strip_suffix(".mp4").or_else(|| p.strip_suffix(".MP4")) {
@@ -460,16 +750,32 @@ fn run() -> i32 {
                         let stem = name_png.strip_suffix(".png").unwrap_or(&name_png);
                         (join_path(&resolve_save_dir(&cfg), stem), RecordFormat::Mp4)
                     };
+                    let init_fmt = opts.record_format.unwrap_or(inferred_fmt);
+                    let rec_init = RecordInitOptions {
+                        format: init_fmt,
+                        fps: opts.record_fps.unwrap_or_else(|| init_fmt.default_fps()),
+                        system_audio: opts.record_audio,
+                        mic: opts.record_mic,
+                        mouse_fx: opts.mouse_fx,
+                        draw_enabled: opts.record_draw,
+                        initial_tool: opts.initial_tool,
+                        initial_color: opts.initial_color,
+                        initial_size: opts.initial_size,
+                        initial_stroke: opts.initial_stroke,
+                        initial_caption_pos: opts.initial_caption_pos,
+                    };
                     match backend.run_recording_session(
                         virt,
                         canvas_size,
                         &base_no_ext,
-                        init_fmt,
-                        init_fmt.default_fps(),
+                        &rec_init,
                     ) {
                         Ok(Some(saved_path)) => {
                             if opts.clipboard {
                                 let _ = backend.copy_text_to_clipboard(&saved_path);
+                            }
+                            if opts.open_external {
+                                let _ = backend.open_external(&saved_path);
                             }
                             let _ = write_stdout(saved_path.as_bytes());
                             let _ = write_stdout(b"\n");
@@ -495,7 +801,7 @@ fn run() -> i32 {
                     match backend.run_scroll_capture(virt, canvas_size) {
                         Ok(Some(stitched)) => {
                             let full = stitched.full_rect();
-                            export_capture(&backend, stitched, full, &opts, &cfg, opts.clipboard)
+                            export_capture(&backend, stitched, full, &opts, &cfg, opts.clipboard, false)
                         }
                         Ok(None) => 0,
                         Err(code) => {
@@ -509,11 +815,24 @@ fn run() -> i32 {
                     drop(bg);
                     match ocr_res {
                         Ok(text) => {
-                            if preview {
+                            if ocr_mode == Some(OcrCliMode::Stdout) {
+                                if let Some(ref out_path) = opts.path {
+                                    if let Err(code) = write_file_bytes(out_path, text.as_bytes()) {
+                                        write_err_code(b"error: file write failed: ", code);
+                                        return 1;
+                                    }
+                                } else {
+                                    let _ = write_stdout(text.as_bytes());
+                                    let _ = write_stdout(b"\n");
+                                }
+                            } else if preview {
                                 let dir = resolve_save_dir(&cfg);
                                 let _ = backend.run_ocr_preview_dialog(&text, &dir, active_lang);
                             } else if !text.is_empty() {
                                 let _ = backend.copy_text_to_clipboard(&text);
+                                if let Some(ref out_path) = opts.path {
+                                    let _ = write_file_bytes(out_path, text.as_bytes());
+                                }
                                 let _ = write_stdout(text.as_bytes());
                                 let _ = write_stdout(b"\n");
                             }
@@ -521,7 +840,7 @@ fn run() -> i32 {
                         }
                         Err(code) => {
                             write_err_code(
-                                b"error: ocr failed (run `RustShot ai install` for ONNX models): ",
+                                b"error: ocr failed (run `RustShot --ai install` for ONNX models): ",
                                 code,
                             );
                             1
@@ -589,7 +908,7 @@ fn run() -> i32 {
             match backend.capture_window_direct() {
                 Ok(Some(img)) => {
                     let full = img.full_rect();
-                    return export_capture(&backend, img, full, &opts, &cfg, false);
+                    return export_capture(&backend, img, full, &opts, &cfg, false, false);
                 }
                 Err(code) if code == shot_core::err::ERR_CANCELLED => return 0,
                 Err(code) if code == shot_core::err::ERR_UNSUPPORTED => {
@@ -628,10 +947,10 @@ fn run() -> i32 {
                     state.set_window_rects(local_windows);
                     return match backend.run_overlay(&bg, &mut state) {
                         Ok(OverlayAction::Save(r)) => {
-                            export_capture(&backend, bg, r, &opts, &cfg, false)
+                            export_capture(&backend, bg, r, &opts, &cfg, false, false)
                         }
                         Ok(OverlayAction::Copy(r)) => {
-                            export_capture(&backend, bg, r, &opts, &cfg, true)
+                            export_capture(&backend, bg, r, &opts, &cfg, true, false)
                         }
                         Ok(OverlayAction::Cancel) => 0,
                         Ok(_) => 0,
@@ -657,7 +976,7 @@ fn run() -> i32 {
                     Rect::new(r.x - img.origin_x, r.y - img.origin_y, r.w, r.h).intersect(full)
                 })
                 .unwrap_or(full);
-            export_capture(&backend, img, crop, &opts, &cfg, false)
+            export_capture(&backend, img, crop, &opts, &cfg, false, false)
         }
         Command::Full | Command::Screen { .. } => {
             let screen_index = match opts.command {
@@ -673,7 +992,7 @@ fn run() -> i32 {
                 }
             };
             let full = img.full_rect();
-            export_capture(&backend, img, full, &opts, &cfg, false)
+            export_capture(&backend, img, full, &opts, &cfg, false, false)
         }
     }
 }

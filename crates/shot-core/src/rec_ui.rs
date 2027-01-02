@@ -1467,6 +1467,41 @@ pub enum RecBarHit {
     DrawClear,
 }
 
+/// Initial recording session configuration passed from CLI / app into the platform backend.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RecordInitOptions {
+    pub format: RecordFormat,
+    pub fps: u32,
+    pub system_audio: bool,
+    pub mic: bool,
+    pub mouse_fx: MouseFxConfig,
+    pub draw_enabled: bool,
+    pub initial_tool: Option<ToolKind>,
+    pub initial_color: Option<u32>,
+    pub initial_size: Option<u8>,
+    pub initial_stroke: Option<StrokeStyle>,
+    pub initial_caption_pos: Option<TextPosition>,
+}
+
+impl RecordInitOptions {
+    #[must_use]
+    pub const fn new(format: RecordFormat) -> Self {
+        Self {
+            format,
+            fps: format.default_fps(),
+            system_audio: false,
+            mic: false,
+            mouse_fx: MouseFxConfig::new(),
+            draw_enabled: false,
+            initial_tool: None,
+            initial_color: None,
+            initial_size: None,
+            initial_stroke: None,
+            initial_caption_pos: None,
+        }
+    }
+}
+
 /// Recording session state machine with monotonic microsecond frame pacing & A/V sync clock.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RecordSessionState {
@@ -1487,6 +1522,39 @@ pub struct RecordSessionState {
 }
 
 impl RecordSessionState {
+    /// Creates a pre-record (`Idle`) session configured from [`RecordInitOptions`].
+    #[must_use]
+    pub fn from_init(init: &RecordInitOptions) -> Self {
+        let mut s = Self::idle(init.format);
+        s.target_fps = init.fps.clamp(5, 60);
+        s.capture_system_audio = init.system_audio;
+        s.capture_mic = init.mic;
+        s.mouse_fx = init.mouse_fx;
+        s.live_draw.enabled = init.draw_enabled;
+        if let Some(tool) = init.initial_tool {
+            s.live_draw.tool = tool;
+            s.live_draw.sync_from_tool_style(tool);
+        }
+        let target = s.live_draw.tool;
+        if let Some(col) = init.initial_color {
+            s.live_draw.set_active_color(col);
+        }
+        if let Some(sz) = init.initial_size {
+            s.live_draw.set_tool_size(target, sz);
+        }
+        if let Some(st) = init.initial_stroke {
+            if target.supports_stroke_style() {
+                s.live_draw.set_tool_stroke_style(target, st);
+            }
+        }
+        if let Some(pos) = init.initial_caption_pos {
+            if target.supports_caption() {
+                s.live_draw.set_tool_text_pos(target, pos);
+            }
+        }
+        s
+    }
+
     /// Creates a pre-record (`Idle`) session so the user can pick `MP4`/`GIF` and audio before starting.
     #[must_use]
     pub const fn idle(format: RecordFormat) -> Self {
