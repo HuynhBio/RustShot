@@ -25,7 +25,7 @@ Mandatory rules for every task in this repository. Before designing or implement
 ## 4. Hardware & Runtime Architecture
 
 - **100% Event-Driven (`0.0%` idle CPU):** Sleep in `GetMessageW` (Windows) or `poll()` (Linux) when idle. Never introduce a 60/144Hz render or polling loop.
-- **Single-Buffer + Dirty-Rect (`< 14 MB` at 1080p):** Keep exactly one captured screen buffer (`RawImage`, BGRA8888 `Box<[u32]>`). Never clone the full framebuffer; composite dimming and vector overlays on-the-fly over `DirtyRect` (Windows/X11 bounded ~512 KB scratch buffer; Wayland `wl_shm` + `wp_viewporter` 1×1 dimmed surfaces).
+- **Single-Buffer + Dirty-Rect (`< 14 MB` at 1080p in Screenshot Overlay):** In Screenshot Overlay mode, keep exactly one captured screen buffer (`RawImage`, BGRA8888 `Box<[u32]>`); never clone the full framebuffer and composite dimming/overlays on-the-fly over `DirtyRect` (Windows/X11 bounded ~512 KB scratch buffer; Wayland `wl_shm` + `wp_viewporter` 1×1 dimmed surfaces). In standalone **Editor** mode, bounded image undo snapshots (max 3–5 states) and pasted image layers are permitted and must be freed on exit.
 - **On-Demand Execution (`0 MB` idle RAM):** No resident background daemon. Exit immediately after capture/save/copy (on Linux clipboard copy, encode PNG, drop `RawImage`, and `fork()` a `< 1 MB` clipboard-holder child).
 
 ## 5. Dual-Platform Discipline
@@ -50,16 +50,15 @@ rustshot/
 Every phase is incomplete until all of the following pass:
 
 1. Build and tests pass cleanly (including verifying no cross-OS `cfg` breakage).
-2. `release-min` binary size is measured and meets the current phase gate in `rustshot.md` / `PLAN.md`:
-   - **Phase 1:** `< 150 KB`
-   - **Phase 2:** `< 220 KB`
-   - **Phase 3:** `< 340 KB`
-   - **Phase 4:** `< 450 KB`
-   - **Final KPIs:** binary `< 1 MB` (`1024 KB`), idle RAM `0 MB`, 1080p RAM `< 14 MB`, idle CPU `0.0%`, cold start `< 15 ms`.
+2. `release-min` binary size is measured and meets the active KPI ceiling:
+   - **Active KPI Ceiling:** `release-min` binary `<= 1024 KB` (`1 MB`), idle RAM `0 MB`, Screenshot 1080p RAM `< 14 MB`, idle CPU `0.0%`, cold start `< 15 ms`.
+   - *(Historical Phase 1–4 milestones: `< 150 KB`, `< 220 KB`, `< 340 KB`, `< 450 KB`.)*
 
 ## 8. Auto-Commit & Push Workflow
 
-- Whenever a task modifies tracked source code or documentation files and all verification gates in Section 7 pass (`cargo test --workspace`, `cargo clippy --workspace --all-targets -- -W clippy::perf -D warnings`, `cargo check-linux`, and `release-min` KPI build), automatically stage only the intended project files, create a concise conventional commit, and push to `origin main` without asking for confirmation.
+- Whenever a task is **fully complete** and modifies tracked files, automatically stage only the intended project files, create a concise conventional commit, and push to `origin main` without asking for confirmation:
+  - **Code/build changes (`.rs`, `Cargo.toml`, `.cargo/`, `scripts/`):** must pass all verification gates first (`cargo test --workspace`, `cargo clippy --workspace --all-targets -- -W clippy::perf -D warnings`, `cargo check-linux`, and `release-min` KPI build) — never commit or push half-finished/failing code.
+  - **Docs-only changes (`.md`):** may skip Rust rebuilds and commit/push directly.
 - Never stage untracked local/agent artifacts (such as `.agents/`, `graphify-out/`, `Screenshots/desktop.ini`, or temporary scratch files).
 - Skip commit/push for pure Q&A or read-only tasks with no source/doc changes.
 
@@ -70,9 +69,11 @@ Every phase is incomplete until all of the following pass:
   - All drawing/annotation state, hit-testing, transforms, text mini-toolbar, and tool shortcuts must go through shared core engines (`shot-core`: `canvas.rs` `DrawCanvas`, `annotation.rs`, `raster.rs`, `filter.rs`, `toolbar.rs`, `mouse_fx.rs`, `compositor.rs`).
   - Never copy-paste a drawing tool, filter, color picker, or state machine into a second mode (`rec_ui.rs`, `editor.rs`, etc.). Embed `DrawCanvas` via composition or extract a shared function in `shot-core`.
 - **Promote instead of cloning platform helpers:** If a platform helper already exists as private inside another file (e.g., `ToolCursorCache` in `win32/record.rs`, `x11_cursor_glyph_for_kind` in `linux/record.rs`, XIM/XIC `Xutf8LookupString` in `linux/overlay_x11.rs`, `decode_png`/`encode_png` in `win32/wic.rs` & `linux/png.rs`, `rasterize_text_entry` in `win32/text.rs` & `linux/freetype.rs`), widen its visibility to `pub(crate)` or move it to a shared internal helper rather than duplicating it.
-- **Parameterize minor differences:** When two modes differ slightly (e.g., opaque background vs. transparent overlay, or full-screen vs. zoomed viewport), add a lightweight parameter or enum mode to the existing function instead of creating a parallel copy.
+- **Parameterize minor differences (without over-coupling):** When two modes share most logic and differ slightly (e.g., opaque background vs. transparent overlay, or 1:1 vs. zoomed viewport), add a lightweight parameter or enum mode instead of cloning; only keep functions separate when their core responsibilities genuinely diverge.
 
 ## 10. Rust Performance & Binary-Size Rules
+
+Apply these rules strictly on **hot paths** (per-pixel loops, 30–60 FPS recording loops, `DirtyRect` repaints) while keeping one-shot cold paths (CLI parsing, `.ini` loading, window setup) clear and simple:
 
 - **Zero-allocation hot paths:** Never allocate on the heap (`Vec::new`, `vec![]`, `.clone()`, `.collect()`) inside per-pixel loops, 30–60 FPS recording loops, or `DirtyRect` repaint handlers. Always reuse persistent scratch buffers (`clear()` + `resize()`, `BlurScratch`, `frame_scratch`) and pre-size with `Vec::with_capacity` / `String::with_capacity` when length is known.
 - **Borrow-first APIs:** Accept slices (`&[T]`, `&mut [T]`, `&str`) instead of owned `Vec<T>` / `String` whenever ownership is not required. Never `.clone()` large image buffers (`RawImage`) unnecessarily.
