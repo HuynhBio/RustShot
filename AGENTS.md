@@ -63,3 +63,13 @@ Every phase is incomplete until all of the following pass:
 - Never stage untracked local/agent artifacts (such as `.agents/`, `graphify-out/`, `Screenshots/desktop.ini`, or temporary scratch files).
 - Skip commit/push for pure Q&A or read-only tasks with no source/doc changes.
 
+## 9. Reuse-First & Anti-Duplication Policy
+
+- **Search before writing:** Before implementing any drawing tool, filter, UI widget, cursor helper, image codec, text rasterizer, or OS helper, inspect existing modules (`graphify-out/` or `crates/shot-core/src/`, `crates/shot-platform/src/`) to check whether it already exists.
+- **Single source of truth across modes (Screenshot, Record, Editor, Pin):**
+  - All drawing/annotation state, hit-testing, transforms, text mini-toolbar, and tool shortcuts must go through shared core engines (`shot-core`: `canvas.rs` `DrawCanvas`, `annotation.rs`, `raster.rs`, `filter.rs`, `toolbar.rs`, `mouse_fx.rs`, `compositor.rs`).
+  - Never copy-paste a drawing tool, filter, color picker, or state machine into a second mode (`rec_ui.rs`, `editor.rs`, etc.). Embed `DrawCanvas` via composition or extract a shared function in `shot-core`.
+- **Promote instead of cloning platform helpers:** If a platform helper already exists as private inside another file (e.g., `ToolCursorCache` in `win32/record.rs`, `x11_cursor_glyph_for_kind` in `linux/record.rs`, XIM/XIC `Xutf8LookupString` in `linux/overlay_x11.rs`, `decode_png`/`encode_png` in `win32/wic.rs` & `linux/png.rs`, `rasterize_text_entry` in `win32/text.rs` & `linux/freetype.rs`), widen its visibility to `pub(crate)` or move it to a shared internal helper rather than duplicating it.
+- **Parameterize minor differences:** When two modes differ slightly (e.g., opaque background vs. transparent overlay, or full-screen vs. zoomed viewport), add a lightweight parameter or enum mode to the existing function instead of creating a parallel copy.
+
+
