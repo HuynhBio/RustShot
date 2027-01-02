@@ -220,6 +220,7 @@ impl X11LiveOverlay {
         fx_rt: &mut MouseFxRuntime,
         ui_region: Rect,
         now_us: u64,
+        bg_snap: Option<&[u32]>,
     ) {
         let len = (self.w as usize).saturating_mul(self.h as usize);
         if self.buf.len() < len {
@@ -228,9 +229,15 @@ impl X11LiveOverlay {
         self.buf[..len].fill(0);
 
         if !session.live_draw.store.is_empty() || session.live_draw.popup_color_pos.is_some() {
-            session
-                .live_draw
-                .render_preview_on_argb_overlay(&mut self.buf[..len], self.w, self.h);
+            if let Some(bg) = bg_snap.filter(|b| b.len() == len) {
+                session
+                    .live_draw
+                    .render_preview_on_overlay_with_bg(&mut self.buf[..len], self.w, self.h, Some(bg));
+            } else {
+                session
+                    .live_draw
+                    .render_preview_on_argb_overlay(&mut self.buf[..len], self.w, self.h);
+            }
         }
         if session.mouse_fx.any_enabled() {
             let mut ovl_fx = session.mouse_fx;
@@ -1789,10 +1796,25 @@ pub fn run_recording_session(
         let click_sound = LinuxClickSound::new();
         let mut needs_redraw = true;
         let mut ovl_dirty = false;
+        let mut blur_bg_snap: alloc::vec::Vec<u32> = alloc::vec::Vec::new();
+        let mut prev_draw_enabled = false;
         let mut dragging: Option<(i32, i32)> = None;
         let fd = x_fd(dpy);
 
         while session.phase != RecordPhase::Finalizing {
+            // Capture a clean desktop snapshot when entering Live Draw mode (or when privacy
+            // filters are cleared) so `X11LiveOverlay` renders real live Blur & Mosaic on screen.
+            if !session.live_draw.has_privacy_filters() {
+                if !blur_bg_snap.is_empty() {
+                    blur_bg_snap.clear();
+                }
+            }
+            if session.live_draw.enabled && !prev_draw_enabled {
+                if let Some(ref mut cap) = x11_cap {
+                    let _ = cap.capture_into(&mut blur_bg_snap);
+                }
+            }
+            prev_draw_enabled = session.live_draw.enabled;
             if let Some(ref mut ovl) = live_ovl {
                 let want_ovl_map = session.live_draw.enabled
                     || !session.live_draw.store.is_empty()
@@ -1955,7 +1977,26 @@ pub fn run_recording_session(
             }
             if let Some(ref mut ovl) = live_ovl {
                 if ovl.mapped && (ovl_dirty || needs_redraw) {
-                    ovl.present(dpy, x_create_img, x_put_img, &session, &mut fx_rt, ui_region, now);
+                    if session.live_draw.has_privacy_filters() && blur_bg_snap.is_empty() {
+                        if let Some(ref mut cap) = x11_cap {
+                            let _ = cap.capture_into(&mut blur_bg_snap);
+                        }
+                    }
+                    let bg_opt = if !blur_bg_snap.is_empty() {
+                        Some(blur_bg_snap.as_slice())
+                    } else {
+                        None
+                    };
+                    ovl.present(
+                        dpy,
+                        x_create_img,
+                        x_put_img,
+                        &session,
+                        &mut fx_rt,
+                        ui_region,
+                        now,
+                        bg_opt,
+                    );
                     let _ = x_flush(dpy);
                     ovl_dirty = false;
                 }
@@ -2010,12 +2051,11 @@ pub fn run_recording_session(
                             let ovl_active = live_ovl.as_ref().is_some_and(|o| o.mapped);
                             if needs_mutate {
                                 if ovl_active {
-                                    // Live ARGB overlay is already captured by XShmGetImage; only apply
-                                    // pixel-dependent filters (Pixelate/Blur) and Ctrl Magnifier here.
-                                    let has_blur = session.live_draw.store.active().iter().any(|a| {
-                                        matches!(a.kind, shot_core::ToolKind::Pixelate | shot_core::ToolKind::Blur)
-                                    });
-                                    if has_blur {
+                                    // Live ARGB overlay is already captured by XShmGetImage (including
+                                    // real Blur/Mosaic when `blur_bg_snap` is active). Only apply
+                                    // fallback filters if `blur_bg_snap` was unavailable, plus Ctrl Magnifier.
+                                    let has_blur = session.live_draw.has_privacy_filters();
+                                    if has_blur && blur_bg_snap.is_empty() {
                                         session
                                             .live_draw
                                             .render_filters_only_on_frame(&mut frame_scratch, region.w, region.h);
