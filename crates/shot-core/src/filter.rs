@@ -10,6 +10,21 @@ use crate::{RawImage, Rect, SCRATCH_BUF_PIXELS};
 
 /// Applies an integer-only mosaic pixelate filter to `region` clipped to `band`.
 pub fn apply_pixelate_band(scratch: &mut [u32], band: Rect, region: Rect, block_size: u32) {
+    apply_pixelate_band_with_bg(scratch, band, region, block_size, None);
+}
+
+/// Applies an integer-only mosaic pixelate filter to `region` clipped to `band`.
+///
+/// When `bg` is `Some`, averages each `block_size × block_size` cell over its full `region`-clamped
+/// footprint in `bg` so partial dirty-rect repaints (e.g. moving the cursor over a mosaic box)
+/// produce 100% bit-identical blocks with zero rectangular hover seams.
+pub fn apply_pixelate_band_with_bg(
+    scratch: &mut [u32],
+    band: Rect,
+    region: Rect,
+    block_size: u32,
+    bg: Option<&RawImage>,
+) {
     let Some(vis) = region.intersect(band) else {
         return;
     };
@@ -19,6 +34,8 @@ pub fn apply_pixelate_band(scratch: &mut [u32], band: Rect, region: Rect, block_
     // Align block iteration to `region` origin so blocks stay stable across partial bands.
     let first_bx = region.x + ((vis.x - region.x) / blk) * blk;
     let first_by = region.y + ((vis.y - region.y) / blk) * blk;
+    let reg_x2 = region.x + region.w as i32;
+    let reg_y2 = region.y + region.h as i32;
     let vis_x2 = vis.x + vis.w as i32;
     let vis_y2 = vis.y + vis.h as i32;
 
@@ -36,14 +53,32 @@ pub fn apply_pixelate_band(scratch: &mut [u32], band: Rect, region: Rect, block_
             let mut sum_b: u32 = 0;
             let mut count: u32 = 0;
 
-            for y in y_start..y_end {
-                let row_off = ((y - band.y) as usize) * stride;
-                for x in x_start..x_end {
-                    let px = scratch[row_off + (x - band.x) as usize];
-                    sum_b += px & 0xFF;
-                    sum_g += (px >> 8) & 0xFF;
-                    sum_r += (px >> 16) & 0xFF;
-                    count += 1;
+            if let Some(bg_img) = bg {
+                let fy0 = by.max(region.y).max(0);
+                let fy1 = (by + blk).min(reg_y2).min(bg_img.height as i32);
+                let fx0 = bx.max(region.x).max(0);
+                let fx1 = (bx + blk).min(reg_x2).min(bg_img.width as i32);
+                let bg_stride = bg_img.width as usize;
+                for y in fy0..fy1 {
+                    let row_off = (y as usize) * bg_stride;
+                    for x in fx0..fx1 {
+                        let px = bg_img.pixels[row_off + x as usize];
+                        sum_b += px & 0xFF;
+                        sum_g += (px >> 8) & 0xFF;
+                        sum_r += (px >> 16) & 0xFF;
+                        count += 1;
+                    }
+                }
+            } else {
+                for y in y_start..y_end {
+                    let row_off = ((y - band.y) as usize) * stride;
+                    for x in x_start..x_end {
+                        let px = scratch[row_off + (x - band.x) as usize];
+                        sum_b += px & 0xFF;
+                        sum_g += (px >> 8) & 0xFF;
+                        sum_r += (px >> 16) & 0xFF;
+                        count += 1;
+                    }
                 }
             }
 
@@ -65,14 +100,17 @@ pub fn apply_pixelate_band(scratch: &mut [u32], band: Rect, region: Rect, block_
     }
 }
 
-/// Reusable scratch buffers for `apply_box_blur_band_with_scratch`, avoiding per-annotation
-/// heap allocations when multiple blur annotations are rendered in a single band pass.
+/// Reusable scratch buffers for `apply_box_blur_band_with_scratch` and freehand blur brush,
+/// avoiding per-annotation heap allocations when multiple blur annotations render in a band pass.
 #[derive(Default)]
 pub struct BlurScratch {
     tmp: Vec<u32>,
     col_r: Vec<u32>,
     col_g: Vec<u32>,
     col_b: Vec<u32>,
+    pub(crate) orig: Vec<u32>,
+    pub(crate) halo_buf: Vec<u32>,
+    pub(crate) cov_mask: Vec<u8>,
 }
 
 /// Applies a separable 2-pass integer-only Box Blur to `region` clipped to `band`.
@@ -103,8 +141,13 @@ pub fn apply_box_blur_band_with_scratch(
     let off_y = (vis.y - band.y) as usize;
 
     // Limit temp strip height so `vw * (strip_h + 2*r)` stays within `SCRATCH_BUF_PIXELS`.
-    let max_tmp_rows = (SCRATCH_BUF_PIXELS / vw.max(1)).max(2 * r + 1).min(vh);
-    let out_step = max_tmp_rows.saturating_sub(2 * r).max(1);
+    let cap_rows = (SCRATCH_BUF_PIXELS / vw.max(1)).max(2 * r + 1);
+    let max_tmp_rows = cap_rows.min(vh);
+    let out_step = if cap_rows >= vh {
+        vh
+    } else {
+        max_tmp_rows.saturating_sub(2 * r).max(1)
+    };
     let need_tmp = vw * max_tmp_rows;
     if buf.tmp.len() < need_tmp {
         buf.tmp.resize(need_tmp, 0);

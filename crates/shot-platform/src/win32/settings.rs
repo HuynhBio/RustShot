@@ -37,7 +37,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     GetSystemMetrics, GetWindowLongPtrW, GetWindowRect, LoadCursorW, PostQuitMessage,
     RegisterClassW, SetCursor, SetForegroundWindow, SetWindowLongPtrW, ShowWindow,
     TranslateMessage, UnregisterClassW, CREATESTRUCTW, GWLP_USERDATA, IDC_ARROW, IDC_HAND, MSG,
-    SM_CXSCREEN, SM_CYSCREEN, SW_SHOW, WM_CLOSE, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN,
+    SM_CXSCREEN, SM_CYSCREEN, SW_HIDE, SW_SHOW, WM_CLOSE, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN,
     WM_MOUSEMOVE, WM_NCCREATE, WM_NCHITTEST, WM_PAINT, WM_SETCURSOR, WM_SYSKEYDOWN,
     WNDCLASSW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
 };
@@ -334,6 +334,13 @@ unsafe extern "system" fn bar_wnd_proc(
                     if let Some(dir) = pick_folder_path(hwnd, title) {
                         ctx.cfg.save_dir = dir;
                     }
+                    InvalidateRect(hwnd, ptr::null(), 0);
+                }
+                Some(SettingsOutcome::OpenShortcuts) => {
+                    ShowWindow(hwnd, SW_HIDE);
+                    let _ = run_shortcuts_dialog(ctx.cfg);
+                    ShowWindow(hwnd, SW_SHOW);
+                    SetForegroundWindow(hwnd);
                     InvalidateRect(hwnd, ptr::null(), 0);
                 }
                 None => {

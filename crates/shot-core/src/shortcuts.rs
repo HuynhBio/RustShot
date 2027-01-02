@@ -16,7 +16,7 @@ use crate::{theme, Rect};
 
 /// Logical dimensions of the Shortcuts Configuration window at `dpi_scale = 1.0`.
 pub const SHORTCUT_WIN_W: u32 = 680;
-pub const SHORTCUT_WIN_H: u32 = 728;
+pub const SHORTCUT_WIN_H: u32 = 762;
 
 const COL_WIN_BG: u32 = 0xF718_1A1F;
 const COL_WIN_BORDER: u32 = 0xFF32_363F;
@@ -71,10 +71,11 @@ pub enum ShortcutAction {
     CycleStrokeStyle = 33,
     CycleCaptionPos = 34,
     ToolSelect = 35,
+    ToolBlurBrush = 36,
 }
 
 impl ShortcutAction {
-    pub const COUNT: usize = 36;
+    pub const COUNT: usize = 37;
     pub const ALL: [Self; Self::COUNT] = [
         Self::CaptureRegion,
         Self::CaptureFullscreen,
@@ -112,6 +113,7 @@ impl ShortcutAction {
         Self::CycleStrokeStyle,
         Self::CycleCaptionPos,
         Self::ToolSelect,
+        Self::ToolBlurBrush,
     ];
 
     /// Key name used in `rustshot.ini` under `[Shortcuts]` / `[Hotkeys]`.
@@ -155,6 +157,7 @@ impl ShortcutAction {
             Self::CycleStrokeStyle => "key_stroke_style",
             Self::CycleCaptionPos => "key_caption_pos",
             Self::ToolSelect => "key_tool_select",
+            Self::ToolBlurBrush => "key_tool_blur_brush",
         }
     }
 
@@ -199,6 +202,7 @@ impl ShortcutAction {
             Self::CycleStrokeStyle => "D",
             Self::CycleCaptionPos => "P",
             Self::ToolSelect => "V",
+            Self::ToolBlurBrush => "Shift+B",
         }
     }
 
@@ -243,6 +247,7 @@ impl ShortcutAction {
             (Language::En, Self::CycleStrokeStyle) => "Cycle Stroke Style",
             (Language::En, Self::CycleCaptionPos) => "Caption Position",
             (Language::En, Self::ToolSelect) => "Tool: Select / Move",
+            (Language::En, Self::ToolBlurBrush) => "Tool: Blur Brush",
 
             (Language::Vi, Self::CaptureRegion) => "Chụp vùng chọn",
             (Language::Vi, Self::CaptureFullscreen) => "Chụp toàn màn hình",
@@ -280,6 +285,7 @@ impl ShortcutAction {
             (Language::Vi, Self::CycleStrokeStyle) => "Đổi kiểu nét vẽ",
             (Language::Vi, Self::CycleCaptionPos) => "Vị trí chữ chú thích",
             (Language::Vi, Self::ToolSelect) => "Công cụ: Chọn / Di chuyển",
+            (Language::Vi, Self::ToolBlurBrush) => "Công cụ: Bút làm mờ",
         }
     }
 }
@@ -462,16 +468,16 @@ pub struct ShortcutDialogState {
 const HEADER_H: f32 = 44.0;
 const GRID_TOP: f32 = 54.0;
 const ROW_H: f32 = 34.0;
-const ROWS_PER_COL: usize = 18;
+const ROWS_PER_COL: usize = 19;
 const COL_W: f32 = 316.0;
 const COL_LEFT_X: f32 = 16.0;
 const COL_RIGHT_X: f32 = 348.0;
 const PILL_W: f32 = 128.0;
 const PILL_H: f32 = 24.0;
 
-const RESET_RECT: (f32, f32, f32, f32) = (16.0, 680.0, 128.0, 34.0);
-const CANCEL_RECT: (f32, f32, f32, f32) = (496.0, 680.0, 78.0, 34.0);
-const SAVE_RECT: (f32, f32, f32, f32) = (584.0, 680.0, 80.0, 34.0);
+const RESET_RECT: (f32, f32, f32, f32) = (16.0, 714.0, 128.0, 34.0);
+const CANCEL_RECT: (f32, f32, f32, f32) = (496.0, 714.0, 78.0, 34.0);
+const SAVE_RECT: (f32, f32, f32, f32) = (584.0, 714.0, 80.0, 34.0);
 
 #[inline]
 fn slot_row_rect(action: ShortcutAction) -> (f32, f32, f32, f32) {

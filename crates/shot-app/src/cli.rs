@@ -159,7 +159,7 @@ Recording Options (`--record`):
 
 Drawing Defaults (`-s region` / `--record --draw`):
       --tool <name>         pencil|line|arrow|dimension|marker|rect|rect-filled|
-                            circle|circle-filled|blur|counter|text|eraser
+                            circle|circle-filled|pixelate|blur-brush|counter|text|eraser
       --color <#RRGGBB>     Initial tool color
       --size <1..96>        Initial stroke thickness, font size, or eraser radius
       --stroke <style>      Stroke style: solid | dashed | dotted | dashdot
@@ -211,7 +211,7 @@ Tùy chọn quay màn hình (`--record`):
 
 Công cụ vẽ khởi đầu (`-s region` / `--record --draw`):
       --tool <tên>          pencil|line|arrow|dimension|marker|rect|rect-filled|
-                            circle|circle-filled|blur|counter|text|eraser
+                            circle|circle-filled|pixelate|blur-brush|counter|text|eraser
       --color <#RRGGBB>     Màu vẽ ban đầu
       --size <1..96>        Độ dày nét / cỡ chữ / bán kính cục tẩy
       --stroke <kiểu>       Kiểu nét: solid | dashed | dotted | dashdot
@@ -249,6 +249,8 @@ fn parse_tool_kind(s: &str) -> Option<ToolKind> {
         Some(ToolKind::Circle)
     } else if s.eq_ignore_ascii_case("circle-filled") || s.eq_ignore_ascii_case("circle_filled") {
         Some(ToolKind::CircleFilled)
+    } else if s.eq_ignore_ascii_case("blur-brush") || s.eq_ignore_ascii_case("blur_brush") {
+        Some(ToolKind::Blur)
     } else if s.eq_ignore_ascii_case("blur") || s.eq_ignore_ascii_case("pixelate") {
         Some(ToolKind::Pixelate)
     } else if s.eq_ignore_ascii_case("counter") || s.eq_ignore_ascii_case("number") {

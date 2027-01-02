@@ -30,26 +30,27 @@ pub enum ToolbarButton {
     CircleFilled = 8,
     Counter = 9,
     Pixelate = 10,
-    Text = 11,
-    Eraser = 12,
-    ColorSwatch = 13,
+    Blur = 11,
+    Text = 12,
+    Eraser = 13,
+    ColorSwatch = 14,
     // Group 2: History (28x28 px)
-    Undo = 14,
-    Redo = 15,
+    Undo = 15,
+    Redo = 16,
     // Group 3: Remove BG, OCR, Record, Scroll, Export & Close (28x28 px + 68x28 px Save CTA)
-    RemoveBg = 16,
-    Ocr = 17,
-    Record = 18,
-    Scroll = 19,
-    Pin = 20,
-    Copy = 21,
-    SaveAs = 22,
-    Save = 23,
-    Cancel = 24,
+    RemoveBg = 17,
+    Ocr = 18,
+    Record = 19,
+    Scroll = 20,
+    Pin = 21,
+    Copy = 22,
+    SaveAs = 23,
+    Save = 24,
+    Cancel = 25,
 }
 
 impl ToolbarButton {
-    pub const ALL: [Self; 25] = [
+    pub const ALL: [Self; 26] = [
         Self::Pencil,
         Self::Line,
         Self::Arrow,
@@ -61,6 +62,7 @@ impl ToolbarButton {
         Self::CircleFilled,
         Self::Counter,
         Self::Pixelate,
+        Self::Blur,
         Self::Text,
         Self::Eraser,
         Self::ColorSwatch,
@@ -78,7 +80,7 @@ impl ToolbarButton {
     ];
 
     /// Buttons laid out inside the bottom floating toolbar (`Pin` floats at the top of the selection frame).
-    pub const BAR_BUTTONS: [Self; 24] = [
+    pub const BAR_BUTTONS: [Self; 25] = [
         Self::Pencil,
         Self::Line,
         Self::Arrow,
@@ -90,6 +92,7 @@ impl ToolbarButton {
         Self::CircleFilled,
         Self::Counter,
         Self::Pixelate,
+        Self::Blur,
         Self::Text,
         Self::Eraser,
         Self::ColorSwatch,
@@ -119,6 +122,7 @@ impl ToolbarButton {
             Self::CircleFilled => Some(ToolKind::CircleFilled),
             Self::Counter => Some(ToolKind::Counter),
             Self::Pixelate => Some(ToolKind::Pixelate),
+            Self::Blur => Some(ToolKind::Blur),
             Self::Text => Some(ToolKind::Text),
             Self::Eraser => Some(ToolKind::Eraser),
             _ => None,
@@ -154,7 +158,8 @@ impl ToolbarButton {
             (Language::En, Self::Circle) => "Circle / Ellipse",
             (Language::En, Self::CircleFilled) => "Filled Circle / Ellipse (type note)",
             (Language::En, Self::Counter) => "Counter (Scroll: +/-)",
-            (Language::En, Self::Pixelate) => "Blur / Redact (Phone, Email, Address)",
+            (Language::En, Self::Pixelate) => "Mosaic / Redact Box (Phone, Email, Address)",
+            (Language::En, Self::Blur) => "Blur Brush (Freehand / Scroll: Size)",
             (Language::En, Self::Text) => "Text (Scroll: Size / Tab: Font)",
             (Language::En, Self::Eraser) => "Eraser (Split Pen/Line, Delete shapes / Scroll: Size)",
             (Language::En, Self::ColorSwatch) => "Color Picker (Click / Right-click)",
@@ -180,7 +185,8 @@ impl ToolbarButton {
             (Language::Vi, Self::Circle) => "Hình tròn / Elip",
             (Language::Vi, Self::CircleFilled) => "Hình tròn / Elip đặc (gõ ghi chú)",
             (Language::Vi, Self::Counter) => "Đánh số (Cuộn: +/-)",
-            (Language::Vi, Self::Pixelate) => "Làm mờ / Che thông tin (SĐT, Email, Địa chỉ)",
+            (Language::Vi, Self::Pixelate) => "Khung che mờ (SĐT, Email, Địa chỉ)",
+            (Language::Vi, Self::Blur) => "Bút làm mờ (Vẽ tự do / Cuộn: Cỡ nét)",
             (Language::Vi, Self::Text) => "Chữ (Cuộn: Cỡ / Tab: Phông)",
             (Language::Vi, Self::Eraser) => "Cục tẩy (Cắt nét bút/đường, Xóa hình / Cuộn: Cỡ)",
             (Language::Vi, Self::ColorSwatch) => "Chọn màu (Bấm / Chuột phải)",
@@ -212,6 +218,7 @@ impl ToolbarButton {
             | Self::CircleFilled
             | Self::Counter
             | Self::Pixelate
+            | Self::Blur
             | Self::Text
             | Self::Eraser
             | Self::ColorSwatch => 30,
@@ -234,6 +241,7 @@ impl ToolbarButton {
             | Self::CircleFilled
             | Self::Counter
             | Self::Pixelate
+            | Self::Blur
             | Self::Text
             | Self::Eraser
             | Self::ColorSwatch => 30,
@@ -2073,6 +2081,18 @@ fn draw_icon_clipped(
                     c.fill_rrect(cx, cy, 3.5, 3.5, 0.5, cell_col);
                 }
             }
+        }
+        ToolbarButton::Blur => {
+            // Soft concentric blur halo + tilted brush stroke (distinct from Mosaic grid).
+            c.disc(6.2, 6.2, 4.2, scale_alpha(color, 64));
+            c.disc(6.2, 6.2, 2.5, scale_alpha(color, 130));
+            c.disc(6.2, 6.2, 1.1, color);
+            const BLUR_BRUSH: [[u8; 4]; 3] = [
+                [88, 88, 134, 42],  // upper brush barrel
+                [108, 108, 146, 70], // lower brush barrel
+                [76, 118, 138, 118], // soft smudge underline
+            ];
+            c.segs(&BLUR_BRUSH, color);
         }
         ToolbarButton::Text => c.segs(&TEXT_T, color),
         ToolbarButton::Eraser => {

@@ -7,7 +7,7 @@ use alloc::vec;
 
 use crate::annotation::{cos_sin_deg, Annotation, AnnotationStore, OrientedBox, StrokeStyle, ToolKind};
 use crate::filter::{
-    apply_bg_remove_at, apply_box_blur_band_with_scratch, apply_pixelate_band,
+    apply_bg_remove_at, apply_box_blur_band_with_scratch, apply_pixelate_band_with_bg,
     compute_bg_remove_mask_with_algo, BgRemoveMode, BlurScratch, NonAiBgAlgo,
     BG_REMOVE_DEFAULT_TOLERANCE,
 };
@@ -92,9 +92,23 @@ pub fn snap_angle_45(p1: (i16, i16), p2: (i16, i16)) -> (i16, i16) {
 
 /// Renders all active annotations in `store` into `scratch`, clipped strictly to `band`.
 pub fn render_annotations_band(scratch: &mut [u32], band: Rect, store: &AnnotationStore) {
+    render_annotations_band_with_bg(scratch, band, store, None);
+}
+
+/// Renders all active annotations in `store` into `scratch`, clipped strictly to `band`.
+///
+/// When `bg` is provided (interactive dirty-rect compositing), freehand blur strokes sample a
+/// `±2*radius` halo from `bg` outside `band` so partial repaints are 100% pixel-identical to
+/// full-frame renders with zero cursor-hover seams.
+pub fn render_annotations_band_with_bg(
+    scratch: &mut [u32],
+    band: Rect,
+    store: &AnnotationStore,
+    bg: Option<&RawImage>,
+) {
     let mut blur_scratch = BlurScratch::default();
     for ann in store.active() {
-        render_one_band(scratch, band, ann, store, &mut blur_scratch);
+        render_one_band(scratch, band, ann, store, bg, &mut blur_scratch);
     }
 }
 
@@ -845,6 +859,7 @@ fn render_one_band(
     band: Rect,
     ann: &Annotation,
     store: &AnnotationStore,
+    bg: Option<&RawImage>,
     blur_scratch: &mut BlurScratch,
 ) {
     if store.bounds(ann).intersect(band).is_none() {
@@ -1046,17 +1061,18 @@ fn render_one_band(
         }
         ToolKind::Pixelate => {
             let blk = (ann.thickness as u32 * 2 + 6).clamp(6, 32);
-            apply_pixelate_band(scratch, band, rect_from_points(ann.p1, ann.p2), blk);
+            apply_pixelate_band_with_bg(scratch, band, rect_from_points(ann.p1, ann.p2), blk, bg);
         }
         ToolKind::Blur => {
-            let rad = (ann.thickness as u32 + 2).clamp(2, 16);
-            apply_box_blur_band_with_scratch(
-                scratch,
-                band,
-                rect_from_points(ann.p1, ann.p2),
-                rad,
-                blur_scratch,
-            );
+            let half_w = ((ann.thickness.saturating_mul(3)).max(12) as f32) * 0.5;
+            let rad = ((ann.thickness as u32) / 2 + 5).clamp(5, 14);
+            let pts = store.pencil_points(ann.extra_id);
+            if pts.is_empty() {
+                let fallback = [ann.p1, ann.p2];
+                draw_blur_brush_polyline(scratch, band, &fallback, half_w, rad, bg, blur_scratch);
+            } else {
+                draw_blur_brush_polyline(scratch, band, pts, half_w, rad, bg, blur_scratch);
+            }
         }
         ToolKind::Counter => {
             draw_counter(scratch, band, ann);
@@ -1080,6 +1096,285 @@ fn blend_cov_slot(slot: &mut u32, base_a: u32, rgb: u32, cov: f32) {
     };
     if a > 0 {
         *slot = blend_pixel(*slot, (a << 24) | rgb);
+    }
+}
+
+/// Rasterizes max analytical SDF capsule coverage (`0..=255`) of `pts` into `cov_mask`
+/// covering the rectangle `(vis_x0, vis_y0, vw, vh)`.
+fn rasterize_polyline_cov_mask(
+    pts: &[(i16, i16)],
+    vis_x0: i32,
+    vis_y0: i32,
+    vw: usize,
+    vh: usize,
+    half_w: f32,
+    cov_mask: &mut [u8],
+) {
+    let vis_x1 = vis_x0 + vw as i32 - 1;
+    let vis_y1 = vis_y0 + vh as i32 - 1;
+    let edge = half_w + 0.5;
+    let seg_pad = half_w + 1.5;
+
+    let mut raster_seg = |a: (i16, i16), b: (i16, i16)| {
+        let x0 = a.0 as f32 + 0.5;
+        let y0 = a.1 as f32 + 0.5;
+        let x1 = b.0 as f32 + 0.5;
+        let y1 = b.1 as f32 + 0.5;
+        let sx0 = floor_i32(x0.min(x1) - seg_pad).max(vis_x0);
+        let sx1 = ceil_i32(x0.max(x1) + seg_pad).min(vis_x1);
+        let sy0 = floor_i32(y0.min(y1) - seg_pad).max(vis_y0);
+        let sy1 = ceil_i32(y0.max(y1) + seg_pad).min(vis_y1);
+        if sx0 > sx1 || sy0 > sy1 {
+            return;
+        }
+        let abx = x1 - x0;
+        let aby = y1 - y0;
+        let len2 = abx * abx + aby * aby;
+        for y in sy0..=sy1 {
+            let py = y as f32 + 0.5 - y0;
+            let row = ((y - vis_y0) as usize) * vw;
+            for x in sx0..=sx1 {
+                let px = x as f32 + 0.5 - x0;
+                let t = if len2 > 1e-6 {
+                    ((px * abx + py * aby) / len2).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                let dx = px - abx * t;
+                let dy = py - aby * t;
+                let dist = sqrt_f32(dx * dx + dy * dy);
+                let cov = (edge - dist).clamp(0.0, 1.0);
+                if cov > 0.0 {
+                    let c = (cov * 255.0 + 0.5) as u8;
+                    let idx = row + (x - vis_x0) as usize;
+                    if c > cov_mask[idx] {
+                        cov_mask[idx] = c;
+                    }
+                }
+            }
+        }
+    };
+
+    if pts.len() == 1 {
+        raster_seg(pts[0], pts[0]);
+    } else {
+        for seg in pts.windows(2) {
+            raster_seg(seg[0], seg[1]);
+        }
+    }
+}
+
+/// Applies a smooth 2-pass integer box blur strictly along a freehand polyline brush stroke
+/// with anti-aliased SDF edges, keeping scratch memory bounded by `SCRATCH_BUF_PIXELS`.
+///
+/// When `bg` is `Some`, samples a `±2 * blur_radius` halo from `bg` outside `band` so partial
+/// dirty-rect repaints (e.g. moving the cursor over an existing blur stroke without clicking)
+/// produce bit-identical pixels with zero boundary shifting or flicker.
+fn draw_blur_brush_polyline(
+    scratch: &mut [u32],
+    band: Rect,
+    pts: &[(i16, i16)],
+    half_w: f32,
+    blur_radius: u32,
+    bg: Option<&RawImage>,
+    blur_scratch: &mut BlurScratch,
+) {
+    if pts.is_empty() {
+        return;
+    }
+    let pad = ceil_i32(half_w + 1.5);
+    let mut b_min_x = pts[0].0 as i32;
+    let mut b_max_x = b_min_x;
+    let mut b_min_y = pts[0].1 as i32;
+    let mut b_max_y = b_min_y;
+    for &(px, py) in pts.iter().skip(1) {
+        b_min_x = b_min_x.min(px as i32);
+        b_max_x = b_max_x.max(px as i32);
+        b_min_y = b_min_y.min(py as i32);
+        b_max_y = b_max_y.max(py as i32);
+    }
+    let vis_x0 = (b_min_x - pad).max(band.x);
+    let vis_x1 = (b_max_x + pad).min(band.x + band.w as i32 - 1);
+    let vis_y0 = (b_min_y - pad).max(band.y);
+    let vis_y1 = (b_max_y + pad).min(band.y + band.h as i32 - 1);
+    if vis_x0 > vis_x1 || vis_y0 > vis_y1 {
+        return;
+    }
+
+    let vw = (vis_x1 - vis_x0 + 1) as usize;
+    let vh = (vis_y1 - vis_y0 + 1) as usize;
+    let stride = band.w as usize;
+    if scratch.len() < stride.saturating_mul(band.h as usize) {
+        return;
+    }
+
+    if let Some(bg_img) = bg {
+        let halo = (blur_radius * 2) as i32;
+        let bg_w = bg_img.width as i32;
+        let bg_h = bg_img.height as i32;
+        let bg_stride = bg_img.width as usize;
+
+        let sx0 = (vis_x0 - halo).max(0);
+        let sx1 = (vis_x1 + halo).min(bg_w - 1);
+        if sx0 > sx1 {
+            return;
+        }
+        let sw = (sx1 - sx0 + 1) as usize;
+        let max_ext_h = (crate::SCRATCH_BUF_PIXELS / sw.max(1)).max((halo * 2 + 1) as usize);
+        let max_strip_h = max_ext_h.saturating_sub((halo * 2) as usize).max(1).min(vh);
+
+        let mut y_off = 0usize;
+        while y_off < vh {
+            let sh = max_strip_h.min(vh - y_off);
+            let strip_y0 = vis_y0 + y_off as i32;
+            let strip_y1 = strip_y0 + sh as i32 - 1;
+
+            let sy0 = (strip_y0 - halo).max(0);
+            let sy1 = (strip_y1 + halo).min(bg_h - 1);
+            let sh_ext = (sy1 - sy0 + 1) as usize;
+            let ext_count = sw * sh_ext;
+            if blur_scratch.halo_buf.len() < ext_count {
+                blur_scratch.halo_buf.resize(ext_count, 0);
+            }
+
+            // Fill halo buffer purely from `bg_img` so overlapping blur strokes never create
+            // band-boundary discontinuities when a cursor dirty rect passes over them.
+            for hy in 0..sh_ext {
+                let iy = sy0 + hy as i32;
+                let dst_row = hy * sw;
+                let bg_row = (iy as usize) * bg_stride + (sx0 as usize);
+                for hx in 0..sw {
+                    blur_scratch.halo_buf[dst_row + hx] = bg_img.pixels[bg_row + hx] | 0xFF00_0000;
+                }
+            }
+
+            // Rasterize polyline SDF coverage mask for this strip.
+            let count = vw * sh;
+            if blur_scratch.cov_mask.len() < count {
+                blur_scratch.cov_mask.resize(count, 0);
+            }
+            blur_scratch.cov_mask[..count].fill(0);
+            rasterize_polyline_cov_mask(
+                pts,
+                vis_x0,
+                strip_y0,
+                vw,
+                sh,
+                half_w,
+                &mut blur_scratch.cov_mask[..count],
+            );
+
+            // 2-pass separable integer box blur over the halo-expanded buffer.
+            let src_rect = Rect::new(sx0, sy0, sw as u32, sh_ext as u32);
+            let mut halo_buf = core::mem::take(&mut blur_scratch.halo_buf);
+            apply_box_blur_band_with_scratch(&mut halo_buf, src_rect, src_rect, blur_radius, blur_scratch);
+            apply_box_blur_band_with_scratch(&mut halo_buf, src_rect, src_rect, blur_radius, blur_scratch);
+
+            // Composite blurred inner `strip_rect` pixels into `scratch` strictly through `cov_mask`.
+            let inner_dx = (vis_x0 - sx0) as usize;
+            let inner_dy = (strip_y0 - sy0) as usize;
+            for ly in 0..sh {
+                let m_row = ly * vw;
+                let h_row = (inner_dy + ly) * sw + inner_dx;
+                let dst_row = ((strip_y0 - band.y) as usize + ly) * stride + (vis_x0 - band.x) as usize;
+                for lx in 0..vw {
+                    let c = blur_scratch.cov_mask[m_row + lx] as u32;
+                    if c == 255 {
+                        scratch[dst_row + lx] = halo_buf[h_row + lx];
+                    } else if c > 0 {
+                        let inv = 255 - c;
+                        let orig_px = scratch[dst_row + lx];
+                        let blur_px = halo_buf[h_row + lx];
+                        let ob = orig_px & 0xFF;
+                        let og = (orig_px >> 8) & 0xFF;
+                        let or = (orig_px >> 16) & 0xFF;
+                        let oa = (orig_px >> 24) & 0xFF;
+                        let bb = blur_px & 0xFF;
+                        let bg_c = (blur_px >> 8) & 0xFF;
+                        let br = (blur_px >> 16) & 0xFF;
+                        let ba = (blur_px >> 24) & 0xFF;
+                        let rb = (ob * inv + bb * c + 127) / 255;
+                        let rg = (og * inv + bg_c * c + 127) / 255;
+                        let rr = (or * inv + br * c + 127) / 255;
+                        let ra = (oa * inv + ba * c + 127) / 255;
+                        scratch[dst_row + lx] = (ra << 24) | (rr << 16) | (rg << 8) | rb;
+                    }
+                }
+            }
+            blur_scratch.halo_buf = halo_buf;
+            y_off += sh;
+        }
+        return;
+    }
+
+    let max_strip_h = (crate::SCRATCH_BUF_PIXELS / vw.max(1)).max(1).min(vh);
+    let mut y_off = 0usize;
+    while y_off < vh {
+        let sh = max_strip_h.min(vh - y_off);
+        let strip_y0 = vis_y0 + y_off as i32;
+        let count = vw * sh;
+
+        // 1. Save original pixels of this strip before in-place blur.
+        if blur_scratch.orig.len() < count {
+            blur_scratch.orig.resize(count, 0);
+        }
+        for ly in 0..sh {
+            let src_row = ((strip_y0 - band.y) as usize + ly) * stride + (vis_x0 - band.x) as usize;
+            let dst_row = ly * vw;
+            blur_scratch.orig[dst_row..dst_row + vw]
+                .copy_from_slice(&scratch[src_row..src_row + vw]);
+        }
+
+        // 2. Rasterize polyline SDF coverage mask for this strip.
+        if blur_scratch.cov_mask.len() < count {
+            blur_scratch.cov_mask.resize(count, 0);
+        }
+        blur_scratch.cov_mask[..count].fill(0);
+        rasterize_polyline_cov_mask(
+            pts,
+            vis_x0,
+            strip_y0,
+            vw,
+            sh,
+            half_w,
+            &mut blur_scratch.cov_mask[..count],
+        );
+
+        // 3. Apply 2-pass separable integer box blur in-place on `scratch` for this strip.
+        let strip_rect = Rect::new(vis_x0, strip_y0, vw as u32, sh as u32);
+        apply_box_blur_band_with_scratch(scratch, band, strip_rect, blur_radius, blur_scratch);
+        apply_box_blur_band_with_scratch(scratch, band, strip_rect, blur_radius, blur_scratch);
+
+        // 4. Composite original and blurred pixels strictly through the AA SDF mask.
+        for ly in 0..sh {
+            let m_row = ly * vw;
+            let dst_row = ((strip_y0 - band.y) as usize + ly) * stride + (vis_x0 - band.x) as usize;
+            for lx in 0..vw {
+                let c = blur_scratch.cov_mask[m_row + lx] as u32;
+                if c == 0 {
+                    scratch[dst_row + lx] = blur_scratch.orig[m_row + lx];
+                } else if c < 255 {
+                    let inv = 255 - c;
+                    let orig_px = blur_scratch.orig[m_row + lx];
+                    let blur_px = scratch[dst_row + lx];
+                    let ob = orig_px & 0xFF;
+                    let og = (orig_px >> 8) & 0xFF;
+                    let or = (orig_px >> 16) & 0xFF;
+                    let oa = (orig_px >> 24) & 0xFF;
+                    let bb = blur_px & 0xFF;
+                    let bg = (blur_px >> 8) & 0xFF;
+                    let br = (blur_px >> 16) & 0xFF;
+                    let ba = (blur_px >> 24) & 0xFF;
+                    let rb = (ob * inv + bb * c + 127) / 255;
+                    let rg = (og * inv + bg * c + 127) / 255;
+                    let rr = (or * inv + br * c + 127) / 255;
+                    let ra = (oa * inv + ba * c + 127) / 255;
+                    scratch[dst_row + lx] = (ra << 24) | (rr << 16) | (rg << 8) | rb;
+                }
+            }
+        }
+
+        y_off += sh;
     }
 }
 
@@ -1133,48 +1428,7 @@ fn draw_marker_polyline_aa(
     let vw = (vis_x1 - vis_x0 + 1) as usize;
     let vh = (vis_y1 - vis_y0 + 1) as usize;
     let mut cov_mask = vec![0u8; vw * vh];
-    let edge = half_w + 0.5;
-    let seg_pad = half_w + 1.5;
-
-    for seg in pts.windows(2) {
-        let x0 = seg[0].0 as f32 + 0.5;
-        let y0 = seg[0].1 as f32 + 0.5;
-        let x1 = seg[1].0 as f32 + 0.5;
-        let y1 = seg[1].1 as f32 + 0.5;
-        let sx0 = floor_i32(x0.min(x1) - seg_pad).max(vis_x0);
-        let sx1 = ceil_i32(x0.max(x1) + seg_pad).min(vis_x1);
-        let sy0 = floor_i32(y0.min(y1) - seg_pad).max(vis_y0);
-        let sy1 = ceil_i32(y0.max(y1) + seg_pad).min(vis_y1);
-        if sx0 > sx1 || sy0 > sy1 {
-            continue;
-        }
-        let abx = x1 - x0;
-        let aby = y1 - y0;
-        let len2 = abx * abx + aby * aby;
-        for y in sy0..=sy1 {
-            let py = y as f32 + 0.5 - y0;
-            let row = ((y - vis_y0) as usize) * vw;
-            for x in sx0..=sx1 {
-                let px = x as f32 + 0.5 - x0;
-                let t = if len2 > 1e-6 {
-                    ((px * abx + py * aby) / len2).clamp(0.0, 1.0)
-                } else {
-                    0.0
-                };
-                let dx = px - abx * t;
-                let dy = py - aby * t;
-                let dist = sqrt_f32(dx * dx + dy * dy);
-                let cov = (edge - dist).clamp(0.0, 1.0);
-                if cov > 0.0 {
-                    let c = (cov * 255.0 + 0.5) as u8;
-                    let idx = row + (x - vis_x0) as usize;
-                    if c > cov_mask[idx] {
-                        cov_mask[idx] = c;
-                    }
-                }
-            }
-        }
-    }
+    rasterize_polyline_cov_mask(pts, vis_x0, vis_y0, vw, vh, half_w, &mut cov_mask);
 
     let base_a = (color >> 24) & 0xFF;
     let rgb = color & 0x00FF_FFFF;
@@ -2001,6 +2255,123 @@ mod tests {
         assert!(dashed_px > 20 && dashed_px < solid_px, "dashed must have gaps ({dashed_px})");
         assert!(dotted_px > 10 && dotted_px < dashed_px, "dotted must have fewer lit pixels ({dotted_px})");
         assert!(dash_dot_px > 20 && dash_dot_px < solid_px, "dash-dot must have gaps ({dash_dot_px})");
+    }
+
+    #[test]
+    fn freehand_blur_brush_blurs_along_stroke_only() {
+        let mut store = AnnotationStore::new();
+        let pid = store.begin_pencil_stroke((16, 40));
+        store.append_pencil_point(pid, (50, 40));
+        store.append_pencil_point(pid, (84, 40));
+        store.push(Annotation {
+            kind: ToolKind::Blur,
+            color: 0,
+            thickness: 6,
+            stroke_style: StrokeStyle::Solid,
+            p1: (16, 40),
+            p2: (84, 40),
+            extra_id: pid,
+            rot_deg: 0,
+        });
+
+        let band = Rect::new(0, 0, 100, 80);
+        // Alternating black/white vertical stripes so blur produces mid-gray strictly inside stroke.
+        let mut buf = vec![0xFF00_0000u32; 100 * 80];
+        for y in 0..80 {
+            for x in 0..100 {
+                if (x & 1) == 0 {
+                    buf[y * 100 + x] = 0xFFFF_FFFF;
+                }
+            }
+        }
+        render_annotations_band(&mut buf, band, &store);
+
+        // Center of blur brush stroke (50, 40) must be blurred (not pure black or pure white).
+        let center_r = (buf[40 * 100 + 50] >> 16) & 0xFF;
+        assert!(
+            center_r > 80 && center_r < 180,
+            "center pixel should be blurred to mid-gray, got r={center_r}"
+        );
+        // Far outside stroke (50, 4) and (51, 4) must remain exact original black/white stripes.
+        assert_eq!(buf[4 * 100 + 50], 0xFFFF_FFFF);
+        assert_eq!(buf[4 * 100 + 51], 0xFF00_0000);
+
+        // Partial dirty-rect repaint with `Some(&bg)` must be 100% bit-for-bit identical to
+        // full-frame render (zero cursor-hover seams when moving mouse without clicking).
+        let mut bg_px = vec![0xFF00_0000u32; 100 * 80];
+        for y in 0..80 {
+            for x in 0..100 {
+                let r = ((x * 255) / 99) as u32;
+                let g = ((y * 255) / 79) as u32;
+                let b = if (x & 3) < 2 { 220 } else { 30 };
+                bg_px[y * 100 + x] = 0xFF00_0000 | (r << 16) | (g << 8) | b;
+            }
+        }
+        let bg = RawImage::new(100, 80, bg_px.clone().into_boxed_slice());
+        let mut full_out = bg_px.clone();
+        render_annotations_band_with_bg(&mut full_out, band, &store, Some(&bg));
+
+        let partial = Rect::new(34, 28, 32, 24);
+        let mut part_out = vec![0u32; (partial.w * partial.h) as usize];
+        for ly in 0..partial.h {
+            for lx in 0..partial.w {
+                part_out[(ly * partial.w + lx) as usize] =
+                    bg_px[((partial.y as u32 + ly) * 100 + (partial.x as u32 + lx)) as usize];
+            }
+        }
+        render_annotations_band_with_bg(&mut part_out, partial, &store, Some(&bg));
+        for ly in 0..partial.h {
+            for lx in 0..partial.w {
+                let got = part_out[(ly * partial.w + lx) as usize];
+                let exp = full_out[((partial.y as u32 + ly) * 100 + (partial.x as u32 + lx)) as usize];
+                assert_eq!(got, exp, "dirty-rect mismatch at ({lx}, {ly})");
+            }
+        }
+
+        // Add a second overlapping Blur Brush stroke + a Pixelate box and verify that partial
+        // dirty-rect repaints remain 100% bit-for-bit identical across all overlapping regions.
+        let pid2 = store.begin_pencil_stroke((48, 16));
+        store.append_pencil_point(pid2, (48, 64));
+        store.push(Annotation {
+            kind: ToolKind::Blur,
+            color: 0,
+            thickness: 6,
+            stroke_style: StrokeStyle::Solid,
+            p1: (48, 16),
+            p2: (48, 64),
+            extra_id: pid2,
+            rot_deg: 0,
+        });
+        store.push(Annotation {
+            kind: ToolKind::Pixelate,
+            color: 0,
+            thickness: 4,
+            stroke_style: StrokeStyle::Solid,
+            p1: (20, 20),
+            p2: (60, 60),
+            extra_id: 0,
+            rot_deg: 0,
+        });
+
+        let mut full_out2 = bg_px.clone();
+        render_annotations_band_with_bg(&mut full_out2, band, &store, Some(&bg));
+
+        let partial2 = Rect::new(33, 27, 29, 25);
+        let mut part_out2 = vec![0u32; (partial2.w * partial2.h) as usize];
+        for ly in 0..partial2.h {
+            for lx in 0..partial2.w {
+                part_out2[(ly * partial2.w + lx) as usize] =
+                    bg_px[((partial2.y as u32 + ly) * 100 + (partial2.x as u32 + lx)) as usize];
+            }
+        }
+        render_annotations_band_with_bg(&mut part_out2, partial2, &store, Some(&bg));
+        for ly in 0..partial2.h {
+            for lx in 0..partial2.w {
+                let got = part_out2[(ly * partial2.w + lx) as usize];
+                let exp = full_out2[((partial2.y as u32 + ly) * 100 + (partial2.x as u32 + lx)) as usize];
+                assert_eq!(got, exp, "overlapping blur/pixelate dirty-rect mismatch at ({lx}, {ly})");
+            }
+        }
     }
 }
 

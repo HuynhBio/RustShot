@@ -13,10 +13,10 @@ use crate::raster::{
 use crate::{theme, Rect};
 
 /// Logical bar dimensions at `dpi_scale = 1.0`.
-pub const BAR_LOGICAL_W: u32 = 924;
+pub const BAR_LOGICAL_W: u32 = 480;
 pub const COMPACT_LOGICAL_W: u32 = 326;
 pub const BAR_LOGICAL_H: u32 = 52;
-pub const BAR_FULL_LOGICAL_H: u32 = 92;
+pub const BAR_FULL_LOGICAL_H: u32 = 416;
 
 /// Layout variant: full 5-group Settings Bar (`--setting`) or 3-group Compact Mode Bar (`gui`).
 #[repr(u8)]
@@ -59,16 +59,18 @@ pub enum SettingsHit {
     AiEnabled,
     AiBgEngine,
     AiOcrEngine,
+    OpenShortcuts,
     Cancel,
     Save,
 }
 
-/// Result returned when an action closes the Settings Bar or requests a native folder dialog.
+/// Result returned when an action closes the Settings Bar or requests a native dialog.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SettingsOutcome {
     Save,
     Cancel,
     PickSaveDir,
+    OpenShortcuts,
 }
 
 /// Text label descriptor for native GDI / FreeType rendering in `shot-platform`.
@@ -272,6 +274,10 @@ impl SettingsBarState {
                 cfg.ai.ocr_engine = cfg.ai.ocr_engine.cycle();
                 None
             }
+            SettingsHit::OpenShortcuts => {
+                self.listening = None;
+                Some(SettingsOutcome::OpenShortcuts)
+            }
             SettingsHit::Cancel => {
                 self.listening = None;
                 Some(SettingsOutcome::Cancel)
@@ -353,9 +359,9 @@ impl SettingsBarState {
         s
     }
 
-    /// Returns the text labels (Row 1 + Row 2 AI OCR & background removal pills) in physical pixels.
+    /// Returns all text labels for the active variant in physical pixels (zero heap allocations).
     #[must_use]
-    pub fn text_labels<'a>(&self, cfg: &'a AppConfig, dpi_scale: f32) -> [SettingsLabel<'a>; 10] {
+    pub fn text_labels<'a>(&self, cfg: &'a AppConfig, dpi_scale: f32) -> [SettingsLabel<'a>; 23] {
         let s = dpi_scale.clamp(1.0, 4.0);
         let to_rect = |x: f32, y: f32, w: f32, h: f32| {
             Rect::new(
@@ -365,11 +371,14 @@ impl SettingsBarState {
                 (h * s + 0.5) as u32,
             )
         };
-
-        let lang_str = match cfg.language {
-            Language::En => "EN",
-            Language::Vi => "VI",
+        let empty = SettingsLabel {
+            rect: Rect::default(),
+            text: "",
+            color: 0,
+            bold: false,
+            centered: true,
         };
+
         let press_str = match cfg.language {
             Language::En => "Press key...",
             Language::Vi => "Nhấn phím...",
@@ -382,6 +391,79 @@ impl SettingsBarState {
             Language::En => "Save",
             Language::Vi => "Lưu",
         };
+
+        let cancel_col = if self.hovered == Some(SettingsHit::Cancel) {
+            theme::WHITE
+        } else {
+            theme::ICON_DEFAULT
+        };
+
+        if self.variant == BarVariant::CompactMode {
+            let mut out = [empty; 23];
+            out[0] = SettingsLabel {
+                rect: to_rect(192.0, 10.0, 66.0, 32.0),
+                text: cancel_str,
+                color: cancel_col,
+                bold: false,
+                centered: true,
+            };
+            out[1] = SettingsLabel {
+                rect: to_rect(266.0, 10.0, 48.0, 32.0),
+                text: "OK",
+                color: theme::WHITE,
+                bold: true,
+                centered: true,
+            };
+            return out;
+        }
+
+        let (
+            title_str,
+            sec_general,
+            lbl_mode,
+            lbl_lang,
+            lbl_dir,
+            sec_hotkeys,
+            sec_ai,
+            lbl_bg,
+            lbl_ocr,
+            mode_reg,
+            mode_full,
+            mode_win,
+            lang_val,
+        ) = match cfg.language {
+            Language::En => (
+                "RustShot Settings",
+                "GENERAL",
+                "Capture mode",
+                "Language",
+                "Save folder",
+                "CAPTURE HOTKEYS",
+                "BACKGROUND & AI OCR",
+                "Remove BG",
+                "AI OCR",
+                "Region",
+                "Full",
+                "Window",
+                "English (EN)",
+            ),
+            Language::Vi => (
+                "Cài đặt RustShot",
+                "CHUNG",
+                "Chế độ chụp",
+                "Ngôn ngữ",
+                "Thư mục lưu",
+                "PHÍM TẮT CHỤP",
+                "TÁCH NỀN & AI OCR",
+                "Tách nền",
+                "Quét chữ OCR",
+                "Vùng",
+                "Toàn",
+                "Cửa sổ",
+                "Tiếng Việt (VI)",
+            ),
+        };
+
         let dir_str = short_dir_label(&cfg.save_dir, cfg.language);
 
         let hk_label = |slot: HotkeySlot, current: &'a str| -> (&'a str, u32) {
@@ -396,81 +478,113 @@ impl SettingsBarState {
         let (f_txt, f_col) = hk_label(HotkeySlot::Fullscreen, &cfg.hotkey_full);
         let (w_txt, w_col) = hk_label(HotkeySlot::Window, &cfg.hotkey_window);
 
-        let cancel_col = if self.hovered == Some(SettingsHit::Cancel) {
-            theme::WHITE
-        } else {
-            theme::ICON_DEFAULT
+        let mode_col = |mode: DefaultCaptureMode, hit: SettingsHit| {
+            if cfg.default_mode == mode {
+                theme::ACCENT_ORANGE
+            } else if self.hovered == Some(hit) {
+                theme::WHITE
+            } else {
+                theme::ICON_DEFAULT
+            }
         };
-
-        if self.variant == BarVariant::CompactMode {
-            let empty = SettingsLabel {
-                rect: Rect::default(),
-                text: "",
-                color: 0,
-                bold: false,
-                centered: true,
-            };
-            return [
-                SettingsLabel {
-                    rect: to_rect(192.0, 10.0, 66.0, 32.0),
-                    text: cancel_str,
-                    color: cancel_col,
-                    bold: false,
-                    centered: true,
-                },
-                SettingsLabel {
-                    rect: to_rect(266.0, 10.0, 48.0, 32.0),
-                    text: "OK",
-                    color: theme::WHITE,
-                    bold: true,
-                    centered: true,
-                },
-                empty,
-                empty,
-                empty,
-                empty,
-                empty,
-                empty,
-                empty,
-                empty,
-            ];
-        }
 
         let ai_toggle_lbl = match (cfg.language, cfg.ai.enabled) {
-            (Language::Vi, true) => "AI OCR: BẬT",
-            (Language::Vi, false) => "AI OCR: TẮT",
-            (Language::En, true) => "AI OCR: ON",
-            (Language::En, false) => "AI OCR: OFF",
+            (Language::Vi, true) => "BẬT",
+            (Language::Vi, false) => "TẮT",
+            (Language::En, true) => "ON",
+            (Language::En, false) => "OFF",
         };
         let ai_bg_lbl = match (cfg.language, cfg.ai.bg_engine) {
-            (Language::Vi, BgEnginePref::RgbSoftThreshold) => "Tách nền: RGB Ngưỡng mềm",
-            (Language::Vi, BgEnginePref::CbCrChromaKey) => "Tách nền: CbCr Chroma",
-            (Language::Vi, BgEnginePref::MultiCueV3) => "Tách nền: Đa tiêu chí V3",
-            (Language::En, BgEnginePref::RgbSoftThreshold) => "BG: RGB Soft Threshold",
-            (Language::En, BgEnginePref::CbCrChromaKey) => "BG: CbCr Chroma Key",
-            (Language::En, BgEnginePref::MultiCueV3) => "BG: Multi-Cue V3",
+            (Language::Vi, BgEnginePref::RgbSoftThreshold) => "RGB Ngưỡng mềm",
+            (Language::Vi, BgEnginePref::CbCrChromaKey) => "CbCr Chroma Key",
+            (Language::Vi, BgEnginePref::MultiCueV3) => "Đa tiêu chí V3",
+            (Language::En, BgEnginePref::RgbSoftThreshold) => "RGB Soft Threshold",
+            (Language::En, BgEnginePref::CbCrChromaKey) => "CbCr Chroma Key",
+            (Language::En, BgEnginePref::MultiCueV3) => "Multi-Cue V3",
         };
         let ai_ocr_lbl = match (cfg.language, cfg.ai.ocr_engine) {
-            (Language::Vi, OcrEnginePref::Auto) => "OCR: Tự động (VI/EN)",
-            (Language::Vi, OcrEnginePref::ViEn) => "OCR: ONNX Việt / Anh",
-            (Language::Vi, OcrEnginePref::MultilingualCjk) => "OCR: Đa ngôn ngữ CJK",
-            (Language::Vi, OcrEnginePref::OsNative) => "OCR: Hệ điều hành",
-            (Language::En, OcrEnginePref::Auto) => "OCR: Auto (ONNX/OS)",
-            (Language::En, OcrEnginePref::ViEn) => "OCR: ONNX VI / EN",
-            (Language::En, OcrEnginePref::MultilingualCjk) => "OCR: Multi + CJK",
-            (Language::En, OcrEnginePref::OsNative) => "OCR: OS Native",
+            (Language::Vi, OcrEnginePref::Auto) => "Tự động (VI/EN)",
+            (Language::Vi, OcrEnginePref::ViEn) => "ONNX Việt / Anh",
+            (Language::Vi, OcrEnginePref::MultilingualCjk) => "Đa ngôn ngữ CJK",
+            (Language::Vi, OcrEnginePref::OsNative) => "Hệ điều hành",
+            (Language::En, OcrEnginePref::Auto) => "Auto (ONNX/OS)",
+            (Language::En, OcrEnginePref::ViEn) => "ONNX VI / EN",
+            (Language::En, OcrEnginePref::MultilingualCjk) => "Multi + CJK",
+            (Language::En, OcrEnginePref::OsNative) => "OS Native",
         };
 
         [
+            // Header title
             SettingsLabel {
-                rect: to_rect(185.0, 10.0, 26.0, 32.0),
-                text: lang_str,
-                color: theme::ICON_DEFAULT,
-                bold: false,
-                centered: true,
+                rect: to_rect(48.0, 10.0, 300.0, 28.0),
+                text: title_str,
+                color: theme::WHITE,
+                bold: true,
+                centered: false,
+            },
+            // Section 1: General
+            SettingsLabel {
+                rect: to_rect(20.0, 54.0, 200.0, 16.0),
+                text: sec_general,
+                color: COL_ICON_MUTED,
+                bold: true,
+                centered: false,
             },
             SettingsLabel {
-                rect: to_rect(267.0, 10.0, 86.0, 32.0),
+                rect: to_rect(20.0, 74.0, 164.0, 32.0),
+                text: lbl_mode,
+                color: theme::ICON_DEFAULT,
+                bold: false,
+                centered: false,
+            },
+            SettingsLabel {
+                rect: to_rect(218.0, 76.0, 62.0, 28.0),
+                text: mode_reg,
+                color: mode_col(DefaultCaptureMode::Region, SettingsHit::ModeRegion),
+                bold: cfg.default_mode == DefaultCaptureMode::Region,
+                centered: false,
+            },
+            SettingsLabel {
+                rect: to_rect(307.0, 76.0, 62.0, 28.0),
+                text: mode_full,
+                color: mode_col(DefaultCaptureMode::Fullscreen, SettingsHit::ModeFullscreen),
+                bold: cfg.default_mode == DefaultCaptureMode::Fullscreen,
+                centered: false,
+            },
+            SettingsLabel {
+                rect: to_rect(396.0, 76.0, 62.0, 28.0),
+                text: mode_win,
+                color: mode_col(DefaultCaptureMode::Window, SettingsHit::ModeWindow),
+                bold: cfg.default_mode == DefaultCaptureMode::Window,
+                centered: false,
+            },
+            SettingsLabel {
+                rect: to_rect(20.0, 112.0, 164.0, 32.0),
+                text: lbl_lang,
+                color: theme::ICON_DEFAULT,
+                bold: false,
+                centered: false,
+            },
+            SettingsLabel {
+                rect: to_rect(222.0, 112.0, 210.0, 32.0),
+                text: lang_val,
+                color: if self.hovered == Some(SettingsHit::Language) {
+                    theme::WHITE
+                } else {
+                    theme::ICON_DEFAULT
+                },
+                bold: false,
+                centered: false,
+            },
+            SettingsLabel {
+                rect: to_rect(20.0, 150.0, 164.0, 32.0),
+                text: lbl_dir,
+                color: theme::ICON_DEFAULT,
+                bold: false,
+                centered: false,
+            },
+            SettingsLabel {
+                rect: to_rect(222.0, 150.0, 228.0, 32.0),
                 text: dir_str,
                 color: if self.hovered == Some(SettingsHit::SaveDir) {
                     theme::WHITE
@@ -480,43 +594,70 @@ impl SettingsBarState {
                 bold: false,
                 centered: false,
             },
+            // Section 2: Capture Hotkeys
             SettingsLabel {
-                rect: to_rect(407.0, 10.0, 77.0, 32.0),
+                rect: to_rect(20.0, 198.0, 240.0, 16.0),
+                text: sec_hotkeys,
+                color: COL_ICON_MUTED,
+                bold: true,
+                centered: false,
+            },
+            SettingsLabel {
+                rect: to_rect(44.0, 218.0, 114.0, 32.0),
                 text: r_txt,
                 color: r_col,
                 bold: false,
                 centered: false,
             },
             SettingsLabel {
-                rect: to_rect(523.0, 10.0, 95.0, 32.0),
+                rect: to_rect(194.0, 218.0, 112.0, 32.0),
                 text: f_txt,
                 color: f_col,
                 bold: false,
                 centered: false,
             },
             SettingsLabel {
-                rect: to_rect(657.0, 10.0, 93.0, 32.0),
+                rect: to_rect(342.0, 218.0, 114.0, 32.0),
                 text: w_txt,
                 color: w_col,
                 bold: false,
                 centered: false,
             },
+            // Section 3: Background Removal & AI OCR
             SettingsLabel {
-                rect: to_rect(777.0, 10.0, 66.0, 32.0),
-                text: cancel_str,
-                color: cancel_col,
+                rect: to_rect(20.0, 268.0, 280.0, 16.0),
+                text: sec_ai,
+                color: COL_ICON_MUTED,
+                bold: true,
+                centered: false,
+            },
+            SettingsLabel {
+                rect: to_rect(20.0, 288.0, 164.0, 32.0),
+                text: lbl_bg,
+                color: theme::ICON_DEFAULT,
+                bold: false,
+                centered: false,
+            },
+            SettingsLabel {
+                rect: to_rect(202.0, 288.0, 248.0, 32.0),
+                text: ai_bg_lbl,
+                color: if self.hovered == Some(SettingsHit::AiBgEngine) {
+                    theme::WHITE
+                } else {
+                    theme::ICON_DEFAULT
+                },
                 bold: false,
                 centered: true,
             },
             SettingsLabel {
-                rect: to_rect(851.0, 10.0, 62.0, 32.0),
-                text: save_str,
-                color: theme::WHITE,
-                bold: true,
-                centered: true,
+                rect: to_rect(20.0, 326.0, 164.0, 32.0),
+                text: lbl_ocr,
+                color: theme::ICON_DEFAULT,
+                bold: false,
+                centered: false,
             },
             SettingsLabel {
-                rect: to_rect(57.0, 52.0, 136.0, 30.0),
+                rect: to_rect(192.0, 326.0, 78.0, 32.0),
                 text: ai_toggle_lbl,
                 color: if cfg.ai.enabled {
                     theme::ACCENT_ORANGE
@@ -529,18 +670,7 @@ impl SettingsBarState {
                 centered: true,
             },
             SettingsLabel {
-                rect: to_rect(205.0, 52.0, 348.0, 30.0),
-                text: ai_bg_lbl,
-                color: if self.hovered == Some(SettingsHit::AiBgEngine) {
-                    theme::WHITE
-                } else {
-                    theme::ICON_DEFAULT
-                },
-                bold: false,
-                centered: true,
-            },
-            SettingsLabel {
-                rect: to_rect(565.0, 52.0, 348.0, 30.0),
+                rect: to_rect(278.0, 326.0, 182.0, 32.0),
                 text: ai_ocr_lbl,
                 color: if !cfg.ai.enabled {
                     COL_ICON_MUTED
@@ -550,6 +680,35 @@ impl SettingsBarState {
                     theme::ICON_DEFAULT
                 },
                 bold: false,
+                centered: true,
+            },
+            // Footer buttons
+            SettingsLabel {
+                rect: to_rect(20.0, 376.0, 178.0, 30.0),
+                text: match cfg.language {
+                    Language::En => "Shortcuts (37)...",
+                    Language::Vi => "Cài đặt phím tắt...",
+                },
+                color: if self.hovered == Some(SettingsHit::OpenShortcuts) {
+                    theme::ACCENT_ORANGE
+                } else {
+                    theme::ICON_DEFAULT
+                },
+                bold: false,
+                centered: true,
+            },
+            SettingsLabel {
+                rect: to_rect(296.0, 376.0, 78.0, 30.0),
+                text: cancel_str,
+                color: cancel_col,
+                bold: false,
+                centered: true,
+            },
+            SettingsLabel {
+                rect: to_rect(382.0, 376.0, 78.0, 30.0),
+                text: save_str,
+                color: theme::WHITE,
+                bold: true,
                 centered: true,
             },
         ]
@@ -573,21 +732,22 @@ fn short_dir_label(path: &str, lang: Language) -> &str {
 
 type ControlRect = (SettingsHit, (f32, f32, f32, f32));
 
-// Logical control rectangles `(x, y, w, h)` at `dpi_scale = 1.0`.
-const CONTROL_RECTS: [ControlRect; 13] = [
-    (SettingsHit::ModeRegion, (59.0, 12.0, 30.0, 28.0)),
-    (SettingsHit::ModeFullscreen, (91.0, 12.0, 30.0, 28.0)),
-    (SettingsHit::ModeWindow, (123.0, 12.0, 30.0, 28.0)),
-    (SettingsHit::Language, (163.0, 10.0, 68.0, 32.0)),
-    (SettingsHit::SaveDir, (239.0, 10.0, 122.0, 32.0)),
-    (SettingsHit::Hotkey(HotkeySlot::Region), (382.0, 10.0, 108.0, 32.0)),
-    (SettingsHit::Hotkey(HotkeySlot::Fullscreen), (498.0, 10.0, 126.0, 32.0)),
-    (SettingsHit::Hotkey(HotkeySlot::Window), (632.0, 10.0, 124.0, 32.0)),
-    (SettingsHit::Cancel, (777.0, 10.0, 66.0, 32.0)),
-    (SettingsHit::Save, (851.0, 10.0, 62.0, 32.0)),
-    (SettingsHit::AiEnabled, (57.0, 52.0, 136.0, 30.0)),
-    (SettingsHit::AiBgEngine, (205.0, 52.0, 348.0, 30.0)),
-    (SettingsHit::AiOcrEngine, (565.0, 52.0, 348.0, 30.0)),
+// Logical control rectangles `(x, y, w, h)` at `dpi_scale = 1.0` (`480×416` Settings card).
+const CONTROL_RECTS: [ControlRect; 14] = [
+    (SettingsHit::ModeRegion, (194.0, 76.0, 86.0, 28.0)),
+    (SettingsHit::ModeFullscreen, (283.0, 76.0, 86.0, 28.0)),
+    (SettingsHit::ModeWindow, (372.0, 76.0, 86.0, 28.0)),
+    (SettingsHit::Language, (192.0, 112.0, 268.0, 32.0)),
+    (SettingsHit::SaveDir, (192.0, 150.0, 268.0, 32.0)),
+    (SettingsHit::Hotkey(HotkeySlot::Region), (20.0, 218.0, 142.0, 32.0)),
+    (SettingsHit::Hotkey(HotkeySlot::Fullscreen), (170.0, 218.0, 140.0, 32.0)),
+    (SettingsHit::Hotkey(HotkeySlot::Window), (318.0, 218.0, 142.0, 32.0)),
+    (SettingsHit::AiBgEngine, (192.0, 288.0, 268.0, 32.0)),
+    (SettingsHit::AiEnabled, (192.0, 326.0, 78.0, 32.0)),
+    (SettingsHit::AiOcrEngine, (278.0, 326.0, 182.0, 32.0)),
+    (SettingsHit::OpenShortcuts, (20.0, 376.0, 178.0, 30.0)),
+    (SettingsHit::Cancel, (296.0, 376.0, 78.0, 30.0)),
+    (SettingsHit::Save, (382.0, 376.0, 78.0, 30.0)),
 ];
 
 // Compact 3-group Mode Bar rectangles (`326×52` logical px, `theme-gui.md`).
@@ -633,77 +793,101 @@ pub fn render_settings_bar(
 
     let is_compact = state.variant == BarVariant::CompactMode;
 
-    // Group 1: RustShot Brand Mark (`26×26`, icon-only gear + 6 orange blades).
-    let logo_cx = if is_compact { 25.0 } else { 23.0 };
-    draw_brand_logo(buf, band, logo_cx * s, 26.0 * s, 12.0 * s);
+    if is_compact {
+        // Compact Mode Picker Bar (`326×52`): Logo | 3 Mode Icons | Cancel & OK
+        draw_brand_logo(buf, band, 25.0 * s, 26.0 * s, 12.0 * s);
+        for &div_x in &[50.0f32, 178.0] {
+            let dx = (div_x * s + 0.5) as i32;
+            let y0 = (15.0 * s + 0.5) as i32;
+            let y1 = (37.0 * s + 0.5) as i32;
+            for y in y0..y1 {
+                if dx >= 0 && (dx as u32) < w && y >= 0 && (y as u32) < h {
+                    let idx = (y as usize) * (w as usize) + (dx as usize);
+                    buf[idx] = blend_pixel(buf[idx], COL_DIVIDER);
+                }
+            }
+        }
+        draw_rounded_rect_fill_aa(buf, band, 63.0 * s, 10.0 * s, 102.0 * s, 32.0 * s, 8.0 * s, COL_SEG_BG);
+        draw_rounded_rect_stroke_aa(
+            buf,
+            band,
+            63.0 * s,
+            10.0 * s,
+            102.0 * s,
+            32.0 * s,
+            8.0 * s,
+            0.5 * s,
+            COL_DIVIDER,
+        );
+        for (hit, mode, bx) in [
+            (SettingsHit::ModeRegion, DefaultCaptureMode::Region, 67.0f32),
+            (SettingsHit::ModeFullscreen, DefaultCaptureMode::Fullscreen, 99.0),
+            (SettingsHit::ModeWindow, DefaultCaptureMode::Window, 131.0),
+        ] {
+            let is_active = cfg.default_mode == mode;
+            let is_hover = state.hovered == Some(hit);
+            if is_active {
+                draw_rounded_rect_fill_aa(buf, band, bx * s, 12.0 * s, 30.0 * s, 28.0 * s, 6.0 * s, theme::ACTIVE_TINT);
+            } else if is_hover {
+                draw_rounded_rect_fill_aa(buf, band, bx * s, 12.0 * s, 30.0 * s, 28.0 * s, 6.0 * s, COL_PILL_HOVER);
+            }
+            let icon_col = if is_active {
+                theme::ACCENT_ORANGE
+            } else if is_hover {
+                theme::WHITE
+            } else {
+                COL_ICON_MUTED
+            };
+            draw_mode_icon(buf, band, (bx + 7.0) * s, 18.0 * s, 16.0 * s, mode, icon_col);
+        }
+        let cancel_bg = if state.hovered == Some(SettingsHit::Cancel) {
+            COL_CANCEL_HOVER
+        } else {
+            COL_CANCEL_BG
+        };
+        draw_rounded_rect_fill_aa(buf, band, 192.0 * s, 10.0 * s, 66.0 * s, 32.0 * s, 8.0 * s, cancel_bg);
+        draw_rounded_rect_stroke_aa(buf, band, 192.0 * s, 10.0 * s, 66.0 * s, 32.0 * s, 8.0 * s, 0.5 * s, COL_BAR_BORDER);
+        let save_bg = if state.hovered == Some(SettingsHit::Save) {
+            theme::ACCENT_HOVER
+        } else {
+            theme::ACCENT_ORANGE
+        };
+        draw_rounded_rect_fill_aa(buf, band, 266.0 * s, 10.0 * s, 48.0 * s, 32.0 * s, 8.0 * s, save_bg);
+        return;
+    }
 
-    // Vertical dividers (`1×22px`).
-    let divs: &[f32] = if is_compact {
-        &[50.0, 178.0]
-    } else {
-        &[46.0, 371.0, 766.0]
-    };
-    for &div_x in divs {
-        let dx = (div_x * s + 0.5) as i32;
-        let y0 = (15.0 * s + 0.5) as i32;
-        let y1 = (37.0 * s + 0.5) as i32;
-        for y in y0..y1 {
-            if dx >= 0 && (dx as u32) < w && y >= 0 && (y as u32) < h {
-                let idx = (y as usize) * (w as usize) + (dx as usize);
-                buf[idx] = blend_pixel(buf[idx], COL_DIVIDER);
+    // --- Full Settings Card (`480×416` logical px) ---
+    // Header brand logo
+    draw_brand_logo(buf, band, 28.0 * s, 24.0 * s, 11.0 * s);
+
+    // Subtle section dividers (header, hotkeys, AI, footer).
+    for &div_y_f in &[46.0f32, 190.0, 260.0, 368.0] {
+        let div_y = (div_y_f * s + 0.5) as i32;
+        if div_y >= 0 && (div_y as u32) < h {
+            let x0 = (18.0 * s) as usize;
+            let x1 = ((w as f32 - 18.0 * s) as usize).min(w as usize);
+            let row_off = (div_y as usize) * (w as usize);
+            for x in x0..x1 {
+                buf[row_off + x] = blend_pixel(buf[row_off + x], COL_DIVIDER);
             }
         }
     }
 
-    // Group 2: Segmented Mode container (`h = 32, r = 8`).
-    let (seg_x, seg_w, btn0_x) = if is_compact {
-        (63.0f32, 102.0f32, 67.0f32)
-    } else {
-        (57.0, 98.0, 59.0)
-    };
-    draw_rounded_rect_fill_aa(buf, band, seg_x * s, 10.0 * s, seg_w * s, 32.0 * s, 8.0 * s, COL_SEG_BG);
-    draw_rounded_rect_stroke_aa(
-        buf,
-        band,
-        seg_x * s,
-        10.0 * s,
-        seg_w * s,
-        32.0 * s,
-        8.0 * s,
-        0.5 * s,
-        COL_DIVIDER,
-    );
-
-    let modes = [
-        (SettingsHit::ModeRegion, DefaultCaptureMode::Region, btn0_x),
-        (SettingsHit::ModeFullscreen, DefaultCaptureMode::Fullscreen, btn0_x + 32.0),
-        (SettingsHit::ModeWindow, DefaultCaptureMode::Window, btn0_x + 64.0),
-    ];
-    for (hit, mode, bx) in modes {
+    // Section 1, Row 1: Segmented Capture Mode (`192..460, y=74..106`).
+    draw_rounded_rect_fill_aa(buf, band, 192.0 * s, 74.0 * s, 268.0 * s, 32.0 * s, 8.0 * s, COL_SEG_BG);
+    draw_rounded_rect_stroke_aa(buf, band, 192.0 * s, 74.0 * s, 268.0 * s, 32.0 * s, 8.0 * s, 0.5 * s, COL_DIVIDER);
+    for (hit, mode, bx) in [
+        (SettingsHit::ModeRegion, DefaultCaptureMode::Region, 194.0f32),
+        (SettingsHit::ModeFullscreen, DefaultCaptureMode::Fullscreen, 283.0),
+        (SettingsHit::ModeWindow, DefaultCaptureMode::Window, 372.0),
+    ] {
         let is_active = cfg.default_mode == mode;
         let is_hover = state.hovered == Some(hit);
         if is_active {
-            draw_rounded_rect_fill_aa(
-                buf,
-                band,
-                bx * s,
-                12.0 * s,
-                30.0 * s,
-                28.0 * s,
-                6.0 * s,
-                theme::ACTIVE_TINT,
-            );
+            draw_rounded_rect_fill_aa(buf, band, bx * s, 76.0 * s, 86.0 * s, 28.0 * s, 6.0 * s, theme::ACTIVE_TINT);
+            draw_rounded_rect_stroke_aa(buf, band, bx * s, 76.0 * s, 86.0 * s, 28.0 * s, 6.0 * s, 0.5 * s, theme::ACCENT_ORANGE);
         } else if is_hover {
-            draw_rounded_rect_fill_aa(
-                buf,
-                band,
-                bx * s,
-                12.0 * s,
-                30.0 * s,
-                28.0 * s,
-                6.0 * s,
-                COL_PILL_HOVER,
-            );
+            draw_rounded_rect_fill_aa(buf, band, bx * s, 76.0 * s, 86.0 * s, 28.0 * s, 6.0 * s, COL_PILL_HOVER);
         }
         let icon_col = if is_active {
             theme::ACCENT_ORANGE
@@ -712,173 +896,121 @@ pub fn render_settings_bar(
         } else {
             COL_ICON_MUTED
         };
-        draw_mode_icon(buf, band, (bx + 7.0) * s, 18.0 * s, 16.0 * s, mode, icon_col);
+        draw_mode_icon(buf, band, (bx + 7.0) * s, 83.5 * s, 13.0 * s, mode, icon_col);
     }
 
-    if !is_compact {
-        // Group 3: Compact Language Pill (`68×32` at `(163, 10)`).
-        let lang_bg = if state.hovered == Some(SettingsHit::Language) {
+    // Section 1, Row 2: Language pill (`192..460, y=112..144`).
+    let lang_bg = if state.hovered == Some(SettingsHit::Language) {
+        COL_PILL_HOVER
+    } else {
+        COL_PILL_BG
+    };
+    draw_rounded_rect_fill_aa(buf, band, 192.0 * s, 112.0 * s, 268.0 * s, 32.0 * s, 8.0 * s, lang_bg);
+    draw_rounded_rect_stroke_aa(buf, band, 192.0 * s, 112.0 * s, 268.0 * s, 32.0 * s, 8.0 * s, 0.5 * s, COL_BAR_BORDER);
+    draw_globe_icon(buf, band, 207.0 * s, 128.0 * s, 6.2 * s, COL_ICON_MUTED);
+    let hw_chev = 0.65 * s;
+    draw_capsule_aa(buf, band, 441.0 * s, 126.5 * s, 444.5 * s, 130.0 * s, hw_chev, COL_ICON_MUTED);
+    draw_capsule_aa(buf, band, 448.0 * s, 126.5 * s, 444.5 * s, 130.0 * s, hw_chev, COL_ICON_MUTED);
+
+    // Section 1, Row 3: Default Save Folder pill (`192..460, y=150..182`).
+    let dir_hover = state.hovered == Some(SettingsHit::SaveDir);
+    let dir_bg = if dir_hover { COL_PILL_HOVER } else { COL_PILL_BG };
+    draw_rounded_rect_fill_aa(buf, band, 192.0 * s, 150.0 * s, 268.0 * s, 32.0 * s, 8.0 * s, dir_bg);
+    draw_rounded_rect_stroke_aa(buf, band, 192.0 * s, 150.0 * s, 268.0 * s, 32.0 * s, 8.0 * s, 0.5 * s, COL_BAR_BORDER);
+    draw_folder_icon(
+        buf,
+        band,
+        201.0 * s,
+        159.0 * s,
+        14.0 * s,
+        if dir_hover { theme::ACCENT_ORANGE } else { COL_ICON_MUTED },
+    );
+
+    // Section 2: 3 Equal-Width Capture Hotkey Pills (`y=218..250`).
+    for (slot, mode, px, pw) in [
+        (HotkeySlot::Region, DefaultCaptureMode::Region, 20.0f32, 142.0f32),
+        (HotkeySlot::Fullscreen, DefaultCaptureMode::Fullscreen, 170.0, 140.0),
+        (HotkeySlot::Window, DefaultCaptureMode::Window, 318.0, 142.0),
+    ] {
+        let is_listen = state.listening == Some(slot);
+        let is_hover = state.hovered == Some(SettingsHit::Hotkey(slot));
+        let bg = if is_listen {
+            COL_LISTEN_BG
+        } else if is_hover {
             COL_PILL_HOVER
         } else {
             COL_PILL_BG
         };
-        draw_rounded_rect_fill_aa(buf, band, 163.0 * s, 10.0 * s, 68.0 * s, 32.0 * s, 8.0 * s, lang_bg);
+        let border = if is_listen {
+            theme::ACCENT_ORANGE
+        } else {
+            COL_BAR_BORDER
+        };
+        draw_rounded_rect_fill_aa(buf, band, px * s, 218.0 * s, pw * s, 32.0 * s, 8.0 * s, bg);
         draw_rounded_rect_stroke_aa(
             buf,
             band,
-            163.0 * s,
-            10.0 * s,
-            68.0 * s,
+            px * s,
+            218.0 * s,
+            pw * s,
             32.0 * s,
             8.0 * s,
-            0.5 * s,
-            COL_BAR_BORDER,
+            if is_listen { 0.75 * s } else { 0.5 * s },
+            border,
         );
-        draw_globe_icon(buf, band, 177.0 * s, 26.0 * s, 6.2 * s, COL_ICON_MUTED);
-        // Small down chevron `v` at `(217, 25)`
-        let hw_chev = 0.65 * s;
-        draw_capsule_aa(buf, band, 214.0 * s, 24.5 * s, 217.5 * s, 28.0 * s, hw_chev, COL_ICON_MUTED);
-        draw_capsule_aa(buf, band, 221.0 * s, 24.5 * s, 217.5 * s, 28.0 * s, hw_chev, COL_ICON_MUTED);
-
-        // Group 3b: Default Save Folder Pill (`122×32` at `(239, 10)`).
-        let dir_hover = state.hovered == Some(SettingsHit::SaveDir);
-        let dir_bg = if dir_hover { COL_PILL_HOVER } else { COL_PILL_BG };
-        draw_rounded_rect_fill_aa(buf, band, 239.0 * s, 10.0 * s, 122.0 * s, 32.0 * s, 8.0 * s, dir_bg);
-        draw_rounded_rect_stroke_aa(
-            buf,
-            band,
-            239.0 * s,
-            10.0 * s,
-            122.0 * s,
-            32.0 * s,
-            8.0 * s,
-            0.5 * s,
-            COL_BAR_BORDER,
-        );
-        draw_folder_icon(
-            buf,
-            band,
-            248.0 * s,
-            19.0 * s,
-            14.0 * s,
-            if dir_hover { theme::ACCENT_ORANGE } else { COL_ICON_MUTED },
-        );
-
-        // Group 4: 3 Hotkey Capture Pills.
-        let hotkeys = [
-            (HotkeySlot::Region, DefaultCaptureMode::Region, 382.0f32, 108.0f32),
-            (HotkeySlot::Fullscreen, DefaultCaptureMode::Fullscreen, 498.0, 126.0),
-            (HotkeySlot::Window, DefaultCaptureMode::Window, 632.0, 124.0),
-        ];
-        for (slot, mode, px, pw) in hotkeys {
-            let is_listen = state.listening == Some(slot);
-            let is_hover = state.hovered == Some(SettingsHit::Hotkey(slot));
-            let bg = if is_listen {
-                COL_LISTEN_BG
-            } else if is_hover {
-                COL_PILL_HOVER
-            } else {
-                COL_PILL_BG
-            };
-            let border = if is_listen {
-                theme::ACCENT_ORANGE
-            } else {
-                COL_BAR_BORDER
-            };
-            draw_rounded_rect_fill_aa(buf, band, px * s, 10.0 * s, pw * s, 32.0 * s, 8.0 * s, bg);
-            draw_rounded_rect_stroke_aa(
-                buf,
-                band,
-                px * s,
-                10.0 * s,
-                pw * s,
-                32.0 * s,
-                8.0 * s,
-                if is_listen { 0.75 * s } else { 0.5 * s },
-                border,
-            );
-            let icon_col = if is_listen {
-                theme::ACCENT_ORANGE
-            } else {
-                COL_ICON_MUTED
-            };
-            draw_mode_icon(buf, band, (px + 9.0) * s, 19.5 * s, 13.0 * s, mode, icon_col);
-        }
-
-        // Row 2: Subtle horizontal divider + 3 AI configuration pills (Profile, BG Engine, OCR Engine).
-        let div_y = (47.0 * s + 0.5) as i32;
-        if div_y >= 0 && (div_y as u32) < h {
-            let x0 = (16.0 * s) as usize;
-            let x1 = ((w as f32 - 16.0 * s) as usize).min(w as usize);
-            let row_off = (div_y as usize) * (w as usize);
-            for x in x0..x1 {
-                buf[row_off + x] = blend_pixel(buf[row_off + x], COL_DIVIDER);
-            }
-        }
-        for &(hit, rx, rw) in &[
-            (SettingsHit::AiEnabled, 57.0f32, 136.0f32),
-            (SettingsHit::AiBgEngine, 205.0, 348.0),
-            (SettingsHit::AiOcrEngine, 565.0, 348.0),
-        ] {
-            let is_hover = state.hovered == Some(hit);
-            let is_toggle_on = hit == SettingsHit::AiEnabled && cfg.ai.enabled;
-            let bg = if is_toggle_on {
-                theme::ACTIVE_TINT
-            } else if is_hover {
-                COL_PILL_HOVER
-            } else {
-                COL_PILL_BG
-            };
-            let border = if is_toggle_on {
-                theme::ACCENT_ORANGE
-            } else {
-                COL_BAR_BORDER
-            };
-            draw_rounded_rect_fill_aa(buf, band, rx * s, 52.0 * s, rw * s, 30.0 * s, 8.0 * s, bg);
-            draw_rounded_rect_stroke_aa(
-                buf,
-                band,
-                rx * s,
-                52.0 * s,
-                rw * s,
-                30.0 * s,
-                8.0 * s,
-                0.5 * s,
-                border,
-            );
-        }
+        let icon_col = if is_listen {
+            theme::ACCENT_ORANGE
+        } else {
+            COL_ICON_MUTED
+        };
+        draw_mode_icon(buf, band, (px + 8.0) * s, 227.5 * s, 13.0 * s, mode, icon_col);
     }
 
-    // Action Buttons (`Cancel` + `Save` / `OK` CTA).
-    let (cancel_x, ok_x, ok_w) = if is_compact {
-        (192.0f32, 266.0f32, 48.0f32)
-    } else {
-        (777.0, 851.0, 62.0)
-    };
+    // Section 3: Background Removal & AI OCR pills (`y=288..320`, `y=326..358`).
+    for &(hit, rx, ry, rw) in &[
+        (SettingsHit::AiBgEngine, 192.0f32, 288.0f32, 268.0f32),
+        (SettingsHit::AiEnabled, 192.0, 326.0, 78.0),
+        (SettingsHit::AiOcrEngine, 278.0, 326.0, 182.0),
+    ] {
+        let is_hover = state.hovered == Some(hit);
+        let is_toggle_on = hit == SettingsHit::AiEnabled && cfg.ai.enabled;
+        let bg = if is_toggle_on {
+            theme::ACTIVE_TINT
+        } else if is_hover {
+            COL_PILL_HOVER
+        } else {
+            COL_PILL_BG
+        };
+        let border = if is_toggle_on {
+            theme::ACCENT_ORANGE
+        } else {
+            COL_BAR_BORDER
+        };
+        draw_rounded_rect_fill_aa(buf, band, rx * s, ry * s, rw * s, 32.0 * s, 8.0 * s, bg);
+        draw_rounded_rect_stroke_aa(buf, band, rx * s, ry * s, rw * s, 32.0 * s, 8.0 * s, 0.5 * s, border);
+    }
+
+    // Footer Action Buttons (`Shortcuts...` on left, `Cancel` + `Save` CTA on right).
+    let sc_hover = state.hovered == Some(SettingsHit::OpenShortcuts);
+    let sc_bg = if sc_hover { COL_PILL_HOVER } else { COL_PILL_BG };
+    let sc_border = if sc_hover { theme::ACCENT_ORANGE } else { COL_BAR_BORDER };
+    draw_rounded_rect_fill_aa(buf, band, 20.0 * s, 376.0 * s, 178.0 * s, 30.0 * s, 8.0 * s, sc_bg);
+    draw_rounded_rect_stroke_aa(buf, band, 20.0 * s, 376.0 * s, 178.0 * s, 30.0 * s, 8.0 * s, 0.5 * s, sc_border);
+
     let cancel_bg = if state.hovered == Some(SettingsHit::Cancel) {
         COL_CANCEL_HOVER
     } else {
         COL_CANCEL_BG
     };
-    draw_rounded_rect_fill_aa(buf, band, cancel_x * s, 10.0 * s, 66.0 * s, 32.0 * s, 8.0 * s, cancel_bg);
-    draw_rounded_rect_stroke_aa(
-        buf,
-        band,
-        cancel_x * s,
-        10.0 * s,
-        66.0 * s,
-        32.0 * s,
-        8.0 * s,
-        0.5 * s,
-        COL_BAR_BORDER,
-    );
+    draw_rounded_rect_fill_aa(buf, band, 296.0 * s, 376.0 * s, 78.0 * s, 30.0 * s, 8.0 * s, cancel_bg);
+    draw_rounded_rect_stroke_aa(buf, band, 296.0 * s, 376.0 * s, 78.0 * s, 30.0 * s, 8.0 * s, 0.5 * s, COL_BAR_BORDER);
 
     let save_bg = if state.hovered == Some(SettingsHit::Save) {
         theme::ACCENT_HOVER
     } else {
         theme::ACCENT_ORANGE
     };
-    draw_rounded_rect_fill_aa(buf, band, ok_x * s, 10.0 * s, ok_w * s, 32.0 * s, 8.0 * s, save_bg);
+    draw_rounded_rect_fill_aa(buf, band, 382.0 * s, 376.0 * s, 78.0 * s, 30.0 * s, 8.0 * s, save_bg);
 }
 
 /// Draws the RustShot brand mark (precision gear ring + 6 orange aperture blades).
@@ -1071,25 +1203,25 @@ mod tests {
         let mut cfg = AppConfig::default();
         let mut st = SettingsBarState::new();
 
-        // Logo / empty space returns Drag
-        assert_eq!(SettingsBarState::hit_test(20, 26, 1.0), SettingsHit::Drag);
+        // Header / empty space returns Drag
+        assert_eq!(SettingsBarState::hit_test(20, 20, 1.0), SettingsHit::Drag);
 
-        // Click Fullscreen mode icon -> updates cfg.default_mode
-        assert_eq!(st.handle_click(&mut cfg, 105, 26, 1.0), None);
+        // Click Fullscreen segment -> updates cfg.default_mode
+        assert_eq!(st.handle_click(&mut cfg, 320, 90, 1.0), None);
         assert_eq!(cfg.default_mode, DefaultCaptureMode::Fullscreen);
 
         // Click Language pill -> toggles EN <-> VI
-        assert_eq!(st.handle_click(&mut cfg, 195, 26, 1.0), None);
+        assert_eq!(st.handle_click(&mut cfg, 250, 128, 1.0), None);
         assert_eq!(cfg.language, Language::Vi);
 
         // Click Save Folder pill -> returns PickSaveDir outcome
         assert_eq!(
-            st.handle_click(&mut cfg, 280, 26, 1.0),
+            st.handle_click(&mut cfg, 250, 166, 1.0),
             Some(SettingsOutcome::PickSaveDir)
         );
 
         // Click Hotkey Window pill -> enters Listening, then records combo
-        assert_eq!(st.handle_click(&mut cfg, 680, 26, 1.0), None);
+        assert_eq!(st.handle_click(&mut cfg, 380, 234, 1.0), None);
         assert_eq!(st.listening, Some(HotkeySlot::Window));
         let combo = SettingsBarState::format_hotkey(true, false, true, "W");
         assert!(st.record_hotkey(&mut cfg, &combo));
@@ -1097,23 +1229,29 @@ mod tests {
         assert_eq!(st.listening, None);
 
         // Escape while listening cancels recording without closing
-        st.handle_click(&mut cfg, 420, 26, 1.0);
+        st.handle_click(&mut cfg, 80, 234, 1.0);
         assert_eq!(st.listening, Some(HotkeySlot::Region));
         assert_eq!(st.handle_escape(), None);
         assert_eq!(st.listening, None);
 
-        // Click AI OCR toggle pill on Row 2 -> enables AI; click BG pill -> cycles non-AI algo
+        // Click BG engine, AI OCR toggle, and OCR engine pills
         assert!(!cfg.ai.enabled);
-        st.handle_click(&mut cfg, 100, 66, 1.0);
-        assert!(cfg.ai.enabled);
-        st.handle_click(&mut cfg, 300, 66, 1.0);
+        st.handle_click(&mut cfg, 250, 304, 1.0);
         assert_eq!(cfg.ai.bg_engine, BgEnginePref::CbCrChromaKey);
-        st.handle_click(&mut cfg, 700, 66, 1.0);
+        st.handle_click(&mut cfg, 220, 342, 1.0);
+        assert!(cfg.ai.enabled);
+        st.handle_click(&mut cfg, 350, 342, 1.0);
         assert_eq!(cfg.ai.ocr_engine, OcrEnginePref::ViEn);
 
-        // Click Save -> returns Save outcome
+        // Click Shortcuts footer button -> returns OpenShortcuts outcome
         assert_eq!(
-            st.handle_click(&mut cfg, 880, 26, 1.0),
+            st.handle_click(&mut cfg, 100, 390, 1.0),
+            Some(SettingsOutcome::OpenShortcuts)
+        );
+
+        // Click Save footer CTA -> returns Save outcome
+        assert_eq!(
+            st.handle_click(&mut cfg, 420, 390, 1.0),
             Some(SettingsOutcome::Save)
         );
     }

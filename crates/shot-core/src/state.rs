@@ -422,6 +422,11 @@ impl AppState {
     }
 
     #[inline]
+    pub const fn is_dragging(&self) -> bool {
+        !matches!(self.drag, DragMode::Idle)
+    }
+
+    #[inline]
     pub const fn is_editing_text(&self) -> bool {
         self.editing_text_id.is_some()
     }
@@ -467,10 +472,11 @@ impl AppState {
             | ToolKind::RectOutline
             | ToolKind::RectFilled
             | ToolKind::Circle => Some(((self.thickness as f32) * 0.5).max(3.5)),
-            ToolKind::Marker => Some(((self.thickness.saturating_mul(3)).max(12) as f32) * 0.5),
+            ToolKind::Marker | ToolKind::Blur => {
+                Some(((self.thickness.saturating_mul(3)).max(12) as f32) * 0.5)
+            }
             ToolKind::Counter => Some(((self.thickness as i32 * 2 + 12).max(16)) as f32),
             ToolKind::Pixelate => Some((((self.thickness as u32 * 2 + 6).clamp(6, 32)) as f32) * 0.5),
-            ToolKind::Blur => Some(((self.thickness as u32 + 2).clamp(2, 16)) as f32),
             ToolKind::Eraser => Some(self.eraser_radius as f32),
             _ => None,
         }
@@ -485,13 +491,14 @@ impl AppState {
         let has_pen_cursor = !self.color_picker_active
             && matches!(
                 self.active_tool,
-                ToolKind::Pencil | ToolKind::Marker | ToolKind::Eraser
+                ToolKind::Pencil | ToolKind::Marker | ToolKind::Blur | ToolKind::Eraser
             );
         let has_size_badge = !self.color_picker_active
             && matches!(
                 self.active_tool,
                 ToolKind::Pencil
                     | ToolKind::Marker
+                    | ToolKind::Blur
                     | ToolKind::Line
                     | ToolKind::Arrow
                     | ToolKind::RectOutline
@@ -574,7 +581,7 @@ impl AppState {
         match self.active_tool {
             ToolKind::Text => CursorKind::IBeam,
             ToolKind::Pencil => CursorKind::Pencil,
-            ToolKind::Marker => CursorKind::Highlighter,
+            ToolKind::Marker | ToolKind::Blur => CursorKind::Highlighter,
             ToolKind::Eraser => CursorKind::Eraser,
             ToolKind::Select => {
                 if matches!(self.drag, DragMode::RotatingAnnotation { .. }) {
@@ -1563,7 +1570,7 @@ impl AppState {
             self.finish_text_edit();
 
             match self.active_tool {
-                ToolKind::Pencil | ToolKind::Marker => {
+                ToolKind::Pencil | ToolKind::Marker | ToolKind::Blur => {
                     let tool = self.active_tool;
                     let id = self.store.begin_pencil_stroke(pt);
                     let ann = Annotation {
@@ -2546,7 +2553,7 @@ impl AppState {
             return None;
         }
         // All 13 drawing & eraser tool shortcuts (toggle tool <-> Select cursor).
-        const TOOL_SHORTCUTS: [(ShortcutAction, ToolKind); 13] = [
+        const TOOL_SHORTCUTS: [(ShortcutAction, ToolKind); 14] = [
             (ShortcutAction::ToolPencil, ToolKind::Pencil),
             (ShortcutAction::ToolLine, ToolKind::Line),
             (ShortcutAction::ToolArrow, ToolKind::Arrow),
@@ -2558,6 +2565,7 @@ impl AppState {
             (ShortcutAction::ToolCircleFilled, ToolKind::CircleFilled),
             (ShortcutAction::ToolCounter, ToolKind::Counter),
             (ShortcutAction::ToolPixelate, ToolKind::Pixelate),
+            (ShortcutAction::ToolBlurBrush, ToolKind::Blur),
             (ShortcutAction::ToolText, ToolKind::Text),
             (ShortcutAction::ToolEraser, ToolKind::Eraser),
         ];

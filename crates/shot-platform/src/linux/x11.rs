@@ -206,7 +206,8 @@ pub(crate) struct X11RegionCapturer {
     x_get_image: XGetImageFn,
     shm_get_img: Option<XShmGetImageFn>,
     shm_detach: Option<XShmDetachFn>,
-    shminfo: XShmSegmentInfo,
+    /// Heap-boxed so `(*shm_ximg).obdata` remains a valid pointer after `open()` returns `Self`.
+    shminfo: alloc::boxed::Box<XShmSegmentInfo>,
     shm_ximg: *mut XImage,
     shm_addr: *mut c_void,
 }
@@ -217,7 +218,7 @@ impl Drop for X11RegionCapturer {
         unsafe {
             if !self.shm_ximg.is_null() {
                 if let Some(detach) = self.shm_detach {
-                    let _ = detach(self.dpy, &mut self.shminfo);
+                    let _ = detach(self.dpy, &mut *self.shminfo);
                 }
                 if !self.shm_addr.is_null() && self.shm_addr as isize != -1 {
                     let _ = shmdt(self.shm_addr);
@@ -267,7 +268,7 @@ impl X11RegionCapturer {
             let mut xext_opt = None;
             let mut shm_get_img = None;
             let mut shm_detach = None;
-            let mut shminfo: XShmSegmentInfo = core::mem::zeroed();
+            let mut shminfo = alloc::boxed::Box::new(core::mem::zeroed::<XShmSegmentInfo>());
             let mut shm_ximg: *mut XImage = ptr::null_mut();
             let mut shm_addr: *mut c_void = ptr::null_mut();
 
@@ -296,7 +297,7 @@ impl X11RegionCapturer {
                             attrs.depth as c_uint,
                             ZPIXMAP,
                             ptr::null_mut(),
-                            &mut shminfo,
+                            &mut *shminfo,
                             clamped.w,
                             clamped.h,
                         );
@@ -313,7 +314,7 @@ impl X11RegionCapturer {
                                         shminfo.read_only = 0;
                                         XSHM_CAP_ERR.store(false, Ordering::SeqCst);
                                         let prev = x_set_err(Some(xshm_cap_error_handler));
-                                        let attached = shm_attach(dpy, &mut shminfo) != 0;
+                                        let attached = shm_attach(dpy, &mut *shminfo) != 0;
                                         let _ = x_sync(dpy, 0);
                                         let _ = x_set_err(prev);
                                         let _ = shmctl(shminfo.shmid, IPC_RMID, ptr::null_mut());

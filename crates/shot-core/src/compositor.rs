@@ -6,7 +6,7 @@
 
 use crate::filter::{apply_bg_remove_at, composite_over_checkerboard, BgRemoveMode};
 use crate::fmt_ascii::format_u64;
-use crate::raster::render_annotations_band;
+use crate::raster::render_annotations_band_with_bg;
 use crate::state::ResizeHandle;
 use crate::theme::{
     self, fill_circle_clipped, fill_rounded_rect_clipped, put_blend, stroke_rounded_rect_clipped,
@@ -213,7 +213,7 @@ pub fn composite_band(bg: &RawImage, state: &AppState, band: Rect, scratch: &mut
 
     // 2. Render active vector annotations & filters clipped to `band`.
     if !state.store.is_empty() {
-        render_annotations_band(scratch, band, &state.store);
+        render_annotations_band_with_bg(scratch, band, &state.store, Some(bg));
     }
 
     // 2a. Oriented selection outline + grab handles + rotation knob for an actively selected annotation.
@@ -424,6 +424,10 @@ fn draw_stroke_badge(
             let tint = (col & 0x00FF_FFFF) | 0x9900_0000;
             crate::raster::draw_capsule_aa(scratch, band, bx + 6.0, by + 9.0, bx + 14.0, by + 9.0, 2.4, tint);
         }
+        crate::ToolKind::Blur => {
+            crate::raster::draw_circle_fill_aa(scratch, band, bx + 10.0, by + 9.0, 3.6, 0x66FF_FFFF);
+            crate::raster::draw_circle_ring_aa(scratch, band, bx + 10.0, by + 9.0, 3.6, 0.7, theme::WHITE);
+        }
         _ => {
             // Pencil dot scaled to stroke size.
             crate::raster::draw_circle_fill_aa(scratch, band, bx + 10.0, by + 9.0, (stroke_hw + 1.4).min(4.0), col);
@@ -570,8 +574,26 @@ fn draw_brush_preview(scratch: &mut [u32], band: Rect, state: &AppState) {
             draw_cursor_segs(scratch, band, cx, cy, &ERASER_TIP, 0xFFF4_72B6);
         }
         crate::ToolKind::Blur => {
-            crate::raster::draw_circle_ring_aa(scratch, band, cx, cy, r + 0.9, 0.6, 0x9900_0000);
+            // Frosted blur footprint ring + tilted brush cursor + live width badge (matches Marker).
+            crate::raster::draw_circle_fill_aa(scratch, band, cx, cy, r, 0x33FF_FFFF);
+            crate::raster::draw_circle_ring_aa(scratch, band, cx, cy, r + 0.9, 0.6, 0x8800_0000);
             crate::raster::draw_circle_ring_aa(scratch, band, cx, cy, r, 0.75, theme::WHITE);
+
+            const BLUR_BODY: [[i8; 4]; 4] = [
+                [3, -8, 12, -17],
+                [8, -3, 17, -12],
+                [12, -17, 17, -12],
+                [3, -8, 8, -3],
+            ];
+            const BLUR_TIP: [[i8; 4]; 3] = [
+                [3, -8, 0, -2],
+                [0, -2, 4, 0],
+                [4, 0, 8, -3],
+            ];
+            draw_cursor_segs(scratch, band, cx, cy, &BLUR_BODY, theme::WHITE);
+            draw_cursor_segs(scratch, band, cx, cy, &BLUR_TIP, 0xFF38_BDF8);
+            let width_px = (state.thickness.saturating_mul(3)).max(12) as u32;
+            draw_stroke_badge(scratch, band, x, y, state.active_tool, width_px, 0xFF38_BDF8);
         }
         _ => {
             crate::raster::draw_circle_ring_aa(scratch, band, cx, cy, r + 0.9, 0.6, 0x9900_0000);

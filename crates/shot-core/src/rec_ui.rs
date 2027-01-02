@@ -41,8 +41,8 @@ pub const LIVE_DRAW_COLORS: [u32; 6] = [
     0xFFFF_FFFF, // White
 ];
 
-/// Full 14-tool live drawing palette matching screenshot mode (Select + 12 drawing tools + Eraser).
-pub const LIVE_DRAW_TOOLS: [ToolKind; 14] = [
+/// Full 15-tool live drawing palette matching screenshot mode (Select + 13 draw tools + Eraser).
+pub const LIVE_DRAW_TOOLS: [ToolKind; 15] = [
     ToolKind::Select,
     ToolKind::Pencil,
     ToolKind::Line,
@@ -55,6 +55,7 @@ pub const LIVE_DRAW_TOOLS: [ToolKind; 14] = [
     ToolKind::CircleFilled,
     ToolKind::Counter,
     ToolKind::Pixelate,
+    ToolKind::Blur,
     ToolKind::Text,
     ToolKind::Eraser,
 ];
@@ -735,7 +736,7 @@ impl LiveDrawState {
         self.selected_ann = None;
         self.rotate_origin = None;
         match self.tool {
-            ToolKind::Pencil | ToolKind::Marker => {
+            ToolKind::Pencil | ToolKind::Marker | ToolKind::Blur => {
                 let tool = self.tool;
                 self.drawing = true;
                 self.drag = LiveDragMode::Drawing;
@@ -1237,6 +1238,36 @@ impl LiveDrawState {
                     1.0,
                     theme::ACCENT_ORANGE,
                 );
+            } else if ann.kind == ToolKind::Blur {
+                // On transparent overlay, draw a frosted dark stroke indicator so the user sees
+                // the live blur brush trail (the actual video frame receives the smooth 2-pass blur).
+                let half_w = ((ann.thickness.saturating_mul(3)).max(12) as f32) * 0.5;
+                let pts = self.store.pencil_points(ann.extra_id);
+                if pts.len() >= 2 {
+                    for seg in pts.windows(2) {
+                        draw_capsule_aa(
+                            pixels,
+                            band,
+                            seg[0].0 as f32 + 0.5,
+                            seg[0].1 as f32 + 0.5,
+                            seg[1].0 as f32 + 0.5,
+                            seg[1].1 as f32 + 0.5,
+                            half_w,
+                            0xFF26_2C36,
+                        );
+                    }
+                } else {
+                    draw_capsule_aa(
+                        pixels,
+                        band,
+                        ann.p1.0 as f32 + 0.5,
+                        ann.p1.1 as f32 + 0.5,
+                        ann.p2.0 as f32 + 0.5,
+                        ann.p2.1 as f32 + 0.5,
+                        half_w,
+                        0xFF26_2C36,
+                    );
+                }
             }
         }
         // Draw live orange caret when actively typing a Text annotation (never baked into video).
@@ -1991,13 +2022,13 @@ impl RecordSessionState {
         }
         if self.live_draw.enabled {
             let dy = self.draw_row_y() as i32;
-            // Row A (`dy + 2..dy + 24`): 14 tool icons (`Select` + 12 draw tools + `Eraser`, `x = 10 + i * 22`, width `20`).
+            // Row A (`dy + 2..dy + 24`): 15 tool icons (`Select` + 13 draw tools + `Eraser`, `x = 8 + i * 21`, width `19`).
             if y > dy && y < dy + 25 {
-                let rel = x - 10;
+                let rel = x - 8;
                 if rel >= 0 {
-                    let idx = rel / 22;
-                    let off = rel % 22;
-                    if idx < (LIVE_DRAW_TOOLS.len() as i32) && off < 20 {
+                    let idx = rel / 21;
+                    let off = rel % 21;
+                    if idx < (LIVE_DRAW_TOOLS.len() as i32) && off < 19 {
                         return RecBarHit::SelectDrawTool(idx as u8);
                     }
                 }
@@ -2423,9 +2454,9 @@ pub fn render_rec_bar(buf: &mut [u32], state: &RecordSessionState) {
         draw_capsule_aa(buf, band, 10.0, dy - 0.5, (w as f32) - 10.0, dy - 0.5, 0.5, theme::SURFACE_BORDER);
 
         for (i, &tool) in LIVE_DRAW_TOOLS.iter().enumerate() {
-            let bx = 10.0 + (i as f32) * 22.0;
+            let bx = 8.0 + (i as f32) * 21.0;
             let by = dy + 2.0;
-            let cx = bx + 10.0;
+            let cx = bx + 9.5;
             let cy = by + 11.0;
             let active = state.live_draw.tool == tool;
             let hit = RecBarHit::SelectDrawTool(i as u8);
@@ -2460,9 +2491,9 @@ pub fn render_rec_bar(buf: &mut [u32], state: &RecordSessionState) {
                 };
                 (bg, fg, theme::ACCENT_ORANGE)
             };
-            draw_rounded_rect_fill_aa(buf, band, bx, by, 20.0, 22.0, 5.0, bg);
+            draw_rounded_rect_fill_aa(buf, band, bx, by, 19.0, 22.0, 5.0, bg);
             if active {
-                draw_rounded_rect_stroke_aa(buf, band, bx, by, 20.0, 22.0, 5.0, 0.6, border_col);
+                draw_rounded_rect_stroke_aa(buf, band, bx, by, 19.0, 22.0, 5.0, 0.6, border_col);
             }
             match tool {
                 ToolKind::Select => {
@@ -2529,8 +2560,14 @@ pub fn render_rec_bar(buf: &mut [u32], state: &RecordSessionState) {
                     draw_capsule_aa(buf, band, cx - 2.2, cy - 2.2, cx + 2.2, cy + 2.2, 0.8, fg);
                     draw_capsule_aa(buf, band, cx - 1.0, cy + 5.0, cx + 5.5, cy + 5.0, 0.8, fg);
                 }
+                ToolKind::Blur => {
+                    draw_circle_fill_aa(buf, band, cx - 1.5, cy - 1.0, 4.0, (fg & 0x00FF_FFFF) | 0x4400_0000);
+                    draw_circle_fill_aa(buf, band, cx - 1.5, cy - 1.0, 2.2, (fg & 0x00FF_FFFF) | 0x8800_0000);
+                    draw_capsule_aa(buf, band, cx + 1.0, cy + 1.0, cx + 5.0, cy - 3.5, 1.1, fg);
+                    draw_capsule_aa(buf, band, cx - 4.5, cy + 5.0, cx + 4.5, cy + 5.0, 0.8, fg);
+                }
                 _ => {
-                    // Pixelate / Blur 2×2 mosaic badge
+                    // Pixelate 2×2 mosaic badge
                     draw_rounded_rect_fill_aa(buf, band, cx - 5.0, cy - 5.0, 4.5, 4.5, 0.8, fg);
                     draw_rounded_rect_fill_aa(buf, band, cx + 0.5, cy + 0.5, 4.5, 4.5, 0.8, fg);
                     draw_rounded_rect_fill_aa(buf, band, cx + 0.5, cy - 5.0, 4.5, 4.5, 0.8, 0x669C_A3AF);
@@ -2684,10 +2721,11 @@ mod tests {
         let before = checkerboard.clone();
         fx_st.live_draw.render_on_frame(&mut checkerboard, 100, 100);
         assert_ne!(checkerboard, before);
-        // Verify Eraser tool button hit-test (index 13) + swipe deletion in Live Draw.
+        // Verify Blur Brush (index 12) & Eraser (index 14) button hit-tests + swipe deletion in Live Draw.
         let dy = fx_st.draw_row_y() as i32;
-        assert_eq!(fx_st.hit_test_for(10 + 13 * 22 + 5, dy + 10), RecBarHit::SelectDrawTool(13));
-        assert!(fx_st.apply_fx_click(RecBarHit::SelectDrawTool(13)));
+        assert_eq!(fx_st.hit_test_for(8 + 12 * 21 + 5, dy + 10), RecBarHit::SelectDrawTool(12));
+        assert_eq!(fx_st.hit_test_for(8 + 14 * 21 + 5, dy + 10), RecBarHit::SelectDrawTool(14));
+        assert!(fx_st.apply_fx_click(RecBarHit::SelectDrawTool(14)));
         assert_eq!(fx_st.live_draw.tool, ToolKind::Eraser);
         fx_st.live_draw.begin_stroke(5, 5);
         fx_st.live_draw.update_stroke(30, 30);

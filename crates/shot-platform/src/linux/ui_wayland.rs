@@ -404,6 +404,10 @@ unsafe extern "C" fn st_ptr_button(d: *mut c_void, _p: *mut c_void, serial: u32,
             }
             ctx.needs_redraw = true;
         }
+        Some(SettingsOutcome::OpenShortcuts) => {
+            let _ = super::settings::run_shortcuts_dialog(ctx.cfg);
+            ctx.needs_redraw = true;
+        }
         None => ctx.needs_redraw = true,
     }
 }

@@ -105,11 +105,11 @@ pub enum ToolKind {
 impl ToolKind {
     pub const COUNT: usize = 15;
 
-    /// Returns `true` for freehand polyline stroke tools (`Pencil` and `Marker` highlighter).
+    /// Returns `true` for freehand polyline stroke tools (`Pencil`, `Marker`, and `Blur` brush).
     #[inline]
     #[must_use]
     pub const fn is_freehand(self) -> bool {
-        matches!(self, Self::Pencil | Self::Marker)
+        matches!(self, Self::Pencil | Self::Marker | Self::Blur)
     }
 
     /// Returns `true` for annotation shapes that support interactive OBB rotation.
@@ -120,6 +120,7 @@ impl ToolKind {
             self,
             Self::Pencil
                 | Self::Marker
+                | Self::Blur
                 | Self::RectOutline
                 | Self::RectFilled
                 | Self::Circle
@@ -202,7 +203,7 @@ impl ToolKind {
         match self {
             Self::Text => (10, 96),
             Self::Eraser => (4, 48),
-            Self::Pixelate | Self::Blur => (1, 16),
+            Self::Pixelate => (1, 16),
             _ => (1, 24),
         }
     }
@@ -414,7 +415,6 @@ pub(crate) const fn is_box_resizable(kind: ToolKind) -> bool {
             | ToolKind::Circle
             | ToolKind::CircleFilled
             | ToolKind::Pixelate
-            | ToolKind::Blur
     )
 }
 
@@ -1071,7 +1071,7 @@ impl AnnotationStore {
         for idx in (0..self.active_len).rev() {
             let ann = self.items[idx];
             match ann.kind {
-                ToolKind::Pencil | ToolKind::Marker => {
+                ToolKind::Pencil | ToolKind::Marker | ToolKind::Blur => {
                     let old_pts = self.pencil_points(ann.extra_id);
                     if old_pts.is_empty() {
                         continue;
@@ -1330,7 +1330,7 @@ impl AnnotationStore {
     #[must_use]
     pub fn oriented_box(&self, ann: &Annotation) -> OrientedBox {
         match ann.kind {
-            ToolKind::Pencil | ToolKind::Marker => {
+            ToolKind::Pencil | ToolKind::Marker | ToolKind::Blur => {
                 let pts = self.pencil_points(ann.extra_id);
                 if pts.is_empty() {
                     let x1 = (ann.p1.0 as i32).min(ann.p2.0 as i32);
@@ -1407,7 +1407,7 @@ impl AnnotationStore {
                 let r = Rect::new(x1, y1, (x2 - x1 + 1).max(1) as u32, (y2 - y1 + 1).max(1) as u32);
                 OrientedBox::from_rect_rotated(r, ann.rot_deg)
             }
-            ToolKind::Pixelate | ToolKind::Blur => {
+            ToolKind::Pixelate => {
                 let x1 = (ann.p1.0 as i32).min(ann.p2.0 as i32);
                 let y1 = (ann.p1.1 as i32).min(ann.p2.1 as i32);
                 let x2 = (ann.p1.0 as i32).max(ann.p2.0 as i32);
@@ -1660,7 +1660,7 @@ impl AnnotationStore {
                 ann.p2 = orig_p2;
                 ann.rot_deg = new_rot_deg;
             }
-            ToolKind::Pixelate | ToolKind::Blur => {
+            ToolKind::Pixelate => {
                 // Filter bands remain axis-aligned; toggle aspect ratio on odd 15° steps.
                 let swapped = (((delta_deg + 7) / 15) & 1) != 0;
                 let hw = ((orig_p2.0 as f32) - (orig_p1.0 as f32)).abs() * 0.5;
@@ -1670,7 +1670,7 @@ impl AnnotationStore {
                 ann.p2 = (round_f32_i16(cx + rx), round_f32_i16(cy + ry));
                 ann.rot_deg = 0;
             }
-            ToolKind::Pencil | ToolKind::Marker => {
+            ToolKind::Pencil | ToolKind::Marker | ToolKind::Blur => {
                 ann.p1 = rot(orig_p1);
                 ann.p2 = rot(orig_p2);
                 ann.rot_deg = new_rot_deg;
@@ -1748,9 +1748,9 @@ impl AnnotationStore {
                     let tol = (ann.thickness as i64 + 8).max(10);
                     seg_dist_sq(x, y, ann.p1, ann.p2) <= tol * tol
                 }
-                ToolKind::Pencil | ToolKind::Marker => {
+                ToolKind::Pencil | ToolKind::Marker | ToolKind::Blur => {
                     let pts = self.pencil_points(ann.extra_id);
-                    let tol = if ann.kind == ToolKind::Marker {
+                    let tol = if matches!(ann.kind, ToolKind::Marker | ToolKind::Blur) {
                         (((ann.thickness as i64) * 3).max(12) / 2 + 6).max(10)
                     } else {
                         (ann.thickness as i64 + 8).max(10)
@@ -1998,7 +1998,7 @@ impl AnnotationStore {
                     Rect::new(ann.p1.0 as i32 - 8, ann.p1.1 as i32 - 32, 208, 70)
                 }
             }
-            ToolKind::Marker => {
+            ToolKind::Marker | ToolKind::Blur => {
                 let m_pad = ((ann.thickness as i32 * 3).max(12) / 2) + 8;
                 if ann.rot_deg % 360 != 0 {
                     return self.oriented_box(ann).aabb(m_pad);

@@ -391,6 +391,14 @@ unsafe extern "system" fn overlay_wnd_proc(
         WM_MOUSEMOVE => {
             let x = (lparam & 0xFFFF) as i16 as i32;
             let y = ((lparam >> 16) & 0xFFFF) as i16 as i32;
+            // Defensive guard: if left mouse button is physically released (`MK_LBUTTON == 0`)
+            // while a drag is still active (e.g. missed `WM_LBUTTONUP`), finish the drag cleanly.
+            if (wparam & 0x0001) == 0 && ctx.state.is_dragging() {
+                ReleaseCapture();
+                let _ = ctx
+                    .state
+                    .handle_mouse_up(x, y, ctx.bg.width, ctx.bg.height);
+            }
             let mods = current_modifiers();
             ctx.state
                 .handle_mouse_move_with_mods(x, y, mods, ctx.bg.width, ctx.bg.height);

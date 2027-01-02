@@ -568,6 +568,12 @@ fn run_bar_dialog(cfg: &mut AppConfig, variant: BarVariant) -> Result<bool, i32>
                                         let _ = x_grab_kb(dpy, win, 1, 1, 1, 0);
                                         needs_redraw = true;
                                     }
+                                    Some(SettingsOutcome::OpenShortcuts) => {
+                                        let _ = x_ungrab_kb(dpy, 0);
+                                        let _ = run_shortcuts_dialog(cfg);
+                                        let _ = x_grab_kb(dpy, win, 1, 1, 1, 0);
+                                        needs_redraw = true;
+                                    }
                                     None => needs_redraw = true,
                                 }
                             }
