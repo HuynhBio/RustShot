@@ -843,6 +843,78 @@ pub fn caption_anchor_for_shape_at(
     }
 }
 
+/// Computes the continuous 360° caption anchor & frame `(ax, ay, frame_deg, text_angle_mdeg, centered)`
+/// for `ann`. Unlike `caption_anchor_for_shape_at`, both `(ax, ay)` and `frame_deg` vary smoothly
+/// across all 360° without 180° flips at `±90°`, while `text_angle_mdeg` stays upright in `(-90°, +90°]`
+/// so glyphs remain readable.
+fn continuous_caption_anchor(
+    ann: &Annotation,
+    font_size: u16,
+    pos: TextPosition,
+) -> Option<(f32, f32, f32, i32, bool)> {
+    let fh = font_size as f32;
+    match ann.kind {
+        ToolKind::Arrow | ToolKind::Dimension | ToolKind::Line => {
+            let x1 = ann.p1.0 as f32;
+            let y1 = ann.p1.1 as f32;
+            let x2 = ann.p2.0 as f32;
+            let y2 = ann.p2.1 as f32;
+            let frame_deg = atan2_deg(x2 - x1, y2 - y1);
+            let text_angle_mdeg = atan2_mdeg_upright(x2 - x1, y2 - y1);
+            let (sin_f, cos_f) = crate::math::sin_cos_deg(frame_deg);
+            let off = fh * 0.5 + (ann.thickness as f32) * 0.5 + 8.0;
+            let (bx, by, normal_scale) = match pos {
+                TextPosition::Top => ((x1 + x2) * 0.5, (y1 + y2) * 0.5, 1.0f32),
+                TextPosition::Center => ((x1 + x2) * 0.5, (y1 + y2) * 0.5, 0.0f32),
+                TextPosition::Bottom => ((x1 + x2) * 0.5, (y1 + y2) * 0.5, -1.0f32),
+                TextPosition::Start => (x1 + (x2 - x1) * 0.18, y1 + (y2 - y1) * 0.18, 1.0f32),
+                TextPosition::End => (x1 + (x2 - x1) * 0.82, y1 + (y2 - y1) * 0.82, 1.0f32),
+            };
+            let ax = bx + sin_f * off * normal_scale;
+            let ay = by - cos_f * off * normal_scale;
+            Some((ax, ay, frame_deg, text_angle_mdeg, true))
+        }
+        ToolKind::RectOutline
+        | ToolKind::RectFilled
+        | ToolKind::Circle
+        | ToolKind::CircleFilled => {
+            let min_x = ann.p1.0.min(ann.p2.0) as f32;
+            let max_x = ann.p1.0.max(ann.p2.0) as f32;
+            let min_y = ann.p1.1.min(ann.p2.1) as f32;
+            let max_y = ann.p1.1.max(ann.p2.1) as f32;
+            let cx = (min_x + max_x) * 0.5;
+            let cy = (min_y + max_y) * 0.5;
+            let half_h = (font_size as f32) * 0.5 + 8.0;
+            let pad_x = (font_size as f32) + 14.0;
+            let (ux, uy) = match pos {
+                TextPosition::Top => (cx, min_y - half_h),
+                TextPosition::Center => (cx, cy),
+                TextPosition::Bottom => (cx, max_y + half_h),
+                TextPosition::Start => (min_x - pad_x, cy),
+                TextPosition::End => (max_x + pad_x, cy),
+            };
+            let rot = (ann.rot_deg % 360) as i32;
+            let frame_deg = rot as f32;
+            let (sin_f, cos_f) = crate::math::sin_cos_deg(frame_deg);
+            let lx = ux - cx;
+            let ly = uy - cy;
+            let ax = cx + lx * cos_f - ly * sin_f;
+            let ay = cy + lx * sin_f + ly * cos_f;
+            let mut d = rot;
+            if d > 180 {
+                d -= 360;
+            }
+            if d > 90 {
+                d -= 180;
+            } else if d < -90 {
+                d += 180;
+            }
+            Some((ax, ay, frame_deg, d * 1000, true))
+        }
+        _ => None,
+    }
+}
+
 /// Flat annotation store with O(1) cursor-based Undo/Redo and auxiliary pools.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct AnnotationStore {
@@ -981,31 +1053,76 @@ impl AnnotationStore {
             let font_size = entry.font_size;
             let cap_pos = entry.caption_pos;
             let (ox, oy) = entry.caption_offset;
-            if let Some((ax, ay, angle_mdeg, centered)) =
-                caption_anchor_for_shape_at(&parent_ann, font_size, cap_pos)
+            if ox == 0 && oy == 0 {
+                if let Some((ax, ay, angle_mdeg, centered)) =
+                    caption_anchor_for_shape_at(&parent_ann, font_size, cap_pos)
+                {
+                    let pt = (
+                        ax.clamp(i16::MIN as i32, i16::MAX as i32) as i16,
+                        ay.clamp(i16::MIN as i32, i16::MAX as i32) as i16,
+                    );
+                    self.items[i].p1 = pt;
+                    self.items[i].p2 = pt;
+                    if let Some(e) = self.texts.get_mut(tid) {
+                        e.angle_mdeg = angle_mdeg;
+                        e.centered = centered;
+                    }
+                }
+            } else if let Some((ax, ay, frame_deg, text_angle_mdeg, centered)) =
+                continuous_caption_anchor(&parent_ann, font_size, cap_pos)
             {
-                let (sin_a, cos_a) = sin_cos_mdeg(angle_mdeg);
-                let fx = ax as f32 + (ox as f32) * cos_a - (oy as f32) * sin_a;
-                let fy = ay as f32 + (ox as f32) * sin_a + (oy as f32) * cos_a;
+                let (sin_f, cos_f) = crate::math::sin_cos_deg(frame_deg);
+                let fx = ax + (ox as f32) * cos_f - (oy as f32) * sin_f;
+                let fy = ay + (ox as f32) * sin_f + (oy as f32) * cos_f;
                 let pt = (round_f32_i16(fx), round_f32_i16(fy));
                 self.items[i].p1 = pt;
                 self.items[i].p2 = pt;
                 if let Some(e) = self.texts.get_mut(tid) {
-                    e.angle_mdeg = angle_mdeg;
+                    e.angle_mdeg = text_angle_mdeg;
                     e.centered = centered;
                 }
             }
         }
     }
 
-    /// Records a manual screen-space `(dx, dy)` nudge on caption `tid` into its local rotated
-    /// `caption_offset` so moving or rotating the parent shape preserves the user's offset.
+    /// Records a manual screen-space nudge on caption `tid` into its parent shape's continuous
+    /// 360° local frame so moving or rotating the parent shape smoothly preserves the user's
+    /// offset through all 360° without 180° flip jumps at `±90°`.
     pub fn add_caption_screen_offset(&mut self, tid: u16, dx: i32, dy: i32) {
+        let Some((parent_idx, font_size, cap_pos)) = self
+            .texts
+            .get(tid as usize)
+            .and_then(|e| e.parent_idx.map(|p| (p, e.font_size, e.caption_pos)))
+        else {
+            return;
+        };
+        if parent_idx >= self.active_len {
+            return;
+        }
+        let parent_ann = self.items[parent_idx];
+        let Some((ax, ay, frame_deg, _, _)) =
+            continuous_caption_anchor(&parent_ann, font_size, cap_pos)
+        else {
+            return;
+        };
+        let (sin_f, cos_f) = crate::math::sin_cos_deg(frame_deg);
+        // Prefer exact offset derived from the caption's current screen position (zero drift);
+        // fall back to delta projection if the caption item is not found.
+        let cap_pos_screen = self.items[..self.active_len]
+            .iter()
+            .rev()
+            .find(|a| a.kind == ToolKind::Text && a.extra_id == tid)
+            .map(|a| a.p1);
         if let Some(entry) = self.texts.get_mut(tid as usize) {
-            if entry.parent_idx.is_some() {
-                let (sin_a, cos_a) = sin_cos_mdeg(entry.angle_mdeg);
-                let ldx = (dx as f32) * cos_a + (dy as f32) * sin_a;
-                let ldy = -(dx as f32) * sin_a + (dy as f32) * cos_a;
+            if let Some((px, py)) = cap_pos_screen {
+                let rx = px as f32 - ax;
+                let ry = py as f32 - ay;
+                let lx = rx * cos_f + ry * sin_f;
+                let ly = -rx * sin_f + ry * cos_f;
+                entry.caption_offset = (round_f32_i16(lx), round_f32_i16(ly));
+            } else {
+                let ldx = (dx as f32) * cos_f + (dy as f32) * sin_f;
+                let ldy = -(dx as f32) * sin_f + (dy as f32) * cos_f;
                 entry.caption_offset = (
                     (entry.caption_offset.0 as i32 + round_f32_i16(ldx) as i32)
                         .clamp(i16::MIN as i32, i16::MAX as i32) as i16,
@@ -2435,5 +2552,129 @@ mod tests {
         assert!(store.erase_partial_at(150, 50, 14.0).is_some());
         assert_eq!(store.len(), 4);
         assert!(store.active().iter().all(|a| a.kind != ToolKind::RectOutline));
+    }
+
+    #[test]
+    fn manually_moved_caption_rotates_continuously_360_without_jumping() {
+        let mut store = AnnotationStore::new();
+        // 1. RectOutline centered at (200, 200)
+        let rect_idx = store.push(Annotation {
+            kind: ToolKind::RectOutline,
+            color: 0xFFFF_0000,
+            thickness: 3,
+            stroke_style: StrokeStyle::Solid,
+            p1: (150, 170),
+            p2: (250, 230),
+            extra_id: 0,
+            rot_deg: 0,
+        });
+        let tid = store.alloc_text(20, FontFamily::Sans, false, false);
+        let (ax, ay, angle_mdeg, centered) =
+            caption_anchor_for_shape_at(store.get(rect_idx).unwrap(), 20, TextPosition::Top)
+                .unwrap();
+        if let Some(e) = store.text_entry_mut(tid) {
+            e.parent_idx = Some(rect_idx);
+            e.caption_pos = TextPosition::Top;
+            e.angle_mdeg = angle_mdeg;
+            e.centered = centered;
+        }
+        let cap_idx = store.push(Annotation {
+            kind: ToolKind::Text,
+            color: 0xFFFF_0000,
+            thickness: 2,
+            stroke_style: StrokeStyle::Solid,
+            p1: (ax as i16, ay as i16),
+            p2: (ax as i16, ay as i16),
+            extra_id: tid,
+            rot_deg: 0,
+        });
+
+        // Manually drag caption by (+60, -40) with mouse.
+        store.translate(cap_idx, 60, -40);
+        let start_pt = store.get(cap_idx).unwrap().p1;
+        let dx0 = (start_pt.0 as i32 - 200) as f32;
+        let dy0 = (start_pt.1 as i32 - 200) as f32;
+        let r0 = crate::math::sqrt_f32(dx0 * dx0 + dy0 * dy0);
+
+        let mut prev_pt = start_pt;
+        for deg in (10..=360).step_by(10) {
+            if let Some(a) = store.get_mut(rect_idx) {
+                a.rot_deg = (deg % 360) as u16;
+            }
+            store.sync_captions_for_parent(rect_idx);
+            let cur_pt = store.get(cap_idx).unwrap().p1;
+            let step_dx = (cur_pt.0 as i32 - prev_pt.0 as i32) as f32;
+            let step_dy = (cur_pt.1 as i32 - prev_pt.1 as i32) as f32;
+            let step_dist = crate::math::sqrt_f32(step_dx * step_dx + step_dy * step_dy);
+            // 10° step on radius ~105px is ~18.3px; any 180° flip jump would be > 100px!
+            assert!(
+                step_dist < 25.0,
+                "caption jumped at deg={deg}: prev={prev_pt:?} cur={cur_pt:?} dist={step_dist}"
+            );
+            let r_cur = crate::math::sqrt_f32(
+                ((cur_pt.0 as i32 - 200) as f32) * ((cur_pt.0 as i32 - 200) as f32)
+                    + ((cur_pt.1 as i32 - 200) as f32) * ((cur_pt.1 as i32 - 200) as f32),
+            );
+            assert!(
+                (r_cur - r0).abs() <= 2.5,
+                "orbit radius drifted at deg={deg}: r0={r0} r_cur={r_cur}"
+            );
+            prev_pt = cur_pt;
+        }
+        // Full 360° returns to exact starting point.
+        assert!((prev_pt.0 - start_pt.0).abs() <= 1 && (prev_pt.1 - start_pt.1).abs() <= 1);
+
+        // 2. Arrow centered at (300, 300) rotated continuously 0° -> 360° with manual caption offset.
+        let arrow_idx = store.push(Annotation {
+            kind: ToolKind::Arrow,
+            color: 0xFF00_FF00,
+            thickness: 3,
+            stroke_style: StrokeStyle::Solid,
+            p1: (250, 300),
+            p2: (350, 300),
+            extra_id: 0,
+            rot_deg: 0,
+        });
+        let tid2 = store.alloc_text(20, FontFamily::Sans, false, false);
+        let (ax2, ay2, ang2, cen2) =
+            caption_anchor_for_shape_at(store.get(arrow_idx).unwrap(), 20, TextPosition::Top)
+                .unwrap();
+        if let Some(e) = store.text_entry_mut(tid2) {
+            e.parent_idx = Some(arrow_idx);
+            e.caption_pos = TextPosition::Top;
+            e.angle_mdeg = ang2;
+            e.centered = cen2;
+        }
+        let cap2_idx = store.push(Annotation {
+            kind: ToolKind::Text,
+            color: 0xFF00_FF00,
+            thickness: 2,
+            stroke_style: StrokeStyle::Solid,
+            p1: (ax2 as i16, ay2 as i16),
+            p2: (ax2 as i16, ay2 as i16),
+            extra_id: tid2,
+            rot_deg: 0,
+        });
+        store.translate(cap2_idx, 45, -35);
+        let start2 = store.get(cap2_idx).unwrap().p1;
+        let mut prev2 = start2;
+        for deg in (10..=360).step_by(10) {
+            let (s, c) = crate::math::sin_cos_deg(deg as f32);
+            if let Some(a) = store.get_mut(arrow_idx) {
+                a.p1 = (round_f32_i16(300.0 - 50.0 * c), round_f32_i16(300.0 - 50.0 * s));
+                a.p2 = (round_f32_i16(300.0 + 50.0 * c), round_f32_i16(300.0 + 50.0 * s));
+            }
+            store.sync_captions_for_parent(arrow_idx);
+            let cur2 = store.get(cap2_idx).unwrap().p1;
+            let step_dx = (cur2.0 as i32 - prev2.0 as i32) as f32;
+            let step_dy = (cur2.1 as i32 - prev2.1 as i32) as f32;
+            let step_dist = crate::math::sqrt_f32(step_dx * step_dx + step_dy * step_dy);
+            assert!(
+                step_dist < 25.0,
+                "arrow caption jumped at deg={deg}: prev={prev2:?} cur={cur2:?} dist={step_dist}"
+            );
+            prev2 = cur2;
+        }
+        assert!((prev2.0 - start2.0).abs() <= 2 && (prev2.1 - start2.1).abs() <= 2);
     }
 }
